@@ -1887,6 +1887,60 @@ def test_reextract_endpoint_clears_and_repopulates(mock_app, passphrase):
         assert len(rows) == len(set(rows))  # zero duplicates
 
 
+def test_reextract_keeps_verified_biomarkers(mock_app, passphrase):
+    """Re-extraction replaces AI drafts only: a biomarker the household
+    verified (verified = 1) survives untouched, while the document's
+    unverified drafts are wiped and re-inserted fresh."""
+    with TestClient(mock_app) as client:
+        resp = client.post("/api/auth/login", json={"passphrase": passphrase})
+        assert resp.status_code == 200
+        member_id = create_member(client)
+        resp = upload(
+            client, member_id, "lab.pdf",
+            synthetic_pdf(["Hemoglobin 13.5 g/dL", "FBS 102 mg/dL"]),
+        )
+        doc_id = resp.json()["document"]["id"]
+        wait_completed(client, member_id, doc_id)
+
+        detail = client.get(f"/api/members/{member_id}/documents/{doc_id}").json()
+        by_key = {b["canonical_key"]: b for b in detail["biomarkers"]}
+        verified_row = by_key["hemoglobin"]
+        draft_row = by_key["glucose_fasting"]
+        assert draft_row["verified"] == 0
+
+        # The household verifies (and corrects) one marker; the other stays a draft.
+        patched = client.patch(
+            f"/api/members/{member_id}/biomarkers/{verified_row['id']}",
+            json={"value_num": 14.2, "unit": "g/dL"},
+        )
+        assert patched.status_code == 200, patched.text
+        assert patched.json()["verified"] == 1
+
+        resp = client.post(f"/api/members/{member_id}/documents/{doc_id}/reextract")
+        assert resp.status_code == 200, resp.text
+        wait_completed(client, member_id, doc_id)
+
+        after = client.get(f"/api/members/{member_id}/documents/{doc_id}").json()
+        # Looked up by id: _finalize re-inserts every extracted marker, so the
+        # verified key may also carry a fresh unverified draft.
+        by_id = {b["id"]: b for b in after["biomarkers"]}
+
+        # The verified row survived untouched: same id, human value, still verified.
+        kept = by_id[verified_row["id"]]
+        assert kept["canonical_key"] == "hemoglobin"
+        assert kept["value_num"] == 14.2
+        assert kept["verified"] == 1
+
+        # The unverified draft was wiped and re-created fresh by the re-extraction.
+        assert draft_row["id"] not in by_id
+        fresh = [
+            b for b in after["biomarkers"] if b["canonical_key"] == "glucose_fasting"
+        ]
+        assert len(fresh) == 1
+        assert fresh[0]["verified"] == 0
+        assert fresh[0]["value_num"] == draft_row["value_num"]
+
+
 def test_rejects_pdf_over_sixty_pages(auth_mock_client):
     member_id = create_member(auth_mock_client)
     big = synthetic_multipage_pdf(

@@ -1492,7 +1492,11 @@ class IngestionWorker:
             if not pages:
                 raise ValueError("Document pages not available for re-extraction")
             now = _utcnow()
-            conn.execute("DELETE FROM biomarkers WHERE document_id = ?", (doc_id,))
+            conn.execute(
+                "DELETE FROM biomarkers WHERE document_id = ? AND member_id = ?"
+                " AND verified = 0",
+                (doc_id, member_id),
+            )
             # Re-extraction replaces AI drafts only: anything the household has
             # explicitly confirmed (verified = 1) survives untouched.
             for table in (
