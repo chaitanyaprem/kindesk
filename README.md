@@ -6,6 +6,13 @@ external CDNs or web fonts, no telemetry. Lab extraction, scan walkthroughs, FHI
 chat run against **your own** OpenAI-compatible model servers through a multi-tier router with
 automatic failover.
 
+> [!WARNING]
+> **Early Alpha Software:** KinDesk is under active early development and may contain bugs,
+> rough edges, or breaking changes between updates. Do **not** rely on it as the only copy
+> of your medical records — always keep original reports separately and back up `data/`
+> regularly (see [`docs/deploy.md`](docs/deploy.md)). Bug reports with synthetic data are
+> very welcome!
+
 > **Medical, privacy & model terms notice**
 >
 > - **Not a medical device.** KinDesk is an educational health *organizer*. It does **not**
