@@ -1,0 +1,41 @@
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+
+# Local vault (SQLite DB + WAL/SHM sidecars + uploaded files)
+data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+
+# Secrets / environment
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Local caches, logs & OS files
+.tmp_pip/
+*.log
+.DS_Store
+
+# Local code-intelligence index
+.gitnexus/
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+
+# Local agent tooling, packaging & build artifacts
+.claude/
+.uv/
+*.egg-info/
+build/
+dist/

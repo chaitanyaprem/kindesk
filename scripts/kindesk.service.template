@@ -1,0 +1,19 @@
+[Unit]
+Description=KinDesk — Local Family Medical Companion
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/path/to/kindesk
+EnvironmentFile=/path/to/kindesk/.env
+# Keep multipart upload temp files inside the 0700 vault instead of /tmp.
+Environment=TMPDIR=/path/to/kindesk/data/tmp
+UMask=0077
+ExecStart=/path/to/kindesk/.venv/bin/uvicorn backend.main:app --host 0.0.0.0 --port 8770 --proxy-headers
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+
+[Install]
+WantedBy=default.target

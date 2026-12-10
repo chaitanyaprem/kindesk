@@ -1,0 +1,130 @@
+# Security & threat model
+
+KinDesk stores a family's health records. This document states what the system defends
+against, what it deliberately does not, and how to deploy it safely.
+
+---
+
+## 1. What KinDesk assumes
+
+- **You control the host.** KinDesk is a single-user-household appliance. It is not designed
+  for multi-tenant hosting, shared servers, or public internet exposure.
+- **The network is trusted only if you make it trusted.** Plain HTTP is fine on loopback or a
+  trusted LAN/VPN. Anywhere else, terminate TLS in front of it.
+- **Local model servers are part of your trust boundary.** Whatever you point a tier at sees
+  the document text and page images you send it.
+
+## 2. Network exposure
+
+| Deployment | Posture |
+| --- | --- |
+| `127.0.0.1` only | Safest. Reach it via SSH tunnel or a local browser. |
+| Trusted LAN / WireGuard / Tailscale | Acceptable with plain HTTP; the network is your perimeter. |
+| HTTPS reverse proxy (Caddy, Tailscale Serve) | Recommended for anything beyond a trusted LAN. Set `KINDESK_COOKIE_SECURE=true`, keep `--proxy-headers`, and bind KinDesk to loopback. |
+| Public internet | **Not supported.** Do not port-forward the vault. |
+
+`KINDESK_AUTH_DISABLED=true` bypasses the login gate entirely. It exists for local
+development; the app logs a warning when it is combined with a non-loopback host. Never enable
+it on an exposed deployment.
+
+## 3. Data at rest
+
+- The vault is **plaintext SQLite** plus uploaded files under `KINDESK_DATA_DIR`.
+- Permissions are the protection: `os.umask(0o077)` at startup, `UMask=0077` in the systemd
+  unit, directories `0700`, database + WAL/SHM + uploaded files `0600`. The Settings modal and
+  `GET /api/system/status` report the live modes.
+- **Strongly recommend full-disk encryption** (LUKS, or an encrypted volume for
+  `KINDESK_DATA_DIR`). File modes stop other *users*; they do not stop someone with the disk,
+  a backup, or root.
+- Backups contain the same data — keep them on encrypted media and treat them as PHI.
+- Deleting a member cascades DB rows, removes `data/files/<member_id>/`, and runs
+  `PRAGMA wal_checkpoint(TRUNCATE)` so deleted pages do not linger in the WAL.
+
+## 4. Authentication & sessions
+
+- **Fail-closed startup.** `backend/main.py` refuses to boot when auth is enabled with the
+  placeholder passphrase or anything shorter than 8 characters.
+- **Constant-time comparison.** The passphrase is checked with `hmac.compare_digest`.
+- **Per-IP login backoff.** Five failed logins from one IP inside a 5-minute window return
+  `429` with a `Retry-After` header. This slows guessing; it is not a substitute for a strong
+  passphrase.
+- **Stateless signed session cookie.** `kindesk_session` is an `HttpOnly`, `SameSite=Lax`,
+  signed (`itsdangerous`) token with a 30-day default lifetime
+  (`KINDESK_SESSION_MAX_AGE_SECONDS`). `Secure` is added when
+  `KINDESK_COOKIE_SECURE=true` — set it whenever you serve over HTTPS.
+- **Revoking all sessions.** The signing key is derived from `KINDESK_SESSION_SECRET`, or from
+  the passphrase when that is empty. Rotate the secret (or the passphrase) and restart: every
+  existing cookie immediately becomes invalid.
+- **API docs off by default.** `/docs`, `/redoc`, and `/openapi.json` are absent unless
+  `KINDESK_ENABLE_API_DOCS=true`; keep it `false` in production.
+
+## 5. Member scoping & authorization
+
+- Every `/api/members/{member_id}/...` route sits behind `require_auth` (router-level
+  dependency) and scopes **all** SQL by `member_id`.
+- Linked IDs — `document_id`, `scenario_id`, `condition_id` — are ownership-checked before
+  use. A cross-member ID returns **404**, never 403, so the API never confirms that another
+  member's record exists.
+- Downloads resolve paths with a `relative_to()` guard against the member's directory, so a
+  crafted filename cannot escape the vault.
+- **No `member_id` in LLM tool schemas.** All five chat tools bind the member server-side, so
+  a prompt-injected model cannot ask for another member's data. A test asserts the string
+  never appears in the serialized schemas.
+
+## 6. Secrets & files in flight
+
+- **RAM-only PDF unlock.** Encrypted PDFs are opened from an in-memory stream and
+  authenticated in RAM. The password is never written to SQLite, `ingestion_jobs`, disk, or
+  logs — the E2E smoke test verifies this with a byte-level vault scan.
+- **Private temp directory.** Multipart uploads spill to `TMPDIR`; set it to
+  `<vault>/tmp` (the bundled systemd unit does) so upload fragments never land in a
+  world-readable system temp directory.
+- **Uploads are magic-byte gated** — the real file type is sniffed from content, never taken
+  from the filename — and stored under UUID names with mode `0600` via atomic writes.
+- **No telemetry.** KinDesk makes no outbound requests except to the model endpoints you
+  configure.
+
+## 7. Prompt injection & model output
+
+Document text is untrusted input, and models are not security boundaries.
+
+- Extracted text is wrapped in `<untrusted_document>` markers with explicit system-prompt
+  rules treating it strictly as data, never instructions.
+- Chat tools are **read-only** and server-bound: they query the vault, run deterministic
+  calculators, and search local guidelines. Nothing a model emits can write to the database,
+  reach another member, or execute code.
+- AI-extracted clinical rows land as `verified = 0` ("Needs review") and must be verified
+  against the original report. Re-extraction deletes only unverified rows, so verified data is
+  never overwritten by a model.
+- Normalization never trusts model-invented LOINC codes; only the curated local catalog is used.
+- The emergency banner is a keyword matcher, not triage. Never rely on it for clinical
+  decisions.
+
+## 8. Browser surface
+
+- **Strict CSP** on every response:
+  `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self';
+  img-src 'self' blob: data:; font-src 'self'; object-src 'none'; frame-ancestors 'none';
+  base-uri 'self'` — plus `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`,
+  and `X-Frame-Options: DENY`.
+- **Zero external assets**: no CDNs, no web fonts, no `dangerouslySetInnerHTML`. Search
+  snippets are rendered with safe `<mark>` elements, never raw HTML.
+- The SPA fallback resolves static files inside `frontend/dist` only, with a traversal guard.
+
+## 9. Residual risks (honest list)
+
+- Anyone with the household passphrase has full access to every member's records — by design,
+  for a single-household appliance.
+- Plaintext at rest means disk/backup compromise is data compromise unless the volume is
+  encrypted.
+- A model tier on another host receives document text and images; see
+  [`llm-setup.md`](llm-setup.md) for transport guidance.
+- Models hallucinate. Unverified extraction is the main correctness risk, which is why
+  `verified = 0` is the default and why the UI says so.
+- Session cookies are bearer tokens: steal one and you are logged in until it expires or the
+  signing secret rotates.
+
+## 10. Reporting a vulnerability
+
+See [`SECURITY.md`](../SECURITY.md). **Never** attach real medical reports, lab PDFs,
+screenshots of patient data, or any personal health information to a report.

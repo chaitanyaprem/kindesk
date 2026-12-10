@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kindesk"
+version = "0.1.0"
+description = "KinDesk (Linux Edition) — 100% local multi-device family medical companion"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.165",
+    "uvicorn>=0.55",
+    "pydantic-settings>=2.16",
+    "itsdangerous>=2.2",
+    "httpx>=0.29",
+    "python-multipart>=0.0.20",
+    "PyMuPDF>=1.25",
+    "pillow>=11.0",
+    "pillow-heif>=1.0",
+    "pydicom>=3.0",
+    "numpy>=2.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=9.2",
+    "pytest-asyncio>=1.5",
+]
+
+[tool.setuptools]
+packages = ["backend", "backend.routers"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+pythonpath = ["."]
+asyncio_default_fixture_loop_scope = "function"

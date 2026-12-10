@@ -1,0 +1,514 @@
+import { useCallback, useEffect, useState } from 'react'
+import { Loader2 } from 'lucide-react'
+import type { Member, MemberOverview, ProfileTab, SystemStatus } from './types'
+import {
+  getAuthStatus,
+  getOverview,
+  getSystemStatus,
+  listMembers,
+  logout as apiLogout,
+  registerUnauthorizedHandler,
+} from './lib/api'
+import { LoginGate } from './components/LoginGate'
+import { Header } from './components/Header'
+import { NavBar, type RouteName } from './components/NavBar'
+import { OverviewView } from './components/OverviewView'
+import { TimelineView } from './components/TimelineView'
+import { ReportsStudioView } from './components/ReportsStudioView'
+import { LabsView } from './components/LabsView'
+import { ClinicalProfileView } from './components/ClinicalProfileView'
+import { AskKinDeskView } from './components/AskKinDeskView'
+import { PrintBriefView } from './components/PrintBriefView'
+import { SettingsModal } from './components/SettingsModal'
+import { MemberModal } from './components/MemberModal'
+import { UploadModal } from './components/UploadModal'
+
+// ---------------------------------------------------------------------------
+// Lightweight History API routing: / · /timeline · /reports · /ask · /print-brief/:id
+// Deep links carry their selection in the query string so back/forward works.
+// ---------------------------------------------------------------------------
+
+type Route =
+  | { name: 'overview' }
+  | {
+      name: 'timeline'
+      year: string | null
+      scenarioId: number | null
+      conditionId: number | null
+    }
+  | {
+      name: 'reports'
+      docId: string | null
+      scenarioId: number | null
+      conditionId: number | null
+    }
+  | { name: 'labs'; key: string | null }
+  | { name: 'profile'; tab: ProfileTab | null; itemId: number | null }
+  | { name: 'ask' }
+  | { name: 'print'; memberId: string }
+
+const PROFILE_TABS: ProfileTab[] = [
+  'medications',
+  'allergies',
+  'conditions',
+  'vitals',
+  'vaccinations',
+]
+
+/** Positive integer query param (`scenario_id`, `id`), else null. */
+function parseId(value: string | null): number | null {
+  if (!value) return null
+  const parsed = Number(value)
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : null
+}
+
+function parseRoute(path: string): Route {
+  const qIndex = path.indexOf('?')
+  const pathname = qIndex === -1 ? path : path.slice(0, qIndex)
+  const query = qIndex === -1 ? '' : path.slice(qIndex + 1)
+  const params = new URLSearchParams(query)
+  const brief = /^\/print-brief\/([^/?#]+)/.exec(pathname)
+  if (brief) return { name: 'print', memberId: decodeURIComponent(brief[1]) }
+  if (pathname.startsWith('/timeline')) {
+    // /timeline?year=2025&scenario_id=3&condition_id=7 pre-selects a year /
+    // episode / condition lens.
+    const year = params.get('year')
+    return {
+      name: 'timeline',
+      year: year && year.trim() ? year : null,
+      scenarioId: parseId(params.get('scenario_id')),
+      conditionId: parseId(params.get('condition_id')),
+    }
+  }
+  if (pathname.startsWith('/reports')) {
+    // /reports?doc=<id>&scenario_id=3&condition_id=7 pre-selects a document /
+    // episode / condition.
+    const doc = params.get('doc')
+    return {
+      name: 'reports',
+      docId: doc && doc.trim() ? doc : null,
+      scenarioId: parseId(params.get('scenario_id')),
+      conditionId: parseId(params.get('condition_id')),
+    }
+  }
+  if (pathname.startsWith('/labs')) {
+    // /labs?key=<encoded parameter key> pre-selects a parameter.
+    const key = params.get('key')
+    return { name: 'labs', key: key && key.trim() ? key : null }
+  }
+  if (pathname.startsWith('/profile')) {
+    // /profile?tab=medications&id=7 pre-selects a tab and highlights one row.
+    const tab = params.get('tab')
+    return {
+      name: 'profile',
+      tab: PROFILE_TABS.find((candidate) => candidate === tab) ?? null,
+      itemId: parseId(params.get('id')),
+    }
+  }
+  if (pathname.startsWith('/ask')) return { name: 'ask' }
+  return { name: 'overview' }
+}
+
+const ACTIVE_MEMBER_KEY = 'kindesk.activeMember'
+
+export default function App() {
+  const [phase, setPhase] = useState<'boot' | 'login' | 'app'>('boot')
+  const [route, setRoute] = useState<Route>(
+    parseRoute(window.location.pathname + window.location.search),
+  )
+
+  const [members, setMembers] = useState<Member[]>([])
+  const [activeMemberId, setActiveMemberId] = useState<string | null>(
+    () => localStorage.getItem(ACTIVE_MEMBER_KEY),
+  )
+  const [overview, setOverview] = useState<MemberOverview | null>(null)
+  const [overviewLoading, setOverviewLoading] = useState(false)
+  const [status, setStatus] = useState<SystemStatus | null>(null)
+
+  const [settingsOpen, setSettingsOpen] = useState(false)
+  const [memberModal, setMemberModal] = useState<{ open: boolean; member: Member | null }>({
+    open: false,
+    member: null,
+  })
+  const [uploadModal, setUploadModal] = useState<{
+    open: boolean
+    kind: 'lab_pdf' | 'scan' | 'dicom' | null
+  }>({ open: false, kind: null })
+
+  const [selectedDocId, setSelectedDocId] = useState<string | null>(null)
+  const [docsVersion, setDocsVersion] = useState(0)
+  const [dataVersion, setDataVersion] = useState(0)
+  const [chatVersion, setChatVersion] = useState(0)
+  const [pendingQuestion, setPendingQuestion] = useState<string | null>(null)
+
+  const navigate = useCallback((path: string) => {
+    window.history.pushState({}, '', path)
+    setRoute(parseRoute(path))
+    window.scrollTo({ top: 0 })
+  }, [])
+
+  useEffect(() => {
+    const onPop = () => setRoute(parseRoute(window.location.pathname + window.location.search))
+    window.addEventListener('popstate', onPop)
+    return () => window.removeEventListener('popstate', onPop)
+  }, [])
+
+  // A /reports?doc=… deep link (Timeline, Overview, Labs, back/forward) must
+  // select that document — the URL is the source of truth for the selection.
+  useEffect(() => {
+    if (route.name === 'reports' && route.docId) setSelectedDocId(route.docId)
+  }, [route])
+
+  // ------------------------------------------------------------ boot & auth
+  const enterApp = useCallback(async () => {
+    try {
+      const [memberList, systemStatus] = await Promise.all([listMembers(), getSystemStatus()])
+      setMembers(memberList)
+      setStatus(systemStatus)
+      setActiveMemberId((prev) => {
+        const valid = prev && memberList.some((m) => m.id === prev) ? prev : memberList[0]?.id ?? null
+        if (valid) localStorage.setItem(ACTIVE_MEMBER_KEY, valid)
+        return valid
+      })
+      setPhase('app')
+    } catch {
+      setPhase('login')
+    }
+  }, [])
+
+  useEffect(() => {
+    let cancelled = false
+    getAuthStatus()
+      .then((auth) => {
+        if (cancelled) return
+        if (auth.authenticated || auth.auth_disabled) void enterApp()
+        else setPhase('login')
+      })
+      .catch(() => {
+        if (!cancelled) setPhase('login')
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [enterApp])
+
+  // Session expiry (401 anywhere) → clean transition back to the login gate.
+  useEffect(() => {
+    const unregister = registerUnauthorizedHandler(() => {
+      setPhase('login')
+      setMembers([])
+      setOverview(null)
+      setStatus(null)
+      setActiveMemberId(null)
+      setSelectedDocId(null)
+      navigate('/')
+    })
+    return unregister
+  }, [navigate])
+
+  // ------------------------------------------------------------- data loads
+  const refreshAll = useCallback(async () => {
+    try {
+      const [memberList, systemStatus] = await Promise.all([listMembers(), getSystemStatus()])
+      setMembers(memberList)
+      setStatus(systemStatus)
+      setActiveMemberId((prev) => {
+        const valid = prev && memberList.some((m) => m.id === prev) ? prev : memberList[0]?.id ?? null
+        if (valid) localStorage.setItem(ACTIVE_MEMBER_KEY, valid)
+        return valid
+      })
+      setDataVersion((v) => v + 1)
+    } catch {
+      /* transient — keep current snapshot */
+    }
+  }, [])
+
+  const refreshCounts = useCallback(() => {
+    getSystemStatus()
+      .then(setStatus)
+      .catch(() => undefined)
+  }, [])
+
+  const onCountChanged = useCallback(() => {
+    refreshCounts()
+    setDataVersion((v) => v + 1)
+  }, [refreshCounts])
+
+  const activeMember = members.find((m) => m.id === activeMemberId) ?? null
+
+  useEffect(() => {
+    if (phase !== 'app' || !activeMemberId) {
+      setOverview(null)
+      return
+    }
+    let cancelled = false
+    setOverviewLoading(true)
+    getOverview(activeMemberId)
+      .then((ov) => {
+        if (!cancelled) setOverview(ov)
+      })
+      .catch(() => {
+        if (!cancelled) setOverview(null)
+      })
+      .finally(() => {
+        if (!cancelled) setOverviewLoading(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [phase, activeMemberId, members.length, dataVersion])
+
+  const selectMember = useCallback(
+    (id: string) => {
+      // No-op when the member is already active: clicking the active pill or
+      // saving Edit Profile for it must never blank the Overview.
+      if (id === activeMemberId) return
+      setActiveMemberId(id)
+      localStorage.setItem(ACTIVE_MEMBER_KEY, id)
+      setSelectedDocId(null)
+      setOverview(null)
+    },
+    [activeMemberId],
+  )
+
+  // ------------------------------------------------------------- handoffs
+  const quickAsk = useCallback(
+    (question: string) => {
+      setPendingQuestion(question)
+      navigate('/ask')
+    },
+    [navigate],
+  )
+
+  const openUpload = useCallback((kind: 'lab_pdf' | 'scan' | 'dicom') => {
+    setUploadModal({ open: true, kind })
+  }, [])
+
+  const onUploaded = useCallback(
+    (docId: string, closeModal = true) => {
+      if (closeModal) setUploadModal({ open: false, kind: null })
+      setSelectedDocId(docId)
+      setDocsVersion((v) => v + 1)
+      setDataVersion((v) => v + 1)
+      if (closeModal) navigate('/reports')
+      refreshCounts()
+    },
+    [navigate, refreshCounts],
+  )
+
+  async function onLogout() {
+    try {
+      await apiLogout()
+    } finally {
+      setPhase('login')
+      setMembers([])
+      setOverview(null)
+      setStatus(null)
+      setActiveMemberId(null)
+      setSelectedDocId(null)
+      navigate('/')
+    }
+  }
+
+  // ---------------------------------------------------------------- renders
+  if (phase === 'boot') {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-backdrop">
+        <Loader2 size={22} className="animate-spin text-sage" aria-label="Loading KinDesk" />
+      </div>
+    )
+  }
+
+  if (phase === 'login') {
+    return <LoginGate onSuccess={enterApp} />
+  }
+
+  // Print brief: standalone light-paper surface (no app chrome).
+  if (route.name === 'print') {
+    return <PrintBriefView memberId={route.memberId} onBack={() => navigate('/')} />
+  }
+
+  const navRoute: RouteName = route.name
+
+  return (
+    <div className="min-h-screen bg-canvas">
+      <Header
+        members={members}
+        activeMemberId={activeMemberId}
+        onSelectMember={selectMember}
+        onAddMember={() => setMemberModal({ open: true, member: null })}
+        status={status}
+        onOpenSettings={() => setSettingsOpen(true)}
+        onLogout={() => void onLogout()}
+      />
+      <NavBar
+        route={navRoute}
+        onNavigate={navigate}
+        status={status}
+        onOpenSettings={() => setSettingsOpen(true)}
+      />
+
+      <main>
+        {route.name === 'overview' && (
+          <OverviewView
+            member={activeMember}
+            hasMembers={members.length > 0}
+            overview={overview}
+            loading={overviewLoading}
+            status={status}
+            onEditProfile={() =>
+              activeMember && setMemberModal({ open: true, member: activeMember })
+            }
+            onQuickAsk={quickAsk}
+            onOpenUpload={openUpload}
+            onOpenDoc={(docId) => navigate(`/reports?doc=${encodeURIComponent(docId)}`)}
+            onOpenTimeline={() => navigate('/timeline')}
+            onOpenLabTrend={(key) => navigate(`/labs?key=${encodeURIComponent(key)}`)}
+            onOpenVaccinations={() => navigate('/profile?tab=vaccinations')}
+            onPrintBrief={() => activeMember && navigate(`/print-brief/${activeMember.id}`)}
+            onAddMember={() => setMemberModal({ open: true, member: null })}
+            onMembersChanged={() => void refreshAll()}
+          />
+        )}
+
+        {route.name === 'timeline' &&
+          (activeMember ? (
+            <TimelineView
+              key={activeMember.id}
+              memberId={activeMember.id}
+              firstName={activeMember.name.trim().split(/\s+/)[0]}
+              initialYear={route.year}
+              initialScenarioId={route.scenarioId}
+              initialConditionId={route.conditionId}
+              onOpenDoc={(docId) => navigate(`/reports?doc=${encodeURIComponent(docId)}`)}
+              onOpenScenario={(scenarioId) => navigate(`/reports?scenario_id=${scenarioId}`)}
+              onOpenLabTrend={(key) => navigate(`/labs?key=${encodeURIComponent(key)}`)}
+              onOpenProfile={(tab, itemId) =>
+                navigate(`/profile?tab=${tab}${itemId ? `&id=${itemId}` : ''}`)
+              }
+              onDataChanged={onCountChanged}
+            />
+          ) : (
+            <p className="mx-auto max-w-7xl px-6 py-16 text-center text-sm text-ink3">
+              Add a family member first to see their health timeline.
+            </p>
+          ))}
+
+        {route.name === 'reports' &&
+          (activeMember ? (
+            <ReportsStudioView
+              key={activeMember.id}
+              memberId={activeMember.id}
+              firstName={activeMember.name.trim().split(/\s+/)[0]}
+              formerNames={activeMember.former_names ?? []}
+              selectedDocId={selectedDocId}
+              onSelectDoc={setSelectedDocId}
+              initialScenarioId={route.scenarioId}
+              initialConditionId={route.conditionId}
+              onUploadRequest={openUpload}
+              docsVersion={docsVersion}
+              onCountChanged={onCountChanged}
+              onMemberUpdated={() => void refreshAll()}
+              onAskAboutDoc={quickAsk}
+            />
+          ) : (
+            <p className="mx-auto max-w-7xl px-6 py-16 text-center text-sm text-ink3">
+              Add a family member first to see their reports &amp; scans.
+            </p>
+          ))}
+
+        {route.name === 'labs' &&
+          (activeMember ? (
+            <LabsView
+              key={activeMember.id}
+              memberId={activeMember.id}
+              firstName={activeMember.name.trim().split(/\s+/)[0]}
+              initialKey={route.key}
+              onOpenDoc={(docId) => navigate(`/reports?doc=${encodeURIComponent(docId)}`)}
+              onAskAboutLab={quickAsk}
+            />
+          ) : (
+            <p className="mx-auto max-w-7xl px-6 py-16 text-center text-sm text-ink3">
+              Add a family member first to see their lab trends.
+            </p>
+          ))}
+
+        {route.name === 'profile' &&
+          (activeMember ? (
+            <ClinicalProfileView
+              key={activeMember.id}
+              memberId={activeMember.id}
+              firstName={activeMember.name.trim().split(/\s+/)[0]}
+              initialTab={route.tab}
+              highlightItemId={route.itemId}
+              onOpenDoc={(docId) => navigate(`/reports?doc=${encodeURIComponent(docId)}`)}
+              onOpenConditionTimeline={(conditionId) =>
+                navigate(`/timeline?condition_id=${conditionId}`)
+              }
+            />
+          ) : (
+            <p className="mx-auto max-w-7xl px-6 py-16 text-center text-sm text-ink3">
+              Add a family member first to see their clinical profile.
+            </p>
+          ))}
+
+        {route.name === 'ask' &&
+          (activeMember ? (
+            <AskKinDeskView
+              key={`${activeMember.id}-${chatVersion}`}
+              memberId={activeMember.id}
+              firstName={activeMember.name.trim().split(/\s+/)[0]}
+              autoQuestion={pendingQuestion}
+              onAutoQuestionHandled={() => setPendingQuestion(null)}
+            />
+          ) : (
+            <p className="mx-auto max-w-7xl px-6 py-16 text-center text-sm text-ink3">
+              Add a family member first to start asking questions.
+            </p>
+          ))}
+      </main>
+
+      {settingsOpen && (
+        <SettingsModal
+          onClose={() => setSettingsOpen(false)}
+          onDataChanged={() => {
+            void refreshAll()
+            setSelectedDocId(null)
+            setDocsVersion((v) => v + 1)
+            setChatVersion((v) => v + 1)
+          }}
+        />
+      )}
+
+      {memberModal.open && (
+        <MemberModal
+          member={memberModal.member}
+          onClose={() => setMemberModal({ open: false, member: null })}
+          onSaved={(saved) => {
+            setMemberModal({ open: false, member: null })
+            void refreshAll().then(() => {
+              selectMember(saved.id)
+            })
+          }}
+          onDeleted={(deletedId) => {
+            setMemberModal({ open: false, member: null })
+            if (activeMemberId === deletedId) setSelectedDocId(null)
+            void refreshAll()
+          }}
+        />
+      )}
+
+      {uploadModal.open && activeMember && (
+        <UploadModal
+          memberId={activeMember.id}
+          initialKind={uploadModal.kind}
+          onClose={(uploadedAny) => {
+            setUploadModal({ open: false, kind: null })
+            if (uploadedAny) navigate('/reports')
+          }}
+          onUploaded={onUploaded}
+        />
+      )}
+    </div>
+  )
+}

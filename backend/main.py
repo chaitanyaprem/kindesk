@@ -1,0 +1,132 @@
+"""KinDesk FastAPI application factory (Linux Edition)."""
+from __future__ import annotations
+
+import logging
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+
+from .auth import SecurityHeadersMiddleware
+from .config import DEFAULT_AUTH_PASSPHRASE, MIN_PASSPHRASE_LENGTH, Settings
+from .db import get_connection, init_db
+from .guidelines import seed_guidelines_fts
+from .ingestion import IngestionWorker
+from .llm_router import LLMRouter
+from .routers import chat as chat_routes
+from .routers import auth as auth_routes
+from .routers import clinical as clinical_routes
+from .routers import dicom as dicom_routes
+from .routers import documents as documents_routes
+from .routers import labs as labs_routes
+from .routers import members as members_routes
+from .routers import scenarios as scenarios_routes
+from .routers import system as system_routes
+from .routers import timeline as timeline_routes
+from .vault import init_vault
+
+
+_DEFAULT_FRONTEND_DIST = Path(__file__).resolve().parent.parent / "frontend" / "dist"
+_LOGGER = logging.getLogger("kindesk.startup")
+_LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
+
+
+def _validate_auth_settings(settings: Settings) -> None:
+    """Fail closed if auth is enabled with the placeholder or an empty/short passphrase."""
+    if settings.auth_disabled:
+        if settings.host not in _LOOPBACK_HOSTS:
+            _LOGGER.warning(
+                "KINDESK_AUTH_DISABLED=true with non-loopback host %s — do not expose publicly.",
+                settings.host,
+            )
+        return
+    phrase = (settings.auth_passphrase or "").strip()
+    if not phrase or phrase == DEFAULT_AUTH_PASSPHRASE or len(phrase) < MIN_PASSPHRASE_LENGTH:
+        raise RuntimeError(
+            "Refusing to start KinDesk with the default or weak KINDESK_AUTH_PASSPHRASE. "
+            f"Set a unique passphrase (at least {MIN_PASSPHRASE_LENGTH} characters) in .env, "
+            "or set KINDESK_AUTH_DISABLED=true for local-only development."
+        )
+
+
+def create_app(settings: Settings | None = None, frontend_dist: str | Path | None = None) -> FastAPI:
+    if settings is None:
+        settings = Settings()
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        _validate_auth_settings(settings)
+        # Vault + schema are materialized at startup only, never at import time,
+        # so tests can construct isolated apps cleanly.
+        init_vault(Path(settings.data_dir))
+        init_db(settings.db_path)
+        # Curated offline guideline library (idempotent FTS5 seed).
+        conn = get_connection(settings.db_path)
+        try:
+            seed_guidelines_fts(conn)
+        finally:
+            conn.close()
+        # Crash recovery: stale 'running' jobs resume as 'queued' automatically.
+        await app.state.ingestion_worker.start()
+        try:
+            yield
+        finally:
+            await app.state.ingestion_worker.stop()
+
+    app = FastAPI(
+        title="KinDesk",
+        version="0.1.0",
+        lifespan=lifespan,
+        docs_url="/docs" if settings.enable_api_docs else None,
+        redoc_url="/redoc" if settings.enable_api_docs else None,
+        openapi_url="/openapi.json" if settings.enable_api_docs else None,
+    )
+    app.state.settings = settings
+    app.state.llm_router = LLMRouter(settings)
+    app.state.ingestion_worker = IngestionWorker(settings, app.state.llm_router)
+    app.add_middleware(SecurityHeadersMiddleware)
+    app.include_router(auth_routes.router)
+    app.include_router(members_routes.router)
+    app.include_router(documents_routes.router)
+    app.include_router(dicom_routes.router)
+    app.include_router(scenarios_routes.router)
+    app.include_router(labs_routes.router)
+    app.include_router(clinical_routes.router)
+    app.include_router(chat_routes.router)
+    app.include_router(system_routes.router)
+    app.include_router(timeline_routes.router)
+
+    # --- Single-port SPA serving (registered AFTER every /api/* router, so the
+    # API surface always wins: unknown /api/* paths 404 as JSON, never HTML).
+    dist_dir = Path(frontend_dist) if frontend_dist is not None else _DEFAULT_FRONTEND_DIST
+    index_html = dist_dir / "index.html"
+    if dist_dir.is_dir() and index_html.is_file():
+        assets_dir = dist_dir / "assets"
+        if assets_dir.is_dir():
+            app.mount("/assets", StaticFiles(directory=assets_dir), name="spa-assets")
+
+        dist_root = dist_dir.resolve()
+
+        @app.get("/{full_path:path}")
+        async def spa_fallback(full_path: str):
+            """Serve a static file when it exists inside dist, else index.html
+            (client-side routes like /reports and /print-brief/<id> refresh)."""
+            if full_path == "api" or full_path.startswith("api/"):
+                raise HTTPException(status_code=404, detail="not found")
+            if not settings.enable_api_docs and full_path in ("docs", "redoc", "openapi.json"):
+                raise HTTPException(status_code=404, detail="not found")
+            candidate = (dist_root / full_path).resolve()
+            try:
+                candidate.relative_to(dist_root)
+            except ValueError:
+                # Path traversal attempt — never escape frontend/dist.
+                raise HTTPException(status_code=404, detail="not found")
+            if candidate.is_file():
+                return FileResponse(candidate)
+            return FileResponse(index_html)
+    return app
+
+
+app = create_app()
