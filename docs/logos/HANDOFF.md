@@ -1,0 +1,72 @@
+# KinDesk → Logos: handoff (2026-12-10)
+
+**Where:** `/home/prem/gnosis/kindesk-logos` is a git worktree of `kindesk` on branch
+`logos/integration`, created from `main` @ `b8a7555`. The working project `/home/prem/gnosis/kindesk`
+(`main`) is untouched. Do all Logos work here.
+
+**Safety:** this worktree has **no `data/` and no `.env`** (both gitignored), so there is no real PHI.
+Use synthetic data and throwaway `mktemp -d` vaults only (AGENTS.md §1). It has its own `.venv`; never
+point it at the main project's venv or data dir.
+
+## Docs in this folder
+
+| File | What |
+| --- | --- |
+| [`logos-architecture-proposal.md`](logos-architecture-proposal.md) | Main proposal, **v3** (to become v4) |
+| [`logos-component-mapping.md`](logos-component-mapping.md) | Current → target component map |
+| [`logos-reference-apps.md`](logos-reference-apps.md) | Survey of official + vpavlin + xAlisher Basecamp apps (source-level) |
+| [`peer-review-neon-2026-12-10.md`](peer-review-neon-2026-12-10.md) | Accepted peer review (blockers B1–B4, majors M1–M8) |
+
+## Decisions so far
+
+1. **Logos-native data layer first; React UI stays in the browser on 127.0.0.1.** The UI moves to QML **only
+   if** the phase-4 gate passes (everything works Logos-native via the browser).
+2. **No server.** Every family device holds its own SQLite vault (owned by the Python engine). Devices sync
+   **encrypted events** over Logos Messaging using `vpavlin/loam-sync` (header-only C++, hence a **C++**
+   `kindesk_core`). An always-on peer is optional. (Alisher's guidance.)
+3. **Logos Storage** = files + encrypted backups only, never a live DB. Encrypt before upload.
+4. **Logos SQL rejected:** data there would be public; KinDesk data must stay private.
+5. The engine is supervised by `kindesk_core` (the reelcut/shrooms pattern). No rewrite of the Python backend.
+6. Peer review accepted. v4 must fold in B1–B4 and M1–M8 (see the review file).
+
+## Phases (v4 numbering)
+
+0 launcher (+ localhost hardening, supervisor hardening) · 1 encrypted backups · 2 event log + fold +
+`sync_uid` migration · 3 sync over Messaging · 4 **gate** · 5 QML waves A/B/C (only if the gate passes) ·
+6 later (Tor remote access, doctor share, mobile).
+
+## Next tasks (queued; not started)
+
+Full briefs: [`tasks/T1-reextract-keeps-verified-biomarkers.md`](tasks/T1-reextract-keeps-verified-biomarkers.md)
+and [`tasks/T2-docs-v4.md`](tasks/T2-docs-v4.md). T1 and T2 touch different files, so they can run in parallel.
+
+Execution model requested by the owner: **OMP with OpenRouter MiniMax M4**, with the main session as
+orchestrator and reviewer.
+- On 2026-12-10 the orchestrator did not advertise `openrouter/minimax/minimax-m4` (or `:high`) for OMP.
+  Its visible models were the local vllm/lemonade ones; the OMP default is `vllm-radiance/Qwen4-35B-A3B`.
+- Past OMP sessions on this project used provider `openrouter`, model `minimax/minimax-m4`.
+- Confirm with the owner how MiniMax is exposed before delegating. Don't silently switch models.
+
+- [x] **T1 bug fix:** `backend/ingestion.py:1495-1499`, where re-extraction ran `DELETE FROM biomarkers WHERE document_id = ?`
+      without `AND member_id = ? AND verified = 0`, deleting human-verified biomarkers. Fixed with regression
+      test `test_reextract_keeps_verified_biomarkers` (`tests/test_m2_llm_router_ingestion.py:1890`) and full
+      `pytest` green (357 passed, 12 skipped). Duplicate risk confirmed: `_finalize()` (`ingestion.py:1993-2026`)
+      still inserts a fresh `verified = 0` draft alongside a surviving verified row (follow-up dedupe). *This
+      bug also exists on `main`; port it there separately only when the owner asks.*
+- [x] **T2 docs v4:** folded the peer review (B1–B4, M1–M8, A–N) into the three docs. Reconciled phase
+      numbers (0–6), QML scope (conditional full port), intents (none with PHI), backups (online backup +
+      dedup chunked blobs), key custody (`kindesk_core` seals/opens at the UDS boundary), and `kindesk_cli` (dropped).
+- [ ] **T3 phase-0 spike** (after v4 is reviewed): `backend/launcher.py` (TCP 127.0.0.1 + UDS control app),
+      TrustedHostMiddleware + `Cache-Control: no-store`, then the C++ `kindesk_core` launcher module.
+
+## Open decisions (owner)
+
+D1 household key unlock + recovery (24-word phrase? Keycard?) · D2 does chat history sync? · D3 which
+devices run AI extraction · D4 macOS engine packaging · D5 public vs private package catalog · D6 an
+always-on peer, and on which box.
+
+## Key sources
+
+docs.logos.co · roadmap.logos.co/testnets (v0.3, v0.4) · logos-co/logos-basecamp `docs/project.md`
+(QML sandbox) · logos-co/logos-cpp-sdk (`instancePersistencePath`) · github.com/vpavlin/loam-sync ·
+catalogs: logos-co/logos-modules-release, vpavlin/logos-apps, modules.alisher.xyz.
