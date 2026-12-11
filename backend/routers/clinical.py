@@ -32,6 +32,15 @@ from ..vaccines import (
     normalize_vaccine,
     parse_antigens,
 )
+from ..sync_fold import (
+    emit_local_delete,
+    emit_local_link_delete,
+    emit_local_link_upsert,
+    emit_local_patch,
+    emit_local_upsert,
+    is_demo_entity,
+    resolve_link_uids,
+)
 
 router = APIRouter(tags=["clinical"], dependencies=[Depends(require_auth)])
 
@@ -259,6 +268,17 @@ def _row(conn, table: str, member_id: str, row_id: int) -> dict:
     return dict(row)
 
 
+def _capture_delete(conn, table: str, member_id: str, row_id: int) -> tuple[str | None, bool]:
+    """``(sync_uid, is_demo)`` of a row about to be deleted — read BEFORE the delete."""
+    row = conn.execute(
+        f"SELECT * FROM {table} WHERE id = ? AND member_id = ?", (row_id, member_id)
+    ).fetchone()
+    if row is None:
+        return None, False
+    uid = str(row["sync_uid"] or "") or None
+    return uid, is_demo_entity(conn, table, row)
+
+
 def _apply_patch(conn, table: str, member_id: str, row_id: int, assignments: dict) -> dict:
     """Apply a partial update scoped to one member; 404 when the row is not theirs."""
     if not assignments:
@@ -456,6 +476,8 @@ def create_medication(member_id: str, body: MedicationCreate, request: Request) 
             ),
         )
         conn.commit()
+        emit_local_upsert(conn, "medications", cur.lastrowid)
+        conn.commit()
         return _enrich_medications(
             conn, member_id, [_row(conn, "medications", member_id, cur.lastrowid)]
         )[0]
@@ -484,6 +506,8 @@ def patch_medication(
             else:
                 assignments[key] = _text(value)
         row = _apply_patch(conn, "medications", member_id, med_id, assignments)
+        emit_local_patch(conn, "medications", med_id, assignments)
+        conn.commit()
         return _enrich_medications(conn, member_id, [row])[0]
     finally:
         conn.close()
@@ -494,12 +518,15 @@ def delete_medication(member_id: str, med_id: int, request: Request) -> dict:
     conn = _db(request)
     try:
         _require_member(conn, member_id)
+        sync_uid, is_demo = _capture_delete(conn, "medications", member_id, med_id)
         cur = conn.execute(
             "DELETE FROM medications WHERE id = ? AND member_id = ?", (med_id, member_id)
         )
         conn.commit()
         if cur.rowcount == 0:
             raise HTTPException(status_code=404, detail="medication not found")
+        emit_local_delete(conn, "medications", sync_uid, is_demo=is_demo)
+        conn.commit()
         return {"deleted": True, "id": med_id}
     finally:
         conn.close()
@@ -550,6 +577,8 @@ def create_allergy(member_id: str, body: AllergyCreate, request: Request) -> dic
             ),
         )
         conn.commit()
+        emit_local_upsert(conn, "allergies", cur.lastrowid)
+        conn.commit()
         return _row(conn, "allergies", member_id, cur.lastrowid)
     finally:
         conn.close()
@@ -577,7 +606,10 @@ def patch_allergy(
                 assignments["document_id"] = _document_id(conn, member_id, value)
             else:
                 assignments[key] = _text(value)
-        return _apply_patch(conn, "allergies", member_id, allergy_id, assignments)
+        row = _apply_patch(conn, "allergies", member_id, allergy_id, assignments)
+        emit_local_patch(conn, "allergies", allergy_id, assignments)
+        conn.commit()
+        return row
     finally:
         conn.close()
 
@@ -587,12 +619,15 @@ def delete_allergy(member_id: str, allergy_id: int, request: Request) -> dict:
     conn = _db(request)
     try:
         _require_member(conn, member_id)
+        sync_uid, is_demo = _capture_delete(conn, "allergies", member_id, allergy_id)
         cur = conn.execute(
             "DELETE FROM allergies WHERE id = ? AND member_id = ?", (allergy_id, member_id)
         )
         conn.commit()
         if cur.rowcount == 0:
             raise HTTPException(status_code=404, detail="allergy not found")
+        emit_local_delete(conn, "allergies", sync_uid, is_demo=is_demo)
+        conn.commit()
         return {"deleted": True, "id": allergy_id}
     finally:
         conn.close()
@@ -655,6 +690,8 @@ def create_condition(member_id: str, body: ConditionCreate, request: Request) ->
             ),
         )
         conn.commit()
+        emit_local_upsert(conn, "conditions", cur.lastrowid)
+        conn.commit()
         return _enrich_conditions(
             conn, member_id, [_row(conn, "conditions", member_id, cur.lastrowid)]
         )[0]
@@ -699,6 +736,8 @@ def patch_condition(
             assignments.get("resolved_on", existing["resolved_on"]),
         )
         row = _apply_patch(conn, "conditions", member_id, condition_id, assignments)
+        emit_local_patch(conn, "conditions", condition_id, assignments)
+        conn.commit()
         return _enrich_conditions(conn, member_id, [row])[0]
     finally:
         conn.close()
@@ -709,6 +748,7 @@ def delete_condition(member_id: str, condition_id: int, request: Request) -> dic
     conn = _db(request)
     try:
         _require_member(conn, member_id)
+        sync_uid, is_demo = _capture_delete(conn, "conditions", member_id, condition_id)
         cur = conn.execute(
             "DELETE FROM conditions WHERE id = ? AND member_id = ?",
             (condition_id, member_id),
@@ -716,6 +756,8 @@ def delete_condition(member_id: str, condition_id: int, request: Request) -> dic
         conn.commit()
         if cur.rowcount == 0:
             raise HTTPException(status_code=404, detail="condition not found")
+        emit_local_delete(conn, "conditions", sync_uid, is_demo=is_demo)
+        conn.commit()
         return {"deleted": True, "id": condition_id}
     finally:
         conn.close()
@@ -743,6 +785,8 @@ def attach_condition_document(
             (condition_id, document_id),
         )
         conn.commit()
+        emit_local_link_upsert(conn, "condition_documents", condition_id, document_id)
+        conn.commit()
         return {"attached": True, "condition_id": condition_id, "document_id": doc_id}
     finally:
         conn.close()
@@ -758,9 +802,19 @@ def detach_condition_document(
         _require_member(conn, member_id)
         _condition_id(conn, member_id, condition_id)
         document_id = _document_id(conn, member_id, doc_id)
+        parent_uid, document_uid = resolve_link_uids(
+            conn, "condition_documents", condition_id, document_id
+        )
+        is_demo = is_demo_entity(
+            conn, "conditions", _row(conn, "conditions", member_id, condition_id)
+        ) or is_demo_entity(conn, "documents", document_id)
         conn.execute(
             "DELETE FROM condition_documents WHERE condition_id = ? AND document_id = ?",
             (condition_id, document_id),
+        )
+        conn.commit()
+        emit_local_link_delete(
+            conn, "condition_documents", parent_uid, document_uid, is_demo=is_demo
         )
         conn.commit()
         return {"detached": True, "condition_id": condition_id, "document_id": doc_id}
@@ -884,6 +938,8 @@ def create_vital(member_id: str, body: VitalCreate, request: Request) -> dict:
             ),
         )
         conn.commit()
+        emit_local_upsert(conn, "vitals", cur.lastrowid)
+        conn.commit()
         return _row(conn, "vitals", member_id, cur.lastrowid)
     finally:
         conn.close()
@@ -894,12 +950,15 @@ def delete_vital(member_id: str, vital_id: int, request: Request) -> dict:
     conn = _db(request)
     try:
         _require_member(conn, member_id)
+        sync_uid, is_demo = _capture_delete(conn, "vitals", member_id, vital_id)
         cur = conn.execute(
             "DELETE FROM vitals WHERE id = ? AND member_id = ?", (vital_id, member_id)
         )
         conn.commit()
         if cur.rowcount == 0:
             raise HTTPException(status_code=404, detail="vital not found")
+        emit_local_delete(conn, "vitals", sync_uid, is_demo=is_demo)
+        conn.commit()
         return {"deleted": True, "id": vital_id}
     finally:
         conn.close()
@@ -1024,6 +1083,8 @@ def create_immunization(member_id: str, body: ImmunizationCreate, request: Reque
             ),
         )
         conn.commit()
+        emit_local_upsert(conn, "immunizations", cur.lastrowid)
+        conn.commit()
         return _enrich_immunization(_row(conn, "immunizations", member_id, cur.lastrowid))
     finally:
         conn.close()
@@ -1069,6 +1130,8 @@ def patch_immunization(
             if "vaccine_key" not in updates:
                 assignments["vaccine_key"] = normalized["vaccine_key"]
         row = _apply_patch(conn, "immunizations", member_id, imm_id, assignments)
+        emit_local_patch(conn, "immunizations", imm_id, assignments)
+        conn.commit()
         return _enrich_immunization(row)
     finally:
         conn.close()
@@ -1079,6 +1142,7 @@ def delete_immunization(member_id: str, imm_id: int, request: Request) -> dict:
     conn = _db(request)
     try:
         _require_member(conn, member_id)
+        sync_uid, is_demo = _capture_delete(conn, "immunizations", member_id, imm_id)
         cur = conn.execute(
             "DELETE FROM immunizations WHERE id = ? AND member_id = ?",
             (imm_id, member_id),
@@ -1086,6 +1150,8 @@ def delete_immunization(member_id: str, imm_id: int, request: Request) -> dict:
         conn.commit()
         if cur.rowcount == 0:
             raise HTTPException(status_code=404, detail="immunization not found")
+        emit_local_delete(conn, "immunizations", sync_uid, is_demo=is_demo)
+        conn.commit()
         return {"deleted": True, "id": imm_id}
     finally:
         conn.close()

@@ -202,6 +202,13 @@ def create_app(
     async def control_never_mounted() -> None:
         raise HTTPException(status_code=404, detail="not found")
 
+    # Same for the sync surface: /sync* exists only on the UDS app behind the
+    # control token, so the browser listener must 404 — never serve index.html.
+    @app.api_route("/sync", methods=_CONTROL_METHODS, include_in_schema=False)
+    @app.api_route("/sync/{rest_of_path:path}", methods=_CONTROL_METHODS, include_in_schema=False)
+    async def sync_never_mounted() -> None:
+        raise HTTPException(status_code=404, detail="not found")
+
     # --- Single-port SPA serving (registered AFTER every /api/* router, so the
     # API surface always wins: unknown /api/* paths 404 as JSON, never HTML).
     dist_dir = Path(frontend_dist) if frontend_dist is not None else _DEFAULT_FRONTEND_DIST

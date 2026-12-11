@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import json
 import sqlite3
 import time
 from collections.abc import Callable
@@ -18,11 +19,23 @@ from typing import TYPE_CHECKING
 from fastapi import Depends, FastAPI, HTTPException, Request
 
 from .backup import create_online_snapshot, delete_snapshot, validate_snapshot_id
+from .db import get_connection
+from .sync_fold import (
+    apply_sync_events,
+    emit_genesis_events,
+    ensure_device_id,
+    list_sync_events,
+)
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from .main import EngineRuntime
 
 MIN_CONTROL_TOKEN_LENGTH = 16
+# Hard ceiling on one sync page / one apply batch: keeps a single UDS call bounded.
+MAX_SYNC_PAGE = 1000
+# Hard ceiling on one apply request body (Minor 2 / B2): the batch is parsed
+# before anything touches SQLite, so an oversize body is refused, not buffered.
+MAX_SYNC_APPLY_BODY_BYTES = 8 * 1024 * 1024
 # Short on purpose: a URL handoff token is visible in /proc/<pid>/cmdline of the
 # browser process on a single-user desktop, so it must expire almost immediately.
 HANDOFF_TTL_SECONDS = 15.0
@@ -87,6 +100,98 @@ def create_control_app(
     # engine: two online backups (or a backup and a delete) would otherwise race
     # over the same staging root. The startup sweep is not guarded by this lock.
     snapshot_lock = asyncio.Lock()
+    # Serialises every sync read/apply/genesis against the same vault: the fold
+    # commits per event and must never interleave with a second apply batch.
+    sync_lock = asyncio.Lock()
+
+    def _read_sync_events(db_path, after_seq: int, limit: int) -> dict:
+        conn = get_connection(db_path)
+        try:
+            return list_sync_events(conn, after_seq=after_seq, limit=limit)
+        finally:
+            conn.close()
+
+    def _apply_sync(db_path, data_dir: Path, events: list) -> dict:
+        conn = get_connection(db_path)
+        try:
+            return apply_sync_events(conn, events, data_dir=data_dir)
+        finally:
+            conn.close()
+
+    def _emit_genesis(db_path) -> dict:
+        conn = get_connection(db_path)
+        try:
+            emitted = emit_genesis_events(conn)
+            return {"device_id": ensure_device_id(conn), "emitted": int(emitted)}
+        finally:
+            conn.close()
+
+    @app.get("/sync/events", dependencies=[control_auth])
+    @app.get("/control/sync/events", dependencies=[control_auth])
+    async def sync_events(after_seq: int = 0, limit: int = 500) -> dict:
+        """Pull one page of the local event log. ``payload`` is verbatim JSON text."""
+        if after_seq < 0 or not (1 <= limit <= MAX_SYNC_PAGE):
+            raise HTTPException(status_code=400, detail="invalid sync query parameters")
+        try:
+            return await asyncio.to_thread(
+                _read_sync_events, runtime.settings.db_path, after_seq, limit
+            )
+        except (RuntimeError, OSError, sqlite3.Error):
+            raise HTTPException(status_code=500, detail="sync read failed") from None
+
+    @app.post("/sync/apply", dependencies=[control_auth])
+    @app.post("/control/sync/apply", dependencies=[control_auth])
+    async def sync_apply(request: Request) -> dict:
+        """Fold a batch of remote events into the vault (idempotent by event_id)."""
+        declared = request.headers.get("content-length")
+        if declared is not None:
+            try:
+                if int(declared) > MAX_SYNC_APPLY_BODY_BYTES:
+                    raise HTTPException(status_code=413, detail="sync body too large")
+            except ValueError:
+                raise HTTPException(status_code=400, detail="invalid sync body") from None
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in request.stream():
+            total += len(chunk)
+            if total > MAX_SYNC_APPLY_BODY_BYTES:
+                raise HTTPException(status_code=413, detail="sync body too large")
+            chunks.append(chunk)
+        try:
+            body = json.loads(b"".join(chunks) or b"null")
+        except ValueError:
+            raise HTTPException(status_code=400, detail="invalid sync body") from None
+        events = body.get("events") if isinstance(body, dict) else None
+        if not isinstance(events, list) or len(events) > MAX_SYNC_PAGE:
+            raise HTTPException(status_code=400, detail="invalid sync body")
+        settings = runtime.settings
+        async with sync_lock:
+            try:
+                result = await asyncio.to_thread(
+                    _apply_sync,
+                    settings.db_path,
+                    Path(settings.data_dir),
+                    events,
+                )
+            except (RuntimeError, OSError, sqlite3.Error):
+                # Never echo the underlying message: it can name vault paths.
+                raise HTTPException(status_code=500, detail="sync apply failed") from None
+        return {
+            "applied": int(result.get("applied", 0)),
+            "skipped": int(result.get("skipped", 0)),
+            "deferred": int(result.get("deferred", 0)),
+            "rejected": int(result.get("rejected", 0)),
+        }
+
+    @app.post("/sync/genesis", dependencies=[control_auth])
+    @app.post("/control/sync/genesis", dependencies=[control_auth])
+    async def sync_genesis() -> dict:
+        """Emit one idempotent genesis event per pre-existing non-demo row."""
+        async with sync_lock:
+            try:
+                return await asyncio.to_thread(_emit_genesis, runtime.settings.db_path)
+            except (RuntimeError, OSError, sqlite3.Error):
+                raise HTTPException(status_code=500, detail="sync genesis failed") from None
 
     @app.get("/control/health", dependencies=[control_auth])
     async def control_health() -> dict:

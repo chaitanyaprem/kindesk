@@ -53,6 +53,16 @@ from .normalizer import (
     resolve_observed_on,
     urine_microscopy_remap,
 )
+from .sync_fold import (
+    emit_local_delete,
+    emit_local_extraction_completed,
+    emit_local_patch,
+    emit_local_upsert,
+    ensure_device_id,
+    ensure_row_sync_uid,
+    hlc_tick,
+    resolve_vault_member_relpath,
+)
 from .vaccines import normalize_vaccine
 from .vault import ensure_member_files_dir, write_private_bytes
 
@@ -1286,6 +1296,7 @@ class IngestionWorker:
                     (doc_id, member_id, now, now),
                 )
                 conn.commit()
+                self._emit_document_tree(conn, doc_id)
                 upload_res = self._upload_result(conn, doc_id)
             else:
                 self._insert_page_rows(conn, doc_id, page_entries)
@@ -1297,6 +1308,7 @@ class IngestionWorker:
                 )
                 sync_document_fts(conn, doc_id)
                 conn.commit()
+                self._emit_document_tree(conn, doc_id)
                 upload_res = self._upload_result(conn, doc_id)
         finally:
             conn.close()
@@ -1319,6 +1331,15 @@ class IngestionWorker:
         )
         self._wakeup.set()
         return upload_res
+
+    def _emit_document_tree(self, conn, doc_id: str) -> None:
+        """Capture a freshly written document and its rendered pages."""
+        emit_local_upsert(conn, "documents", doc_id)
+        for (page_id,) in conn.execute(
+            "SELECT id FROM document_pages WHERE document_id = ? ORDER BY id", (doc_id,)
+        ).fetchall():
+            emit_local_upsert(conn, "document_pages", page_id)
+        conn.commit()
 
     def _upload_result_sync(self, doc_id: str) -> dict:
         conn = get_connection(self.db_path)
@@ -1470,6 +1491,7 @@ class IngestionWorker:
                 )
             sync_document_fts(conn, doc_id)
             conn.commit()
+            self._emit_document_tree(conn, doc_id)
         finally:
             conn.close()
 
@@ -1511,6 +1533,26 @@ class IngestionWorker:
             if not pages:
                 raise ValueError("Document pages not available for re-extraction")
             now = _utcnow()
+            # B6: the unverified drafts this re-extraction drops are tombstoned
+            # explicitly, so a peer converges even when it never sees the
+            # ``extraction.reextract`` event (e.g. it was offline mid-run).
+            is_demo = bool(document["is_demo"])
+            doomed: list[tuple[str, str]] = []
+            for table in (
+                "biomarkers",
+                "medications",
+                "allergies",
+                "conditions",
+                "vitals",
+                "immunizations",
+            ):
+                for (uid,) in conn.execute(
+                    f"SELECT sync_uid FROM {table}"
+                    " WHERE document_id = ? AND member_id = ? AND verified = 0",
+                    (doc_id, member_id),
+                ).fetchall():
+                    if uid:
+                        doomed.append((table, str(uid)))
             conn.execute(
                 "DELETE FROM biomarkers WHERE document_id = ? AND member_id = ?"
                 " AND verified = 0",
@@ -1530,6 +1572,8 @@ class IngestionWorker:
                     " AND verified = 0",
                     (doc_id, member_id),
                 )
+            for table, uid in doomed:
+                emit_local_delete(conn, table, uid, is_demo=is_demo)
             conn.execute(
                 "UPDATE documents SET status = 'queued', error_message = NULL,"
                 " updated_at = ? WHERE id = ?",
@@ -1617,6 +1661,10 @@ class IngestionWorker:
                     " updated_at = ? WHERE id = ?",
                     (str(exc)[:500], now, doc_id),
                 )
+                # The failure state is part of the synced document state.
+                emit_local_patch(
+                    conn, "documents", doc_id, ("status", "error_message")
+                )
                 conn.commit()
             finally:
                 conn.close()
@@ -1663,7 +1711,7 @@ class IngestionWorker:
             and len(pages) == 1
             and doc_kind not in ("lab_pdf", "lab", "prescription", "vaccination_card")
         ):
-            return await self._extract_scan_walkthrough(pages)
+            return await self._extract_scan_walkthrough(pages, doc["member_id"])
 
         total_text_chars = sum(len((p["extracted_text"] or "").strip()) for p in pages)
         text_mode = total_text_chars >= _MIN_USABLE_TEXT_CHARS
@@ -1745,7 +1793,7 @@ class IngestionWorker:
                 )
             else:
                 parsed, tier, reasoning = await self._extract_vision_chunk(
-                    chunk, total_pages
+                    chunk, total_pages, doc["member_id"]
                 )
             reasonings = [reasoning] if reasoning else []
             return [(page_nums, parsed)], [tier], reasonings, [], None
@@ -1808,8 +1856,22 @@ class IngestionWorker:
             {"type": "status", "state": "running", "stage": stage, "progress": progress},
         )
 
+    def _safe_page_image_path(self, member_id: str, relpath: object) -> Path | None:
+        """Resolve a stored page relpath strictly inside this member's vault dir.
+
+        B1: a crafted ``image_relpath`` must never turn a vision extraction into
+        an arbitrary file read — an unsafe path is skipped, not opened.
+        """
+        try:
+            return resolve_vault_member_relpath(self.data_dir, member_id, relpath)
+        except ValueError:
+            logger.warning(
+                "ingestion: refusing unsafe page relpath for member %s", member_id
+            )
+            return None
+
     async def _extract_scan_walkthrough(
-        self, pages
+        self, pages, member_id: str
     ) -> tuple[dict, str | None, str]:
         """Single-image upload: one vision walkthrough call (unchanged path)."""
         content_parts: list[dict] = [
@@ -1819,8 +1881,8 @@ class IngestionWorker:
             relpath = page["image_relpath"]
             if not relpath:
                 continue
-            img_path = self.data_dir / relpath
-            if not img_path.is_file():
+            img_path = self._safe_page_image_path(member_id, relpath)
+            if img_path is None or not img_path.is_file():
                 continue
             b64 = base64.b64encode(img_path.read_bytes()).decode("ascii")
             content_parts.append(
@@ -1878,7 +1940,7 @@ class IngestionWorker:
         return parsed, result.get("tier"), result.get("thinking") or ""
 
     async def _extract_vision_chunk(
-        self, chunk: list, total_pages: int
+        self, chunk: list, total_pages: int, member_id: str
     ) -> tuple[dict, str | None, str]:
         first_p = int(chunk[0]["page_num"])
         last_p = int(chunk[-1]["page_num"])
@@ -1893,8 +1955,8 @@ class IngestionWorker:
             relpath = page["image_relpath"]
             if not relpath:
                 continue
-            img_path = self.data_dir / relpath
-            if not img_path.is_file():
+            img_path = self._safe_page_image_path(member_id, relpath)
+            if img_path is None or not img_path.is_file():
                 continue
             b64 = base64.b64encode(img_path.read_bytes()).decode("ascii")
             content_parts.append(
@@ -1979,7 +2041,18 @@ class IngestionWorker:
                     doc_id,
                 )
                 return
+            extraction_run_id = f"{hlc_tick(conn)}@{ensure_device_id(conn)}"
+            document_uid = ensure_row_sync_uid(conn, "documents", doc_id)
+            is_reextract = bool(
+                document_uid
+                and conn.execute(
+                    "SELECT 1 FROM sync_extraction_runs"
+                    " WHERE document_sync_uid = ? LIMIT 1",
+                    (document_uid,),
+                ).fetchone()
+            )
             biomarker_count = 0
+            biomarker_ids: list[int] = []
             observed_dates: list[str] = []
             lab_results = extraction.get("lab_results")
             if isinstance(lab_results, list):
@@ -2009,7 +2082,7 @@ class IngestionWorker:
                     if observed:
                         observed_dates.append(observed)
                     page_num = item.get("page_num")
-                    conn.execute(
+                    cur = conn.execute(
                         "INSERT INTO biomarkers (document_id, member_id, canonical_key,"
                         " display_name, raw_name, method, loinc_code, value_num,"
                         " value_text, comparator, unit, ucum_code, raw_value_num,"
@@ -2042,6 +2115,7 @@ class IngestionWorker:
                             now,
                         ),
                     )
+                    biomarker_ids.append(cur.lastrowid)
                     biomarker_count += 1
 
             # AI-extracted clinical entities land as "Needs review" (verified = 0).
@@ -2049,6 +2123,24 @@ class IngestionWorker:
             # wipe a user-set report_date on re-extract.
             biomarker_date = max(observed_dates) if observed_dates else None
             report_date = extracted_date or biomarker_date or existing_report_date
+            # Rows this run creates, discovered by diffing the document's rows
+            # around the (dedupe-aware) insert helper.
+            tracked_tables = (
+                "medications",
+                "allergies",
+                "conditions",
+                "vitals",
+                "immunizations",
+            )
+            before = {
+                table: {
+                    row[0]
+                    for row in conn.execute(
+                        f"SELECT id FROM {table} WHERE document_id = ?", (doc_id,)
+                    ).fetchall()
+                }
+                for table in tracked_tables
+            }
             store_extracted_clinical_entities(
                 conn,
                 doc_id=doc_id,
@@ -2057,6 +2149,14 @@ class IngestionWorker:
                 report_date=report_date,
                 now=now,
             )
+            clinical_rows: list[tuple[str, int]] = []
+            for table in tracked_tables:
+                for (row_id,) in conn.execute(
+                    f"SELECT id FROM {table} WHERE document_id = ? ORDER BY id",
+                    (doc_id,),
+                ).fetchall():
+                    if row_id not in before[table]:
+                        clinical_rows.append((table, row_id))
 
             updates: dict = {
                 "status": "completed",
@@ -2090,6 +2190,37 @@ class IngestionWorker:
             )
             # summary / title / provider_org changed: refresh the search mirror.
             sync_document_fts(conn, doc_id)
+            conn.commit()
+
+            # Sync capture: this run's rows carry the same extraction_run_id so a
+            # peer can drop the loser of two concurrent extractions (§3.4).
+            emit_local_upsert(
+                conn, "documents", doc_id, extraction_run_id=extraction_run_id
+            )
+            for (page_id,) in conn.execute(
+                "SELECT id FROM document_pages WHERE document_id = ? ORDER BY id",
+                (doc_id,),
+            ).fetchall():
+                emit_local_upsert(
+                    conn,
+                    "document_pages",
+                    page_id,
+                    extraction_run_id=extraction_run_id,
+                )
+            for biomarker_id in biomarker_ids:
+                emit_local_upsert(
+                    conn,
+                    "biomarkers",
+                    biomarker_id,
+                    extraction_run_id=extraction_run_id,
+                )
+            for table, row_id in clinical_rows:
+                emit_local_upsert(
+                    conn, table, row_id, extraction_run_id=extraction_run_id
+                )
+            emit_local_extraction_completed(
+                conn, doc_id, extraction_run_id, is_reextract=is_reextract
+            )
             conn.commit()
         finally:
             conn.close()

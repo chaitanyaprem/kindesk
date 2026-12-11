@@ -15,6 +15,15 @@ from pydantic import BaseModel
 
 from ..auth import require_auth
 from ..db import SCENARIO_STATUSES, get_connection, get_member
+from ..sync_fold import (
+    emit_local_delete,
+    emit_local_link_delete,
+    emit_local_link_upsert,
+    emit_local_patch,
+    emit_local_upsert,
+    is_demo_entity,
+    resolve_link_uids,
+)
 
 router = APIRouter(tags=["scenarios"], dependencies=[Depends(require_auth)])
 
@@ -265,6 +274,8 @@ def create_scenario(member_id: str, body: ScenarioCreate, request: Request):
             ),
         )
         conn.commit()
+        emit_local_upsert(conn, "scenarios", cursor.lastrowid)
+        conn.commit()
         return _scenario(conn, member_id, cursor.lastrowid)
     finally:
         conn.close()
@@ -305,6 +316,8 @@ def patch_scenario(
                 (*updates.values(), scenario_id, member_id),
             )
             conn.commit()
+            emit_local_patch(conn, "scenarios", scenario_id, updates)
+            conn.commit()
         return _scenario(conn, member_id, scenario_id)
     finally:
         conn.close()
@@ -317,10 +330,14 @@ def delete_scenario(member_id: str, scenario_id: int, request: Request):
     conn = _db(request)
     try:
         _require_member(conn, member_id)
-        _require_scenario(conn, member_id, scenario_id)
+        existing = _require_scenario(conn, member_id, scenario_id)
+        sync_uid = str(existing.get("sync_uid") or "") or None
+        is_demo = is_demo_entity(conn, "scenarios", existing)
         conn.execute(
             "DELETE FROM scenarios WHERE id = ? AND member_id = ?", (scenario_id, member_id)
         )
+        conn.commit()
+        emit_local_delete(conn, "scenarios", sync_uid, is_demo=is_demo)
         conn.commit()
         return {"deleted": True, "id": scenario_id}
     finally:
@@ -360,6 +377,8 @@ def bulk_attach_documents(
             )
             if cur.rowcount > 0:
                 attached += 1
+                emit_local_link_upsert(conn, "scenario_documents", scenario_id, doc_id)
+                conn.commit()
         conn.commit()
         return {
             "attached": attached,
@@ -387,6 +406,8 @@ def attach_document(
             (scenario_id, doc_id),
         )
         conn.commit()
+        emit_local_link_upsert(conn, "scenario_documents", scenario_id, doc_id)
+        conn.commit()
         return {"attached": True, "scenario_id": scenario_id, "document_id": doc_id}
     finally:
         conn.close()
@@ -401,9 +422,19 @@ def detach_document(
     try:
         _require_member(conn, member_id)
         _require_scenario(conn, member_id, scenario_id)
+        parent_uid, document_uid = resolve_link_uids(
+            conn, "scenario_documents", scenario_id, doc_id
+        )
+        is_demo = is_demo_entity(
+            conn, "scenarios", _require_scenario(conn, member_id, scenario_id)
+        ) or is_demo_entity(conn, "documents", doc_id)
         conn.execute(
             "DELETE FROM scenario_documents WHERE scenario_id = ? AND document_id = ?",
             (scenario_id, doc_id),
+        )
+        conn.commit()
+        emit_local_link_delete(
+            conn, "scenario_documents", parent_uid, document_uid, is_demo=is_demo
         )
         conn.commit()
         return {"detached": True, "scenario_id": scenario_id, "document_id": doc_id}
