@@ -1,7 +1,9 @@
 #include "kindesk_core_impl.h"
 
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -14,24 +16,19 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#if defined(__APPLE__)
-#include <spawn.h>
-extern char** environ;
-#endif
-
-#include "backup_manager.hpp"
-#include "crypto.hpp"
 #include "engine_supervisor.hpp"
+#include "household_controller.hpp"
 #include "kindesk_core_module.hpp"
 #include "secret_wipe.hpp"
 #include "storage_adapter.hpp"
 
 namespace {
 
-constexpr const char* kSyntheticPassphrase = "synthetic-test-passphrase";
-constexpr const char* kUdsPath = "/tmp/kd-kindesk-bc/control.sock";
+constexpr const char* kDefaultUdsPath = "/tmp/kd-kindesk-bc/control.sock";
 constexpr const char* kHandoffCaller = "kindesk_ui_backend";
 constexpr std::uint16_t kPort = 8770;
+constexpr std::size_t kMaxUdsPathBytes = 103;
+constexpr std::uint32_t kMinRestoreEpoch = 1;
 
 struct WipeString {
     std::string& value;
@@ -83,6 +80,14 @@ std::string failWiped(const std::string& error) {
     return std::string("{\"ok\":false,\"wiped\":true,\"error\":\"") + jsonEscape(error) + "\"}";
 }
 
+/// Turns a controller status document into a reply by adding `"ok":true`.
+std::string wrapOk(const std::string& document) {
+    if (document.size() < 2 || document.front() != '{') {
+        return failJson("status unavailable");
+    }
+    return "{\"ok\":true," + document.substr(1);
+}
+
 void replaceAll(std::string& text, const std::string& from, const std::string& to) {
     if (from.empty()) {
         return;
@@ -92,31 +97,6 @@ void replaceAll(std::string& text, const std::string& from, const std::string& t
         text.replace(pos, from.size(), to);
         pos += to.size();
     }
-}
-
-std::string redact(std::string error, const std::string& persistence, const std::string& vault,
-                   const std::string& storage, const std::string& phrase_path) {
-    replaceAll(error, vault, "synthetic-test-vault");
-    replaceAll(error, storage, "synthetic-backup-store");
-    replaceAll(error, phrase_path, "synthetic-recovery-phrase");
-    replaceAll(error, persistence, "module-data");
-    replaceAll(error, kSyntheticPassphrase, "[passphrase]");
-    std::string out;
-    out.reserve(error.size());
-    for (std::size_t i = 0; i < error.size();) {
-        if (error[i] == '/') {
-            out += "[path]";
-            while (i < error.size() && error[i] != ' ' && error[i] != '"' && error[i] != '\'') {
-                ++i;
-            }
-        } else {
-            out += error[i++];
-        }
-    }
-    if (out.size() > 400) {
-        out.resize(400);
-    }
-    return out;
 }
 
 bool hasDotDot(const std::string& value) {
@@ -155,6 +135,28 @@ bool checkAbsoluteNoDotDot(const std::string& value, const char* label, std::str
         return false;
     }
     return true;
+}
+
+enum class EnvPath { Absent, Valid, Invalid };
+
+/// Reads an optional absolute path override from the environment. An override
+/// that is set but malformed fails closed instead of being silently ignored.
+EnvPath readEnvPath(const char* name, std::size_t max_bytes, std::string& out,
+                    std::string& error) {
+    const char* raw = std::getenv(name);
+    if (raw == nullptr || raw[0] == '\0') {
+        return EnvPath::Absent;
+    }
+    std::string value(raw);
+    if (!isAbsolute(value) || value.find('\0') != std::string::npos || hasDotDot(value) ||
+        value.size() > max_bytes) {
+        error = std::string(name) +
+                " must be an absolute path without a .. component and at most " +
+                std::to_string(max_bytes) + " bytes";
+        return EnvPath::Invalid;
+    }
+    out = trimTrailingSlash(value);
+    return EnvPath::Valid;
 }
 
 bool readHostFile(const std::string& path, std::string& python, std::string& repo,
@@ -257,66 +259,6 @@ bool loadPaths(const std::string& module_path, std::string& python, std::string&
     return true;
 }
 
-bool readPhraseFile(const std::string& path, std::string& phrase, std::string& error) {
-    const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    if (fd < 0) {
-        error = "cannot read the synthetic recovery phrase file";
-        return false;
-    }
-    struct stat st {};
-    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != ::geteuid() ||
-        (st.st_mode & 077) != 0 || st.st_size <= 0 || st.st_size > 512) {
-        ::close(fd);
-        error = "synthetic recovery phrase file has unsafe permissions or size";
-        return false;
-    }
-    phrase.assign(static_cast<std::size_t>(st.st_size), '\0');
-    const ssize_t n = ::read(fd, phrase.data(), phrase.size());
-    ::close(fd);
-    if (n < 0) {
-        kindesk::wipeString(phrase);
-        error = "cannot read the synthetic recovery phrase file";
-        return false;
-    }
-    phrase.resize(static_cast<std::size_t>(n));
-    while (!phrase.empty() && (phrase.back() == '\n' || phrase.back() == '\r')) {
-        phrase.pop_back();
-    }
-    return true;
-}
-
-bool writePhraseFile(const std::string& path, const std::string& phrase, std::string& error) {
-    const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (fd < 0) {
-        error = "cannot create the synthetic recovery phrase file";
-        return false;
-    }
-    std::string line = phrase;
-    line.push_back('\n');
-    WipeString wipe{line};
-    const char* cursor = line.data();
-    std::size_t left = line.size();
-    while (left > 0) {
-        const ssize_t n = ::write(fd, cursor, left);
-        if (n < 0) {
-            ::close(fd);
-            ::unlink(path.c_str());
-            error = "cannot write the synthetic recovery phrase file";
-            return false;
-        }
-        cursor += n;
-        left -= static_cast<std::size_t>(n);
-    }
-    if (::fsync(fd) != 0 || ::fchmod(fd, 0600) != 0) {
-        ::close(fd);
-        ::unlink(path.c_str());
-        error = "cannot finish the synthetic recovery phrase file";
-        return false;
-    }
-    ::close(fd);
-    return true;
-}
-
 bool removeTree(const std::string& path, int depth, bool root, std::string& error) {
     if (depth > 32) {
         error = "synthetic vault is too deep to wipe";
@@ -381,51 +323,198 @@ bool removeTree(const std::string& path, int depth, bool root, std::string& erro
     return true;
 }
 
+/// Splits a comma/whitespace separated CID list. An empty or malformed list
+/// fails closed: a restore without recovery wraps must never fall back to a
+/// root-derived key.
+bool parseCidList(const std::string& csv, std::vector<std::string>& cids, std::string& error) {
+    cids.clear();
+    std::string token;
+    const auto flush = [&]() {
+        if (token.empty()) {
+            return true;
+        }
+        if (!kindesk::isValidCid(token)) {
+            error = "malformed recovery wrap CID";
+            return false;
+        }
+        cids.push_back(token);
+        token.clear();
+        return true;
+    };
+    for (const char c : csv) {
+        if (c == ',' || c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+            if (!flush()) {
+                return false;
+            }
+            continue;
+        }
+        token.push_back(c);
+    }
+    if (!flush()) {
+        return false;
+    }
+    if (cids.empty()) {
+        error = "no recovery wrap CIDs were supplied";
+        return false;
+    }
+    return true;
+}
+
+/// Closes every descriptor above stderr so the browser helper cannot inherit a
+/// descriptor owned by the Logos host. `keep` is left open (the exec-status
+/// pipe, which is close-on-exec).
+void closeInheritedFdsExcept(long max_fd, int keep) {
+    for (long fd = 3; fd < max_fd; ++fd) {
+        const int value = static_cast<int>(fd);
+        if (value != keep) {
+            ::close(value);
+        }
+    }
+}
+
+/// Opens the default browser without a shell and without a PATH search: the
+/// binary is an explicit absolute path, so a planted `xdg-open` earlier in
+/// `PATH` can never be executed with the one-time handoff URL.
+///
+/// The spawn is a double fork: the intermediate child exits as soon as it knows
+/// `execv` succeeded, so Basecamp never blocks on a browser that keeps its
+/// descriptors open, and no zombie is left behind. `execv` failure is reported
+/// back through a close-on-exec pipe rather than by waiting for the browser.
+bool spawnBrowser(const std::string& url, std::string& error) {
 #if defined(__APPLE__)
-bool spawnOpen(const std::string& url, std::string& error) {
-    posix_spawnattr_t attr;
-    if (::posix_spawnattr_init(&attr) != 0) {
-        error = "could not start the browser";
+    const char* program = "/usr/bin/open";
+#else
+    const char* program = nullptr;
+    if (::access("/usr/bin/xdg-open", X_OK) == 0) {
+        program = "/usr/bin/xdg-open";
+    } else if (::access("/bin/xdg-open", X_OK) == 0) {
+        program = "/bin/xdg-open";
+    }
+    if (program == nullptr) {
+        error = "no xdg-open binary at /usr/bin/xdg-open or /bin/xdg-open";
         return false;
     }
-#ifdef POSIX_SPAWN_CLOEXEC_DEFAULT
-    ::posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT);
 #endif
-    char* argv[] = {const_cast<char*>("/usr/bin/open"), const_cast<char*>(url.c_str()), nullptr};
-    pid_t child = -1;
-    const int rc = ::posix_spawn(&child, "/usr/bin/open", nullptr, &attr, argv, environ);
-    ::posix_spawnattr_destroy(&attr);
-    if (rc != 0) {
+
+    int status_pipe[2] = {-1, -1};
+#if defined(__linux__)
+    if (::pipe2(status_pipe, O_CLOEXEC) != 0) {
         error = "could not start the browser";
         return false;
     }
+#else
+    if (::pipe(status_pipe) != 0) {
+        error = "could not start the browser";
+        return false;
+    }
+    // Both ends are close-on-exec: a successful `execv` closes the write end,
+    // which the intermediate child observes as end-of-file.
+    for (const int fd : status_pipe) {
+        ::fcntl(fd, F_SETFD, FD_CLOEXEC);
+    }
+#endif
+
+    const pid_t intermediate = ::fork();
+    if (intermediate < 0) {
+        ::close(status_pipe[0]);
+        ::close(status_pipe[1]);
+        error = "could not start the browser";
+        return false;
+    }
+
+    if (intermediate == 0) {
+        const pid_t grandchild = ::fork();
+        if (grandchild == 0) {
+            long open_max = ::sysconf(_SC_OPEN_MAX);
+            if (open_max < 0) {
+                open_max = 1024;
+            }
+            if (open_max > 65536) {
+                open_max = 65536;
+            }
+            closeInheritedFdsExcept(open_max, status_pipe[1]);
+            char* argv[] = {const_cast<char*>(program), const_cast<char*>(url.c_str()), nullptr};
+            ::execv(program, argv);
+            const int exec_errno = errno;
+            const ssize_t written = ::write(status_pipe[1], &exec_errno, sizeof(exec_errno));
+            (void)written;
+            ::_exit(127);
+        }
+        ::close(status_pipe[1]);
+        int exec_errno = 0;
+        ssize_t received = 0;
+        do {
+            received = ::read(status_pipe[0], &exec_errno, sizeof(exec_errno));
+        } while (received < 0 && errno == EINTR);
+        ::close(status_pipe[0]);
+        // Any byte on the pipe means `execv` failed; end-of-file means the
+        // browser owns the URL now.
+        ::_exit(grandchild < 0 ? 127 : (received > 0 ? 126 : 0));
+    }
+
+    ::close(status_pipe[0]);
+    ::close(status_pipe[1]);
     int status = 0;
-    if (::waitpid(child, &status, 0) < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    while (::waitpid(intermediate, &status, 0) < 0) {
+        if (errno != EINTR) {
+            error = "the browser did not open";
+            return false;
+        }
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
         error = "the browser did not open";
         return false;
     }
     return true;
 }
-#endif
 
 }  // namespace
 
 struct KinDeskCoreImpl::Host {
-    ~Host() { module.stopEngine(); }
+    ~Host() {
+        if (controller) {
+            controller->forceLock();
+        }
+        module.stopEngine();
+    }
 
     kindesk::KinDeskCoreModule module;
+    std::unique_ptr<kindesk::HouseholdController> controller;
     std::mutex mu;
     bool configured = false;
-    std::string configure_error;
+    bool engine_configured = false;
     std::string persistence;
     std::string vault_dir;
+    std::string state_dir;
     std::string storage_dir;
-    std::string phrase_path;
-    bool have_root = false;
-    kindesk::HouseholdRootKey root;
+    std::string spool_dir;
+    std::string uds_path;
+    std::string python;
+    std::string repo;
 
+    /// Strips every host path from an error before it crosses the Logos API.
     std::string redactError(std::string error) const {
-        return redact(std::move(error), persistence, vault_dir, storage_dir, phrase_path);
+        replaceAll(error, vault_dir, "synthetic-test-vault");
+        replaceAll(error, state_dir, "household-state");
+        replaceAll(error, storage_dir, "synthetic-backup-store");
+        replaceAll(error, spool_dir, "synthetic-sync-spool");
+        replaceAll(error, persistence, "module-data");
+        std::string out;
+        out.reserve(error.size());
+        for (std::size_t i = 0; i < error.size();) {
+            if (error[i] == '/') {
+                out += "[path]";
+                while (i < error.size() && error[i] != ' ' && error[i] != '"' && error[i] != '\'') {
+                    ++i;
+                }
+            } else {
+                out += error[i++];
+            }
+        }
+        if (out.size() > 400) {
+            out.resize(400);
+        }
+        return out;
     }
 };
 
@@ -440,79 +529,165 @@ bool KinDeskCoreImpl::ensureConfiguredLocked(std::string& error) {
     const std::string persistence = trimTrailingSlash(instancePersistencePath());
     if (persistence.empty()) {
         error = "persistence directory is not set";
-        host_->configure_error = error;
         return false;
     }
     if (!checkAbsoluteNoDotDot(persistence, "persistence directory", error)) {
-        host_->configure_error = error;
         return false;
     }
     std::string python;
     std::string repo;
     if (!loadPaths(modulePath(), python, repo, error)) {
-        host_->configure_error = error;
         return false;
     }
-    kindesk::EngineConfig config;
-    config.python_executable = std::move(python);
-    config.working_dir = std::move(repo);
-    config.data_dir = persistence + "/synthetic-test-vault";
-    config.uds_path = kUdsPath;
-    config.port = kPort;
-    config.auth_passphrase = kSyntheticPassphrase;
-    config.startup_timeout_ms = 20000;
-    config.shutdown_timeout_ms = 15000;
-    if (!host_->module.configure(config, error)) {
-        error = host_->redactError(error);
-        host_->configure_error = error;
-        kindesk::wipeString(config.auth_passphrase);
+
+    std::string vault_dir = persistence + "/synthetic-test-vault";
+    std::string storage_dir = persistence + "/synthetic-backup-store";
+    std::string spool_dir = persistence + "/synthetic-sync-spool";
+    std::string uds_path = kDefaultUdsPath;
+    const EnvPath vault_env = readEnvPath("KINDESK_VAULT_DIR", 4096, vault_dir, error);
+    if (vault_env == EnvPath::Invalid) {
         return false;
     }
-    kindesk::wipeString(config.auth_passphrase);
+    const EnvPath storage_env =
+        readEnvPath("KINDESK_BACKUP_STORE_DIR", 4096, storage_dir, error);
+    if (storage_env == EnvPath::Invalid) {
+        return false;
+    }
+    const EnvPath spool_env = readEnvPath("KINDESK_SYNC_SPOOL_DIR", 4096, spool_dir, error);
+    if (spool_env == EnvPath::Invalid) {
+        return false;
+    }
+    const EnvPath uds_env = readEnvPath("KINDESK_UDS_PATH", kMaxUdsPathBytes, uds_path, error);
+    if (uds_env == EnvPath::Invalid) {
+        return false;
+    }
+
     host_->persistence = persistence;
-    host_->vault_dir = config.data_dir;
-    host_->storage_dir = persistence + "/synthetic-backup-store";
-    host_->phrase_path = persistence + "/synthetic-recovery-phrase";
-    host_->configure_error.clear();
+    host_->vault_dir = vault_dir;
+    host_->state_dir = persistence + "/household-state";
+    host_->storage_dir = storage_dir;
+    host_->spool_dir = spool_dir;
+    host_->uds_path = uds_path;
+    host_->python = python;
+    host_->repo = repo;
+
+    kindesk::HouseholdControllerConfig config;
+    config.state_dir = host_->state_dir;
+    config.storage_dir = host_->storage_dir;
+    config.transport_dir = host_->spool_dir;
+    host_->controller = std::make_unique<kindesk::HouseholdController>(
+        std::move(config), &host_->module.hostEngine());
     host_->configured = true;
     return true;
 }
 
-bool KinDeskCoreImpl::loadRootLocked(std::string& error) {
-    if (host_->have_root) {
-        return true;
-    }
-    struct stat st {};
-    if (::lstat(host_->phrase_path.c_str(), &st) == 0) {
-        std::string phrase;
-        WipeString wipe{phrase};
-        if (!readPhraseFile(host_->phrase_path, phrase, error)) {
-            return false;
-        }
-        std::string phrase_error;
-        if (!kindesk::HouseholdRootKey::fromRecoveryPhrase(phrase, host_->root, &phrase_error)) {
-            error = "saved synthetic recovery phrase failed its checksum";
-            return false;
-        }
-        host_->have_root = true;
-        return true;
-    }
-    if (errno != ENOENT) {
-        error = "cannot inspect the synthetic recovery phrase file";
+bool KinDeskCoreImpl::authorizeLocked(const std::string& session_token, std::string& error) {
+    if (!host_->controller) {
+        error = "the household controller is not configured";
         return false;
     }
-    kindesk::HouseholdRootKey fresh;
-    if (!kindesk::HouseholdRootKey::generate(fresh, &error)) {
-        error = "could not generate a synthetic recovery phrase";
+    if (session_token.empty()) {
+        error = "a session token is required";
         return false;
     }
-    std::string phrase = fresh.toRecoveryPhrase();
-    WipeString wipe{phrase};
-    if (!writePhraseFile(host_->phrase_path, phrase, error)) {
+    std::string device_id;
+    std::string ed25519_pub_hex;
+    std::string x25519_pub_hex;
+    if (!host_->controller->getDevicePublicIdentity(session_token, device_id, ed25519_pub_hex,
+                                                    x25519_pub_hex, error)) {
+        // If authorization failed because the session expired while the UI was
+        // closed, tear down the engine and drop its passphrase immediately.
+        reconcileLockStateLocked();
         return false;
     }
-    host_->root = std::move(fresh);
-    host_->have_root = true;
+    return true;
+}
+
+bool KinDeskCoreImpl::configureEngineLocked(const std::string& passphrase, std::string& error) {
+    kindesk::EngineConfig config;
+    config.python_executable = host_->python;
+    config.working_dir = host_->repo;
+    config.data_dir = host_->vault_dir;
+    config.uds_path = host_->uds_path;
+    config.port = kPort;
+    config.auth_passphrase = passphrase;
+    config.startup_timeout_ms = 20000;
+    config.shutdown_timeout_ms = 15000;
+    // The supervisor keeps its own copy for the child's environment; this one is
+    // wiped before the call returns.
+    WipeString wipe{config.auth_passphrase};
+    if (!host_->module.configure(config, error)) {
+        host_->engine_configured = false;
+        error = host_->redactError(error);
+        return false;
+    }
+    host_->engine_configured = true;
+    return true;
+}
+
+void KinDeskCoreImpl::clearEnginePassphraseLocked() {
+    kindesk::EngineConfig config;
+    config.python_executable = host_->python;
+    config.working_dir = host_->repo;
+    config.data_dir = host_->vault_dir;
+    config.uds_path = host_->uds_path;
+    config.port = kPort;
+    config.startup_timeout_ms = 20000;
+    config.shutdown_timeout_ms = 15000;
+    std::string ignored;
+    // `configure()` wipes the passphrase it previously held and refuses while an
+    // engine is running; the caller stops the engine first.
+    (void)host_->module.configure(config, ignored);
+    host_->engine_configured = false;
+}
+
+void KinDeskCoreImpl::reconcileLockStateLocked() {
+    if (!host_->controller || host_->controller->isUnlocked()) {
+        return;
+    }
+    if (host_->module.isRunning() && !host_->module.stopEngine()) {
+        // The engine refused to stop. The supervisor keeps its passphrase
+        // until it does; the caller reports that instead of failing.
+        host_->engine_configured = false;
+        return;
+    }
+    clearEnginePassphraseLocked();
+}
+
+bool KinDeskCoreImpl::validateEngineInputsLocked(const std::string& passphrase,
+                                                 std::string& error) const {
+    if (passphrase.size() < kindesk::EngineSupervisor::kMinPassphraseLength) {
+        error = "passphrase is too short";
+        return false;
+    }
+    if (host_->python.empty() || ::access(host_->python.c_str(), X_OK) != 0) {
+        error = "python interpreter is not executable";
+        return false;
+    }
+    struct stat repo_st {};
+    if (host_->repo.empty() || ::stat(host_->repo.c_str(), &repo_st) != 0 ||
+        !S_ISDIR(repo_st.st_mode)) {
+        error = "repo root is not a directory";
+        return false;
+    }
+    if (::access((host_->repo + "/backend/launcher.py").c_str(), R_OK) != 0) {
+        error = "repo root has no backend/launcher.py";
+        return false;
+    }
+    if (::access((host_->repo + "/frontend/dist/index.html").c_str(), R_OK) != 0) {
+        error = "repo root has no frontend/dist/index.html. Build the SPA first.";
+        return false;
+    }
+    if (host_->uds_path.empty() || host_->uds_path.size() > kMaxUdsPathBytes) {
+        error = "control socket path must be at most " + std::to_string(kMaxUdsPathBytes) +
+                " bytes";
+        return false;
+    }
+    if (host_->vault_dir.empty() || !isAbsolute(host_->vault_dir) ||
+        hasDotDot(host_->vault_dir)) {
+        error = "vault directory must be an absolute path without a .. component";
+        return false;
+    }
     return true;
 }
 
@@ -522,131 +697,276 @@ void KinDeskCoreImpl::onContextReady() {
     (void)ensureConfiguredLocked(error);
 }
 
-std::string KinDeskCoreImpl::startEngine(const std::string& request) {
-    touch(request);
-    std::string error;
-    {
-        std::lock_guard<std::mutex> lock(host_->mu);
-        if (!ensureConfiguredLocked(error)) {
-            return failJson(error);
-        }
-    }
-    if (!host_->module.startEngine(error)) {
-        std::lock_guard<std::mutex> lock(host_->mu);
-        return failJson(host_->redactError(error));
-    }
-    return statusJson(request);
-}
-
-std::string KinDeskCoreImpl::stopEngine(const std::string& request) {
-    touch(request);
-    {
-        std::lock_guard<std::mutex> lock(host_->mu);
-        std::string error;
-        if (!ensureConfiguredLocked(error)) {
-            return failJson(error);
-        }
-    }
-    if (!host_->module.stopEngine()) {
-        return failJson("the engine did not stop");
-    }
-    return statusJson(request);
-}
-
 std::string KinDeskCoreImpl::statusJson(const std::string& request) {
     touch(request);
-    const std::string status = host_->module.statusJson();
-    if (status.empty() || status.front() != '{') {
-        return failJson("status unavailable");
-    }
-    return "{\"ok\":true," + status.substr(1);
+    std::lock_guard<std::mutex> lock(host_->mu);
+    reconcileLockStateLocked();
+    return wrapOk(host_->module.statusJson());
 }
 
 std::string KinDeskCoreImpl::isRunning(const std::string& request) {
     touch(request);
+    std::lock_guard<std::mutex> lock(host_->mu);
+    reconcileLockStateLocked();
     const bool running = host_->module.isRunning();
     return std::string("{\"ok\":true,\"running\":") + (running ? "true}" : "false}");
 }
 
 std::string KinDeskCoreImpl::pid(const std::string& request) {
     touch(request);
+    std::lock_guard<std::mutex> lock(host_->mu);
+    reconcileLockStateLocked();
     const bool running = host_->module.isRunning();
-    const long long pid = running ? static_cast<long long>(host_->module.pid()) : -1LL;
-    return std::string("{\"ok\":true,\"pid\":") + std::to_string(pid) + "}";
+    const long long value = running ? static_cast<long long>(host_->module.pid()) : -1LL;
+    return std::string("{\"ok\":true,\"pid\":") + std::to_string(value) + "}";
 }
 
-std::string KinDeskCoreImpl::openKinDeskInBrowser(const std::string& request) {
+std::string KinDeskCoreImpl::authStatusJson(const std::string& request) {
     touch(request);
-#if !defined(__APPLE__)
-    return failJson("Open KinDesk in Browser is only implemented on macOS");
-#else
-    std::string url;
+    std::lock_guard<std::mutex> lock(host_->mu);
     std::string error;
-    WipeString wipe{url};
-    if (!host_->module.requestLoginHandoffUrl(kHandoffCaller, url, error)) {
-        std::lock_guard<std::mutex> lock(host_->mu);
+    if (!ensureConfiguredLocked(error)) {
+        return failJson(error);
+    }
+    reconcileLockStateLocked();
+    return wrapOk(host_->controller->authStatusJson());
+}
+
+std::string KinDeskCoreImpl::syncStatusJson(const std::string& request) {
+    touch(request);
+    std::lock_guard<std::mutex> lock(host_->mu);
+    std::string error;
+    if (!ensureConfiguredLocked(error)) {
+        return failJson(error);
+    }
+    reconcileLockStateLocked();
+    return wrapOk(host_->controller->syncStatusJson());
+}
+
+std::string KinDeskCoreImpl::initializeHousehold(const std::string& passphrase) {
+    std::lock_guard<std::mutex> lock(host_->mu);
+    std::string error;
+    if (!ensureConfiguredLocked(error)) {
+        return failJson(error);
+    }
+    reconcileLockStateLocked();
+    std::string pass = passphrase;
+    WipeString wipe_pass{pass};
+    // Every engine input is checked before a household exists, so a caller is
+    // never handed a household it cannot run.
+    if (!validateEngineInputsLocked(pass, error)) {
+        return failJson(error);
+    }
+    std::string session_token;
+    std::string recovery_phrase;
+    std::string recovery_wrap_cid;
+    if (!host_->controller->initializeHousehold(pass, session_token, recovery_phrase,
+                                                recovery_wrap_cid, error)) {
         return failJson(host_->redactError(error));
+    }
+    WipeString wipe_token{session_token};
+    WipeString wipe_phrase{recovery_phrase};
+
+    // The 24 words exist exactly once. An engine that cannot be configured must
+    // never cost the household its only recovery path: the session stays
+    // unlocked and the phrase is still returned.
+    bool engine_configured = false;
+    std::string engine_error;
+    if (host_->module.isRunning()) {
+        engine_error = "the engine is still running and could not be reconfigured";
+    } else {
+        engine_configured = configureEngineLocked(pass, engine_error);
+    }
+    if (!engine_configured) {
+        return std::string("{\"ok\":true,\"engine_configured\":false,\"engine_error\":\"") +
+               jsonEscape(host_->redactError(engine_error)) + "\",\"session_token\":\"" +
+               jsonEscape(session_token) + "\",\"recovery_phrase\":\"" +
+               jsonEscape(recovery_phrase) + "\",\"recovery_wrap_cid\":\"" +
+               jsonEscape(recovery_wrap_cid) + "\",\"active_epoch\":1}";
+    }
+    // The phrase is shown once and never persisted: it exists only in this reply.
+    return std::string("{\"ok\":true,\"engine_configured\":true,\"session_token\":\"") +
+           jsonEscape(session_token) + "\",\"recovery_phrase\":\"" + jsonEscape(recovery_phrase) +
+           "\",\"recovery_wrap_cid\":\"" + jsonEscape(recovery_wrap_cid) +
+           "\",\"active_epoch\":1}";
+}
+
+std::string KinDeskCoreImpl::prepareJoinerIdentity(const std::string& passphrase) {
+    std::lock_guard<std::mutex> lock(host_->mu);
+    std::string error;
+    if (!ensureConfiguredLocked(error)) {
+        return failJson(error);
+    }
+    reconcileLockStateLocked();
+    std::string pass = passphrase;
+    WipeString wipe_pass{pass};
+    if (!validateEngineInputsLocked(pass, error)) {
+        return failJson(error);
+    }
+    std::string session_token;
+    if (!host_->controller->prepareJoinerIdentity(pass, session_token, error)) {
+        return failJson(host_->redactError(error));
+    }
+    WipeString wipe_token{session_token};
+    bool engine_configured = false;
+    std::string engine_error;
+    if (host_->module.isRunning()) {
+        engine_error = "the engine is still running and could not be reconfigured";
+    } else {
+        engine_configured = configureEngineLocked(pass, engine_error);
+    }
+    return std::string("{\"ok\":true,\"engine_configured\":") +
+           (engine_configured ? "true" : "false") + ",\"session_token\":\"" +
+           jsonEscape(session_token) + "\"" +
+           (engine_configured
+                ? std::string()
+                : ",\"engine_error\":\"" + jsonEscape(host_->redactError(engine_error)) + "\"") +
+           "}";
+}
+
+std::string KinDeskCoreImpl::unlockSession(const std::string& passphrase) {
+    std::lock_guard<std::mutex> lock(host_->mu);
+    std::string error;
+    if (!ensureConfiguredLocked(error)) {
+        return failJson(error);
+    }
+    // A session that idled out is already locked here, so the engine is stopped
+    // and its passphrase dropped before this unlock runs.
+    reconcileLockStateLocked();
+    std::string pass = passphrase;
+    WipeString wipe_pass{pass};
+    std::string session_token;
+    if (!host_->controller->unlockSession(pass, session_token, error)) {
+        return failJson(host_->redactError(error));
+    }
+    WipeString wipe_token{session_token};
+    // Reconfiguring the engine is best effort: a session that unlocked must
+    // never be thrown away because the engine could not be reconfigured.
+    bool engine_configured = false;
+    std::string engine_error;
+    if (host_->module.isRunning()) {
+        engine_error = "the engine is still running and could not be reconfigured";
+    } else {
+        engine_configured = configureEngineLocked(pass, engine_error);
+    }
+    return std::string("{\"ok\":true,\"engine_configured\":") +
+           (engine_configured ? "true" : "false") + ",\"session_token\":\"" +
+           jsonEscape(session_token) + "\"" +
+           (engine_configured
+                ? std::string()
+                : ",\"engine_error\":\"" + jsonEscape(host_->redactError(engine_error)) + "\"") +
+           "}";
+}
+
+std::string KinDeskCoreImpl::lockSession(const std::string& session_token) {
+    std::lock_guard<std::mutex> lock(host_->mu);
+    std::string error;
+    if (!ensureConfiguredLocked(error)) {
+        return failJson(error);
+    }
+    if (!host_->controller->lockSession(session_token, error)) {
+        return failJson(host_->redactError(error));
+    }
+    // The supervisor still holds the engine passphrase in RAM; drop it too. The
+    // engine has to stop first because reconfiguration is refused while it runs.
+    bool engine_stopped = true;
+    if (host_->module.isRunning() && !host_->module.stopEngine()) {
+        engine_stopped = false;
+    }
+    if (engine_stopped) {
+        clearEnginePassphraseLocked();
+    } else {
+        host_->engine_configured = false;
+    }
+    return std::string("{\"ok\":true,\"locked\":true,\"engine_stopped\":") +
+           (engine_stopped ? "true}" : "false}");
+}
+
+std::string KinDeskCoreImpl::startEngine(const std::string& session_token) {
+    std::lock_guard<std::mutex> lock(host_->mu);
+    std::string error;
+    if (!ensureConfiguredLocked(error)) {
+        return failJson(error);
+    }
+    if (!authorizeLocked(session_token, error)) {
+        return failJson(host_->redactError(error));
+    }
+    if (!host_->engine_configured) {
+        return failJson("unlock the session before starting the engine");
+    }
+    if (!host_->module.startEngine(error)) {
+        return failJson(host_->redactError(error));
+    }
+    return wrapOk(host_->module.statusJson());
+}
+
+std::string KinDeskCoreImpl::stopEngine(const std::string& session_token) {
+    std::lock_guard<std::mutex> lock(host_->mu);
+    std::string error;
+    if (!ensureConfiguredLocked(error)) {
+        return failJson(error);
+    }
+    if (!authorizeLocked(session_token, error)) {
+        return failJson(host_->redactError(error));
+    }
+    if (!host_->module.stopEngine()) {
+        return failJson("the engine did not stop");
+    }
+    return wrapOk(host_->module.statusJson());
+}
+
+std::string KinDeskCoreImpl::openKinDeskInBrowser(const std::string& session_token) {
+    std::string url;
+    WipeString wipe_url{url};
+    {
+        std::lock_guard<std::mutex> lock(host_->mu);
+        std::string error;
+        if (!ensureConfiguredLocked(error)) {
+            return failJson(error);
+        }
+        if (!authorizeLocked(session_token, error)) {
+            return failJson(host_->redactError(error));
+        }
+        if (!host_->module.isRunning()) {
+            return failJson("Start the engine before opening KinDesk in the browser");
+        }
+        if (!host_->module.requestLoginHandoffUrl(kHandoffCaller, url, error)) {
+            return failJson(host_->redactError(error));
+        }
     }
     if (!kindesk::EngineSupervisor::validateHandoffUrl(url, kPort)) {
         return failJson("refusing a login handoff URL that is not this engine's loopback handoff");
     }
-    if (!spawnOpen(url, error)) {
+    std::string error;
+    if (!spawnBrowser(url, error)) {
         return failJson(error);
     }
     return "{\"ok\":true}";
-#endif
 }
 
-std::string KinDeskCoreImpl::createBackup(const std::string& request) {
-    touch(request);
+std::string KinDeskCoreImpl::createBackup(const std::string& session_token) {
     std::lock_guard<std::mutex> lock(host_->mu);
     std::string error;
     if (!ensureConfiguredLocked(error)) {
         return failJson(error);
+    }
+    if (!authorizeLocked(session_token, error)) {
+        return failJson(host_->redactError(error));
     }
     if (!host_->module.isRunning()) {
         return failJson("Start the engine before creating a backup");
     }
-    if (!loadRootLocked(error)) {
-        return failJson(error);
-    }
-    kindesk::LocalDirStorageAdapter storage(host_->storage_dir);
-    kindesk::BackupManager manager(storage, host_->root, 1);
-    std::string latest;
-    if (storage.loadLatestManifestCid(latest, error) && !latest.empty()) {
-        std::string dedup_error;
-        if (!manager.loadDedupFromManifest(latest, dedup_error)) {
-            return failJson(host_->redactError(dedup_error));
-        }
-    }
     kindesk::BackupResult result;
-    if (!manager.createBackupFromEngine(host_->module.hostEngine(), result, error)) {
+    std::string recovery_wrap_cid;
+    if (!host_->controller->createBackup(session_token, result, recovery_wrap_cid, error)) {
         return failJson(host_->redactError(error));
     }
-    std::string pointer_error;
-    const bool pointer_saved = storage.saveLatestManifestCid(result.manifest_cid, pointer_error);
-    std::string json = "{\"ok\":true,\"manifest_cid\":\"" + jsonEscape(result.manifest_cid) +
-                       "\",\"epoch\":" + std::to_string(result.epoch) +
-                       ",\"files_count\":" + std::to_string(result.files_count) +
-                       ",\"chunks_uploaded\":" + std::to_string(result.chunks_uploaded) +
-                       ",\"chunks_reused\":" + std::to_string(result.chunks_reused) +
-                       ",\"latest_pointer_saved\":" + (pointer_saved ? "true" : "false") + "}";
-    return json;
-}
-
-std::string KinDeskCoreImpl::testingRecoveryPhrase(const std::string& request) {
-    touch(request);
-    std::lock_guard<std::mutex> lock(host_->mu);
-    std::string error;
-    if (!ensureConfiguredLocked(error)) {
-        return failJson(error);
-    }
-    if (!loadRootLocked(error)) {
-        return failJson(error);
-    }
-    std::string phrase = host_->root.toRecoveryPhrase();
-    WipeString wipe{phrase};
-    return std::string("{\"ok\":true,\"recovery_phrase\":\"") + jsonEscape(phrase) + "\"}";
+    return std::string("{\"ok\":true,\"manifest_cid\":\"") + jsonEscape(result.manifest_cid) +
+           "\",\"recovery_wrap_cid\":\"" + jsonEscape(recovery_wrap_cid) +
+           "\",\"epoch\":" + std::to_string(result.epoch) +
+           ",\"files_count\":" + std::to_string(result.files_count) +
+           ",\"chunks_uploaded\":" + std::to_string(result.chunks_uploaded) +
+           ",\"chunks_reused\":" + std::to_string(result.chunks_reused) + "}";
 }
 
 bool KinDeskCoreImpl::targetAllowedLocked(const std::string& target, std::string& error) const {
@@ -663,9 +983,11 @@ bool KinDeskCoreImpl::targetAllowedLocked(const std::string& target, std::string
         error = "restore target must sit under this module's data directory or /tmp/kd-";
         return false;
     }
-    if (target == host_->storage_dir || startsWith(target, host_->storage_dir + "/") ||
-        target == host_->phrase_path) {
-        error = "refusing to restore over the backup store";
+    const std::string& storage_dir = host_->storage_dir;
+    const std::string& state_dir = host_->state_dir;
+    if (target == storage_dir || startsWith(target, storage_dir + "/") || target == state_dir ||
+        startsWith(target, state_dir + "/")) {
+        error = "refusing to restore over the backup store or the household state";
         return false;
     }
     struct stat st {};
@@ -685,39 +1007,9 @@ bool KinDeskCoreImpl::targetAllowedLocked(const std::string& target, std::string
     return true;
 }
 
-std::string KinDeskCoreImpl::restoreIntoLocked(const std::string& manifest_cid,
-                                              const std::string& recovery_phrase,
-                                              const std::string& target, std::string& error) {
-    if (!kindesk::isValidCid(manifest_cid)) {
-        error = "malformed manifest CID";
-        return {};
-    }
-    if (recovery_phrase.empty()) {
-        error = "recovery phrase is empty";
-        return {};
-    }
-    if (!targetAllowedLocked(target, error)) {
-        return {};
-    }
-    kindesk::HouseholdRootKey key;
-    std::string phrase_error;
-    if (!kindesk::HouseholdRootKey::fromRecoveryPhrase(recovery_phrase, key, &phrase_error)) {
-        error = "the recovery phrase did not open this backup";
-        return {};
-    }
-    kindesk::LocalDirStorageAdapter storage(host_->storage_dir);
-    kindesk::BackupManager manager(storage, key, 1);
-    kindesk::RestoreResult result;
-    if (!manager.restoreBackupToDir(manifest_cid, target, 1, result, error)) {
-        error = host_->redactError(error);
-        return {};
-    }
-    return std::string("{\"epoch\":") + std::to_string(result.epoch) +
-           ",\"db_size\":" + std::to_string(result.db_size) +
-           ",\"files_restored\":" + std::to_string(result.files_restored) + "}";
-}
-
-std::string KinDeskCoreImpl::restoreBackup(const std::string& manifest_cid,
+std::string KinDeskCoreImpl::restoreBackup(const std::string& session_token,
+                                           const std::string& manifest_cid,
+                                           const std::string& recovery_wrap_cids_csv,
                                            const std::string& recovery_phrase,
                                            const std::string& target_dir) {
     std::lock_guard<std::mutex> lock(host_->mu);
@@ -725,28 +1017,67 @@ std::string KinDeskCoreImpl::restoreBackup(const std::string& manifest_cid,
     if (!ensureConfiguredLocked(error)) {
         return failJson(error);
     }
-    const std::string body = restoreIntoLocked(manifest_cid, recovery_phrase, target_dir, error);
-    if (body.empty()) {
-        return failJson(error.empty() ? "restore failed" : error);
+    if (!authorizeLocked(session_token, error)) {
+        return failJson(host_->redactError(error));
     }
-    return std::string("{\"ok\":true,") + body.substr(1);
+    if (!kindesk::isValidCid(manifest_cid)) {
+        return failJson("malformed manifest CID");
+    }
+    std::vector<std::string> wrap_cids;
+    if (!parseCidList(recovery_wrap_cids_csv, wrap_cids, error)) {
+        return failJson(error);
+    }
+    if (recovery_phrase.empty()) {
+        return failJson("recovery phrase is empty");
+    }
+    if (!targetAllowedLocked(target_dir, error)) {
+        return failJson(error);
+    }
+    std::string phrase = recovery_phrase;
+    WipeString wipe_phrase{phrase};
+    kindesk::RestoreResult result;
+    if (!host_->controller->restoreFromRecoveryPhrase(session_token, manifest_cid, wrap_cids,
+                                                     phrase, kMinRestoreEpoch, target_dir, result,
+                                                     error)) {
+        return failJson(host_->redactError(error));
+    }
+    return std::string("{\"ok\":true,\"epoch\":") + std::to_string(result.epoch) +
+           ",\"db_size\":" + std::to_string(result.db_size) +
+           ",\"files_restored\":" + std::to_string(result.files_restored) + "}";
 }
 
-std::string KinDeskCoreImpl::wipeAndRestoreTest(const std::string& manifest_cid,
+std::string KinDeskCoreImpl::wipeAndRestoreTest(const std::string& session_token,
+                                                const std::string& manifest_cid,
+                                                const std::string& recovery_wrap_cids_csv,
                                                 const std::string& recovery_phrase) {
     std::lock_guard<std::mutex> lock(host_->mu);
     std::string error;
     if (!ensureConfiguredLocked(error)) {
         return failJson(error);
     }
-    if (!kindesk::isValidCid(manifest_cid)) {
-        return failJson("malformed manifest CID");
-    }
-    if (recovery_phrase.empty()) {
-        return failJson("recovery phrase is empty");
+    // A destructive call must never run against a vault the host pointed
+    // somewhere else: an override is refused outright, not merely checked
+    // against the default path.
+    const char* vault_override = std::getenv("KINDESK_VAULT_DIR");
+    if (vault_override != nullptr && vault_override[0] != '\0') {
+        return failJson("refusing to wipe while KINDESK_VAULT_DIR overrides the vault directory");
     }
     if (host_->vault_dir != host_->persistence + "/synthetic-test-vault") {
         return failJson("refusing to wipe a vault that is not the synthetic test vault");
+    }
+    // The token is validated before anything is stopped or destroyed.
+    if (!authorizeLocked(session_token, error)) {
+        return failJson(host_->redactError(error));
+    }
+    if (!kindesk::isValidCid(manifest_cid)) {
+        return failJson("malformed manifest CID");
+    }
+    std::vector<std::string> wrap_cids;
+    if (!parseCidList(recovery_wrap_cids_csv, wrap_cids, error)) {
+        return failJson(error);
+    }
+    if (recovery_phrase.empty()) {
+        return failJson("recovery phrase is empty");
     }
     if (host_->module.isRunning() && !host_->module.stopEngine()) {
         return failJson("Stop the engine before wiping the synthetic vault");
@@ -761,10 +1092,163 @@ std::string KinDeskCoreImpl::wipeAndRestoreTest(const std::string& manifest_cid,
     if (!removeTree(host_->vault_dir, 0, true, error)) {
         return failJson(error);
     }
-    const std::string body =
-        restoreIntoLocked(manifest_cid, recovery_phrase, host_->vault_dir, error);
-    if (body.empty()) {
-        return failWiped(error.empty() ? "restore failed" : error);
+    if (!targetAllowedLocked(host_->vault_dir, error)) {
+        return failWiped(error);
     }
-    return std::string("{\"ok\":true,\"wiped\":true,") + body.substr(1);
+    std::string phrase = recovery_phrase;
+    WipeString wipe_phrase{phrase};
+    kindesk::RestoreResult result;
+    if (!host_->controller->restoreFromRecoveryPhrase(session_token, manifest_cid, wrap_cids,
+                                                     phrase, kMinRestoreEpoch, host_->vault_dir,
+                                                     result, error)) {
+        return failWiped(host_->redactError(error));
+    }
+    return std::string("{\"ok\":true,\"wiped\":true,\"epoch\":") + std::to_string(result.epoch) +
+           ",\"db_size\":" + std::to_string(result.db_size) +
+           ",\"files_restored\":" + std::to_string(result.files_restored) + "}";
+}
+
+std::string KinDeskCoreImpl::devicePublicIdentity(const std::string& session_token) {
+    std::lock_guard<std::mutex> lock(host_->mu);
+    std::string error;
+    if (!ensureConfiguredLocked(error)) {
+        return failJson(error);
+    }
+    std::string device_id;
+    std::string ed25519_pub_hex;
+    std::string x25519_pub_hex;
+    if (!host_->controller->getDevicePublicIdentity(session_token, device_id, ed25519_pub_hex,
+                                                   x25519_pub_hex, error)) {
+        return failJson(host_->redactError(error));
+    }
+    return std::string("{\"ok\":true,\"device_id\":\"") + jsonEscape(device_id) +
+           "\",\"ed25519_pub_hex\":\"" + jsonEscape(ed25519_pub_hex) +
+           "\",\"x25519_pub_hex\":\"" + jsonEscape(x25519_pub_hex) + "\"}";
+}
+
+std::string KinDeskCoreImpl::addTrustedPeer(const std::string& session_token,
+                                            const std::string& ed25519_pub_hex,
+                                            const std::string& x25519_pub_hex) {
+    std::lock_guard<std::mutex> lock(host_->mu);
+    std::string error;
+    if (!ensureConfiguredLocked(error)) {
+        return failJson(error);
+    }
+    if (!host_->controller->addTrustedPeer(session_token, ed25519_pub_hex, x25519_pub_hex, error)) {
+        return failJson(host_->redactError(error));
+    }
+    return "{\"ok\":true}";
+}
+
+std::string KinDeskCoreImpl::createPairingInvite(const std::string& session_token,
+                                                 const std::string& invitee_x25519_pub_hex) {
+    std::lock_guard<std::mutex> lock(host_->mu);
+    std::string error;
+    if (!ensureConfiguredLocked(error)) {
+        return failJson(error);
+    }
+    std::string invite_hex;
+    std::string sender_ed25519_pub_hex;
+    if (!host_->controller->createPairingInvite(session_token, invitee_x25519_pub_hex, invite_hex,
+                                                sender_ed25519_pub_hex, error)) {
+        return failJson(host_->redactError(error));
+    }
+    return std::string("{\"ok\":true,\"invite_hex\":\"") + jsonEscape(invite_hex) +
+           "\",\"sender_ed25519_pub_hex\":\"" + jsonEscape(sender_ed25519_pub_hex) + "\"}";
+}
+
+std::string KinDeskCoreImpl::acceptPairingInvite(const std::string& session_token,
+                                                 const std::string& sender_ed25519_pub_hex,
+                                                 const std::string& invite_hex) {
+    std::lock_guard<std::mutex> lock(host_->mu);
+    std::string error;
+    if (!ensureConfiguredLocked(error)) {
+        return failJson(error);
+    }
+    if (!host_->controller->acceptPairingInvite(session_token, sender_ed25519_pub_hex, invite_hex,
+                                                error)) {
+        return failJson(host_->redactError(error));
+    }
+    return "{\"ok\":true}";
+}
+
+std::string KinDeskCoreImpl::rotateEpoch(const std::string& session_token,
+                                         const std::string& recovery_phrase,
+                                         const std::string& revoked_ed25519_pub_hex) {
+    std::lock_guard<std::mutex> lock(host_->mu);
+    std::string error;
+    if (!ensureConfiguredLocked(error)) {
+        return failJson(error);
+    }
+    if (recovery_phrase.empty()) {
+        return failJson("recovery phrase is empty");
+    }
+    std::string phrase = recovery_phrase;
+    WipeString wipe_phrase{phrase};
+    std::uint32_t new_epoch = 0;
+    std::string recovery_wrap_cid;
+    if (!host_->controller->rotateEpoch(session_token, phrase, revoked_ed25519_pub_hex, new_epoch,
+                                        recovery_wrap_cid, error)) {
+        return failJson(host_->redactError(error));
+    }
+    return std::string("{\"ok\":true,\"epoch\":") + std::to_string(new_epoch) +
+           ",\"recovery_wrap_cid\":\"" + jsonEscape(recovery_wrap_cid) + "\"}";
+}
+
+std::string KinDeskCoreImpl::syncNow(const std::string& session_token) {
+    std::lock_guard<std::mutex> lock(host_->mu);
+    std::string error;
+    if (!ensureConfiguredLocked(error)) {
+        return failJson(error);
+    }
+    std::size_t polled_before = 0;
+    std::size_t polled_after = 0;
+    if (!host_->controller->syncPollIncoming(session_token, polled_before, error)) {
+        return failJson(host_->redactError(error));
+    }
+    kindesk::SyncStats stats;
+    if (!host_->controller->syncPullAndBroadcast(session_token, stats, error)) {
+        return failJson(host_->redactError(error));
+    }
+    if (!host_->controller->syncPollIncoming(session_token, polled_after, error)) {
+        return failJson(host_->redactError(error));
+    }
+    return std::string("{\"ok\":true,\"polled_frames\":") +
+           std::to_string(polled_before + polled_after) +
+           ",\"pulled\":" + std::to_string(stats.pulled) +
+           ",\"broadcast\":" + std::to_string(stats.broadcast) +
+           ",\"received\":" + std::to_string(stats.received) +
+           ",\"applied\":" + std::to_string(stats.applied) +
+           ",\"skipped\":" + std::to_string(stats.skipped) +
+           ",\"rejected\":" + std::to_string(stats.rejected) +
+           ",\"offloaded_blobs\":" + std::to_string(stats.offloaded_blobs) + "}";
+}
+
+std::string KinDeskCoreImpl::reconcileNow(const std::string& session_token) {
+    std::lock_guard<std::mutex> lock(host_->mu);
+    std::string error;
+    if (!ensureConfiguredLocked(error)) {
+        return failJson(error);
+    }
+    if (!host_->controller->syncInitiateCatchup(session_token, error)) {
+        return failJson(host_->redactError(error));
+    }
+    std::size_t polled_frames = 0;
+    if (!host_->controller->syncPollIncoming(session_token, polled_frames, error)) {
+        return failJson(host_->redactError(error));
+    }
+    return std::string("{\"ok\":true,\"polled_frames\":") + std::to_string(polled_frames) + "}";
+}
+
+std::string KinDeskCoreImpl::compactSyncStore(const std::string& session_token) {
+    std::lock_guard<std::mutex> lock(host_->mu);
+    std::string error;
+    if (!ensureConfiguredLocked(error)) {
+        return failJson(error);
+    }
+    std::size_t removed = 0;
+    if (!host_->controller->syncCompact(session_token, removed, error)) {
+        return failJson(host_->redactError(error));
+    }
+    return std::string("{\"ok\":true,\"removed\":") + std::to_string(removed) + "}";
 }

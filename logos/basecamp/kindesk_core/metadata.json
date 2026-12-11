@@ -1,10 +1,10 @@
 {
   "name": "kindesk_core",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "core",
   "interface": "universal",
   "category": "general",
-  "description": "KinDesk engine supervisor for Phase 0 lifecycle and Phase 1 encrypted backup",
+  "description": "KinDesk engine supervisor, encrypted backups, and multi-device sync core",
   "author": "KinDesk",
   "main": "kindesk_core_plugin",
   "dependencies": [],

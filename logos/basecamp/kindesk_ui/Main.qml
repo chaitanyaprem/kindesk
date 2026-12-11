@@ -9,13 +9,40 @@ Item {
     property bool busy: false
     property bool refreshBusy: false
     property string lastNote: "Idle"
-    property string manifestCid: ""
+
+    // Session credential for this view only. It is never written to disk and is
+    // dropped the moment the controller reports a locked session.
+    property string sessionToken: ""
+    // Returned exactly once by initializeHousehold(); cleared after the copy.
+    property string oneTimeRecoveryPhrase: ""
+
     property bool running: false
     property int enginePid: -1
     property string engineHost: "127.0.0.1"
     property int enginePort: 8770
     property bool healthOk: false
     property string lastExit: "none"
+
+    property bool initialized: false
+    property bool joined: false
+    property bool unlocked: false
+    property bool lockedOut: false
+    property int failedAttempts: 0
+
+    property string syncDeviceId: ""
+    property int syncEpoch: 0
+    property int peersActive: 0
+    property int peersRevoked: 0
+    property int storedFrames: 0
+    property int purgedIds: 0
+    property int lastPulledSeq: 0
+
+    // The wipe-and-restore button needs a second click: one stray click must
+    // never destroy the synthetic vault.
+    property bool confirmWipeArmed: false
+
+    property string publicKeysText: ""
+    property string inviteOutText: ""
 
     function callVia(method, args, cb, timeoutMs) {
         var done = function (raw) {
@@ -68,14 +95,73 @@ Item {
         root.lastExit = root.formatExit(obj.last_exit)
     }
 
+    function applyAuth(obj) {
+        root.initialized = obj.initialized === true
+        root.joined = obj.joined === true
+        root.unlocked = obj.unlocked === true
+        root.lockedOut = obj.locked_out === true
+        root.failedAttempts = obj.failed_attempts === undefined ? 0 : obj.failed_attempts
+        if (!root.unlocked) {
+            root.dropSession()
+        }
+    }
+
+    function applySync(obj) {
+        // `device_id` is never read from the unauthenticated sync status: it is
+        // only ever fetched through the authenticated devicePublicIdentity.
+        root.syncEpoch = obj.active_epoch === undefined ? 0 : obj.active_epoch
+        root.peersActive = obj.trusted_peers_active === undefined ? 0 : obj.trusted_peers_active
+        root.peersRevoked = obj.trusted_peers_revoked === undefined ? 0 : obj.trusted_peers_revoked
+        root.storedFrames = obj.stored_frames === undefined ? 0 : obj.stored_frames
+        root.purgedIds = obj.purged_ids === undefined ? 0 : obj.purged_ids
+        root.lastPulledSeq = obj.last_pulled_seq === undefined ? 0 : obj.last_pulled_seq
+    }
+
+    // Forgets every secret this view holds. Called on lock, on a controller
+    // that reports a locked session, and when the recovery phrase is copied.
+    function dropSession() {
+        root.sessionToken = ""
+        root.oneTimeRecoveryPhrase = ""
+        root.publicKeysText = ""
+        root.inviteOutText = ""
+        root.syncDeviceId = ""
+        root.confirmWipeArmed = false
+        passphraseInput.text = ""
+        phraseInput.text = ""
+        inviteInput.text = ""
+        rotatePhraseInput.text = ""
+    }
+
+    // The device id is authenticated data: it is fetched with the session token
+    // right after an unlock and dropped the moment the session is locked.
+    function refreshDeviceId() {
+        if (root.sessionToken.length === 0) {
+            root.syncDeviceId = ""
+            return
+        }
+        var token = root.sessionToken
+        root.callVia("devicePublicIdentity", [token], function (raw) {
+            if (root.sessionToken !== token) return
+            var obj = root.asObject(raw)
+            root.syncDeviceId = obj && obj.ok === true && obj.device_id ? String(obj.device_id) : ""
+        }, 20000)
+    }
+
     function refresh() {
         if (root.refreshBusy) return
         root.refreshBusy = true
         root.callVia("statusJson", ["{}"], function (raw) {
-            root.refreshBusy = false
-            var obj = root.asObject(raw)
-            if (!obj || obj.ok !== true) return
-            root.applyStatus(obj)
+            var status = root.asObject(raw)
+            if (status && status.ok === true) root.applyStatus(status)
+            root.callVia("authStatusJson", ["{}"], function (rawAuth) {
+                var auth = root.asObject(rawAuth)
+                if (auth && auth.ok === true) root.applyAuth(auth)
+                root.callVia("syncStatusJson", ["{}"], function (rawSync) {
+                    root.refreshBusy = false
+                    var sync = root.asObject(rawSync)
+                    if (sync && sync.ok === true) root.applySync(sync)
+                }, 10000)
+            }, 10000)
         }, 10000)
     }
 
@@ -95,11 +181,49 @@ Item {
         }, timeoutMs)
     }
 
-    function copyPhrase(phrase) {
-        clip.text = phrase
+    // Every authenticated call goes through here, so a locked view can never
+    // send an empty or stale token.
+    function actAuthed(method, args, timeoutMs, onOk) {
+        if (root.sessionToken.length === 0) {
+            root.lastNote = "Unlock the session first"
+            return
+        }
+        var full = [root.sessionToken]
+        var i
+        for (i = 0; i < args.length; i++) full.push(args[i])
+        root.act(method, full, timeoutMs, onOk)
+    }
+
+    function copyText(value) {
+        clip.text = value
         clip.selectAll()
         clip.copy()
         clip.text = ""
+    }
+
+    function submitAuth(method) {
+        var passphrase = passphraseInput.text
+        passphraseInput.text = ""
+        if (passphrase.length === 0) {
+            root.lastNote = "Enter a passphrase"
+            return
+        }
+        root.act(method, [passphrase], 120000, function (obj) {
+            root.sessionToken = String(obj.session_token || "")
+            if (obj.recovery_phrase) {
+                root.oneTimeRecoveryPhrase = String(obj.recovery_phrase)
+            }
+            if (obj.recovery_wrap_cid) {
+                wrapCidInput.text = String(obj.recovery_wrap_cid)
+            }
+            root.refreshDeviceId()
+            if (obj.engine_configured === false) {
+                root.lastNote = "Session open, but the engine could not be configured: "
+                        + String(obj.engine_error || "unknown error")
+            } else {
+                root.lastNote = method === "unlockSession" ? "Session unlocked" : "Household ready"
+            }
+        })
     }
 
     Rectangle {
@@ -129,10 +253,184 @@ Item {
             }
             Text {
                 width: parent.width
-                text: "Phase 0 starts and stops the loopback engine. Phase 1 seals a backup and restores it. This screen does not show vault contents."
+                text: "Phase 0 starts and stops the loopback engine. Phase 1 seals a backup and restores it. Phase 3 and 4 pair devices, rotate epochs and sync. This screen never shows vault contents."
                 color: "#b7c4bc"
                 wrapMode: Text.WordWrap
                 textFormat: Text.PlainText
+            }
+
+            Rectangle {
+                width: parent.width
+                height: authCard.height + 28
+                radius: 8
+                color: "#1b2420"
+                Column {
+                    id: authCard
+                    x: 14
+                    y: 14
+                    width: parent.width - 28
+                    spacing: 8
+                    Text {
+                        text: "Session"
+                        color: "#f4f7f5"
+                        font.pixelSize: 16
+                        font.bold: true
+                        textFormat: Text.PlainText
+                    }
+                    Text {
+                        width: parent.width
+                        text: "initialized " + root.initialized
+                              + "  joined " + root.joined
+                              + "  unlocked " + root.unlocked
+                              + "  locked out " + root.lockedOut
+                              + "  failed attempts " + root.failedAttempts
+                        color: "#d5e2da"
+                        wrapMode: Text.WordWrap
+                        textFormat: Text.PlainText
+                    }
+                    Text {
+                        text: "Passphrase"
+                        color: "#b7c4bc"
+                        textFormat: Text.PlainText
+                    }
+                    Rectangle {
+                        width: parent.width
+                        height: 32
+                        radius: 4
+                        color: "#0e1411"
+                        border.color: "#3d4a44"
+                        TextInput {
+                            id: passphraseInput
+                            anchors.fill: parent
+                            anchors.margins: 6
+                            color: "#f4f7f5"
+                            echoMode: TextInput.Password
+                            clip: true
+                            selectByMouse: true
+                            font.pixelSize: 13
+                        }
+                    }
+                    Row {
+                        spacing: 8
+                        Rectangle {
+                            width: initLabel.implicitWidth + 22
+                            height: 34
+                            radius: 6
+                            color: initArea.pressed ? "#1f6f4a" : "#2f9e6b"
+                            opacity: root.busy || root.initialized ? 0.45 : 1
+                            Text {
+                                id: initLabel
+                                anchors.centerIn: parent
+                                text: "Initialize Household"
+                                color: "#f4f7f5"
+                                textFormat: Text.PlainText
+                            }
+                            MouseArea {
+                                id: initArea
+                                anchors.fill: parent
+                                enabled: !root.busy && !root.initialized
+                                onClicked: root.submitAuth("initializeHousehold")
+                            }
+                        }
+                        Rectangle {
+                            width: joinLabel.implicitWidth + 22
+                            height: 34
+                            radius: 6
+                            color: joinArea.pressed ? "#1f6f4a" : "#2f9e6b"
+                            opacity: root.busy || root.initialized ? 0.45 : 1
+                            Text {
+                                id: joinLabel
+                                anchors.centerIn: parent
+                                text: "Prepare Joiner Identity"
+                                color: "#f4f7f5"
+                                textFormat: Text.PlainText
+                            }
+                            MouseArea {
+                                id: joinArea
+                                anchors.fill: parent
+                                enabled: !root.busy && !root.initialized
+                                onClicked: root.submitAuth("prepareJoinerIdentity")
+                            }
+                        }
+                        Rectangle {
+                            width: unlockLabel.implicitWidth + 22
+                            height: 34
+                            radius: 6
+                            color: unlockArea.pressed ? "#1f6f4a" : "#2f9e6b"
+                            opacity: root.busy || !root.initialized || root.unlocked ? 0.45 : 1
+                            Text {
+                                id: unlockLabel
+                                anchors.centerIn: parent
+                                text: "Unlock Session"
+                                color: "#f4f7f5"
+                                textFormat: Text.PlainText
+                            }
+                            MouseArea {
+                                id: unlockArea
+                                anchors.fill: parent
+                                enabled: !root.busy && root.initialized && !root.unlocked
+                                onClicked: root.submitAuth("unlockSession")
+                            }
+                        }
+                        Rectangle {
+                            width: lockLabel.implicitWidth + 22
+                            height: 34
+                            radius: 6
+                            color: lockArea.pressed ? "#7a3b34" : "#a4503f"
+                            opacity: root.busy || !root.unlocked ? 0.45 : 1
+                            Text {
+                                id: lockLabel
+                                anchors.centerIn: parent
+                                text: "Lock Session"
+                                color: "#f4f7f5"
+                                textFormat: Text.PlainText
+                            }
+                            MouseArea {
+                                id: lockArea
+                                anchors.fill: parent
+                                enabled: !root.busy && root.unlocked
+                                onClicked: {
+                                    var token = root.sessionToken
+                                    root.act("lockSession", [token], 30000, function () {
+                                        root.dropSession()
+                                        root.lastNote = "Session locked"
+                                    })
+                                }
+                            }
+                        }
+                    }
+                    Text {
+                        width: parent.width
+                        visible: root.oneTimeRecoveryPhrase.length > 0
+                        text: "Recovery phrase (shown once, never stored): " + root.oneTimeRecoveryPhrase
+                        color: "#e0b15a"
+                        wrapMode: Text.WrapAnywhere
+                        textFormat: Text.PlainText
+                    }
+                    Rectangle {
+                        width: copyPhraseLabel.implicitWidth + 22
+                        height: 34
+                        radius: 6
+                        visible: root.oneTimeRecoveryPhrase.length > 0
+                        color: copyPhraseArea.pressed ? "#1f6f4a" : "#2f9e6b"
+                        Text {
+                            id: copyPhraseLabel
+                            anchors.centerIn: parent
+                            text: "Copy & Clear Recovery Phrase"
+                            color: "#f4f7f5"
+                            textFormat: Text.PlainText
+                        }
+                        MouseArea {
+                            id: copyPhraseArea
+                            anchors.fill: parent
+                            onClicked: {
+                                root.copyText(root.oneTimeRecoveryPhrase)
+                                root.oneTimeRecoveryPhrase = ""
+                                root.lastNote = "Recovery phrase copied and cleared from this screen"
+                            }
+                        }
+                    }
+                }
             }
 
             Rectangle {
@@ -186,7 +484,7 @@ Item {
                                 height: 34
                                 radius: 6
                                 color: area.pressed ? "#1f6f4a" : "#2f9e6b"
-                                opacity: root.busy ? 0.45 : 1
+                                opacity: root.busy || !root.unlocked ? 0.45 : 1
                                 Text {
                                     id: labelText
                                     anchors.centerIn: parent
@@ -197,10 +495,10 @@ Item {
                                 MouseArea {
                                     id: area
                                     anchors.fill: parent
-                                    enabled: !root.busy
+                                    enabled: !root.busy && root.unlocked
                                     onClicked: {
                                         var label = parent.modelData.label
-                                        root.act(parent.modelData.method, ["{}"], parent.modelData.ms, function () {
+                                        root.actAuthed(parent.modelData.method, [], parent.modelData.ms, function () {
                                             root.lastNote = label + " finished"
                                         })
                                     }
@@ -229,19 +527,12 @@ Item {
                         font.bold: true
                         textFormat: Text.PlainText
                     }
-                    Text {
-                        width: parent.width
-                        text: root.manifestCid.length === 0 ? "No backup yet" : root.manifestCid
-                        color: "#d5e2da"
-                        wrapMode: Text.WrapAnywhere
-                        textFormat: Text.PlainText
-                    }
                     Rectangle {
                         width: labelBackup.implicitWidth + 22
                         height: 34
                         radius: 6
                         color: backupArea.pressed ? "#1f6f4a" : "#2f9e6b"
-                        opacity: root.busy ? 0.45 : 1
+                        opacity: root.busy || !root.unlocked ? 0.45 : 1
                         Text {
                             id: labelBackup
                             anchors.centerIn: parent
@@ -252,39 +543,14 @@ Item {
                         MouseArea {
                             id: backupArea
                             anchors.fill: parent
-                            enabled: !root.busy
-                            onClicked: root.act("createBackup", ["{}"], 120000, function (obj) {
-                                root.manifestCid = String(obj.manifest_cid || "")
-                                cidInput.text = root.manifestCid
+                            enabled: !root.busy && root.unlocked
+                            onClicked: root.actAuthed("createBackup", [], 120000, function (obj) {
+                                cidInput.text = String(obj.manifest_cid || "")
+                                wrapCidInput.text = String(obj.recovery_wrap_cid || "")
                                 root.lastNote = "Backup stored. files " + obj.files_count
                                         + ", uploaded " + obj.chunks_uploaded
                                         + ", reused " + obj.chunks_reused
                                         + ", epoch " + obj.epoch
-                            })
-                        }
-                    }
-                    Rectangle {
-                        width: labelPhrase.implicitWidth + 22
-                        height: 34
-                        radius: 6
-                        color: phraseArea.pressed ? "#1f6f4a" : "#2f9e6b"
-                        opacity: root.busy ? 0.45 : 1
-                        Text {
-                            id: labelPhrase
-                            anchors.centerIn: parent
-                            text: "Copy Synthetic 24-Word Phrase"
-                            color: "#f4f7f5"
-                            textFormat: Text.PlainText
-                        }
-                        MouseArea {
-                            id: phraseArea
-                            anchors.fill: parent
-                            enabled: !root.busy
-                            onClicked: root.act("testingRecoveryPhrase", ["{}"], 20000, function (obj) {
-                                var phrase = String(obj.recovery_phrase || "")
-                                phraseInput.text = phrase
-                                root.copyPhrase(phrase)
-                                root.lastNote = "Synthetic 24-word phrase copied. It is also in the restore field."
                             })
                         }
                     }
@@ -310,7 +576,28 @@ Item {
                         }
                     }
                     Text {
-                        text: "Synthetic recovery phrase"
+                        text: "Recovery Wrap CIDs (comma separated)"
+                        color: "#b7c4bc"
+                        textFormat: Text.PlainText
+                    }
+                    Rectangle {
+                        width: parent.width
+                        height: 32
+                        radius: 4
+                        color: "#0e1411"
+                        border.color: "#3d4a44"
+                        TextInput {
+                            id: wrapCidInput
+                            anchors.fill: parent
+                            anchors.margins: 6
+                            color: "#f4f7f5"
+                            clip: true
+                            selectByMouse: true
+                            font.pixelSize: 13
+                        }
+                    }
+                    Text {
+                        text: "Recovery phrase"
                         color: "#b7c4bc"
                         textFormat: Text.PlainText
                     }
@@ -325,6 +612,7 @@ Item {
                             anchors.fill: parent
                             anchors.margins: 6
                             color: "#f4f7f5"
+                            echoMode: TextInput.Password
                             wrapMode: TextInput.WordWrap
                             clip: true
                             selectByMouse: true
@@ -335,24 +623,357 @@ Item {
                         width: labelRestore.implicitWidth + 22
                         height: 34
                         radius: 6
-                        color: restoreArea.pressed ? "#1f6f4a" : "#2f9e6b"
-                        opacity: root.busy ? 0.45 : 1
+                        color: restoreArea.pressed ? "#7a3b34" : "#a4503f"
+                        opacity: root.busy || !root.unlocked ? 0.45 : 1
                         Text {
                             id: labelRestore
                             anchors.centerIn: parent
-                            text: "Wipe and Restore Test"
+                            text: root.confirmWipeArmed ? "Click again to confirm wipe" : "Wipe & Restore Test"
                             color: "#f4f7f5"
                             textFormat: Text.PlainText
                         }
                         MouseArea {
                             id: restoreArea
                             anchors.fill: parent
-                            enabled: !root.busy
-                            onClicked: root.act("wipeAndRestoreTest", [cidInput.text, phraseInput.text], 180000, function (obj) {
-                                root.lastNote = "Restore finished. epoch " + obj.epoch
-                                        + ", database bytes " + obj.db_size
-                                        + ", files " + obj.files_restored
+                            enabled: !root.busy && root.unlocked
+                            onClicked: {
+                                if (!root.confirmWipeArmed) {
+                                    root.confirmWipeArmed = true
+                                    root.lastNote = "Click again to wipe the synthetic vault and restore it"
+                                    return
+                                }
+                                root.confirmWipeArmed = false
+                                var phrase = phraseInput.text
+                                phraseInput.text = ""
+                                root.actAuthed("wipeAndRestoreTest", [cidInput.text, wrapCidInput.text, phrase], 180000, function (obj) {
+                                    root.lastNote = "Restore finished. epoch " + obj.epoch
+                                            + ", database bytes " + obj.db_size
+                                            + ", files " + obj.files_restored
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                width: parent.width
+                height: syncCard.height + 28
+                radius: 8
+                color: "#1b2420"
+                Column {
+                    id: syncCard
+                    x: 14
+                    y: 14
+                    width: parent.width - 28
+                    spacing: 8
+                    Text {
+                        text: "Phase 3 / 4 Sync & Pairing"
+                        color: "#f4f7f5"
+                        font.pixelSize: 16
+                        font.bold: true
+                        textFormat: Text.PlainText
+                    }
+                    Text {
+                        width: parent.width
+                        text: "device " + (root.syncDeviceId.length === 0 ? "(locked)" : root.syncDeviceId)
+                              + "  epoch " + root.syncEpoch
+                              + "  peers " + root.peersActive + " active / " + root.peersRevoked + " revoked"
+                              + "  frames " + root.storedFrames
+                              + "  purged " + root.purgedIds
+                              + "  last pulled seq " + root.lastPulledSeq
+                        color: "#d5e2da"
+                        wrapMode: Text.WordWrap
+                        textFormat: Text.PlainText
+                    }
+                    Row {
+                        spacing: 8
+                        Repeater {
+                            model: [
+                                { label: "Sync Now", method: "syncNow", ms: 120000 },
+                                { label: "Reconcile Catch-Up", method: "reconcileNow", ms: 60000 },
+                                { label: "Compact Store", method: "compactSyncStore", ms: 60000 }
+                            ]
+                            delegate: Rectangle {
+                                required property var modelData
+                                width: syncLabel.implicitWidth + 22
+                                height: 34
+                                radius: 6
+                                color: syncArea.pressed ? "#1f6f4a" : "#2f9e6b"
+                                opacity: root.busy || !root.unlocked ? 0.45 : 1
+                                Text {
+                                    id: syncLabel
+                                    anchors.centerIn: parent
+                                    text: parent.modelData.label
+                                    color: "#f4f7f5"
+                                    textFormat: Text.PlainText
+                                }
+                                MouseArea {
+                                    id: syncArea
+                                    anchors.fill: parent
+                                    enabled: !root.busy && root.unlocked
+                                    onClicked: {
+                                        var label = parent.modelData.label
+                                        root.actAuthed(parent.modelData.method, [], parent.modelData.ms, function (obj) {
+                                            root.lastNote = label + " finished"
+                                        })
+                                    }
+                                }
+                            }
+                        }
+                        Rectangle {
+                            width: keysLabel.implicitWidth + 22
+                            height: 34
+                            radius: 6
+                            color: keysArea.pressed ? "#1f6f4a" : "#2f9e6b"
+                            opacity: root.busy || !root.unlocked ? 0.45 : 1
+                            Text {
+                                id: keysLabel
+                                anchors.centerIn: parent
+                                text: "Show Public Keys"
+                                color: "#f4f7f5"
+                                textFormat: Text.PlainText
+                            }
+                            MouseArea {
+                                id: keysArea
+                                anchors.fill: parent
+                                enabled: !root.busy && root.unlocked
+                                onClicked: root.actAuthed("devicePublicIdentity", [], 20000, function (obj) {
+                                    root.publicKeysText = "device_id " + String(obj.device_id || "")
+                                            + "\ned25519 " + String(obj.ed25519_pub_hex || "")
+                                            + "\nx25519 " + String(obj.x25519_pub_hex || "")
+                                    root.lastNote = "Public keys shown"
+                                })
+                            }
+                        }
+                    }
+                    Text {
+                        width: parent.width
+                        visible: root.publicKeysText.length > 0
+                        text: root.publicKeysText
+                        color: "#d5e2da"
+                        wrapMode: Text.WrapAnywhere
+                        textFormat: Text.PlainText
+                    }
+                    Rectangle {
+                        width: copyKeysLabel.implicitWidth + 22
+                        height: 34
+                        radius: 6
+                        visible: root.publicKeysText.length > 0
+                        color: copyKeysArea.pressed ? "#1f6f4a" : "#2f9e6b"
+                        Text {
+                            id: copyKeysLabel
+                            anchors.centerIn: parent
+                            text: "Copy Public Keys"
+                            color: "#f4f7f5"
+                            textFormat: Text.PlainText
+                        }
+                        MouseArea {
+                            id: copyKeysArea
+                            anchors.fill: parent
+                            onClicked: {
+                                root.copyText(root.publicKeysText)
+                                root.lastNote = "Public keys copied"
+                            }
+                        }
+                    }
+
+                    Text {
+                        text: "Invitee X25519 public key (hex)"
+                        color: "#b7c4bc"
+                        textFormat: Text.PlainText
+                    }
+                    Rectangle {
+                        width: parent.width
+                        height: 32
+                        radius: 4
+                        color: "#0e1411"
+                        border.color: "#3d4a44"
+                        TextInput {
+                            id: inviteeInput
+                            anchors.fill: parent
+                            anchors.margins: 6
+                            color: "#f4f7f5"
+                            clip: true
+                            selectByMouse: true
+                            font.pixelSize: 13
+                        }
+                    }
+                    Rectangle {
+                        width: labelInvite.implicitWidth + 22
+                        height: 34
+                        radius: 6
+                        color: inviteArea.pressed ? "#1f6f4a" : "#2f9e6b"
+                        opacity: root.busy || !root.unlocked ? 0.45 : 1
+                        Text {
+                            id: labelInvite
+                            anchors.centerIn: parent
+                            text: "Create KDP2 Invite"
+                            color: "#f4f7f5"
+                            textFormat: Text.PlainText
+                        }
+                        MouseArea {
+                            id: inviteArea
+                            anchors.fill: parent
+                            enabled: !root.busy && root.unlocked
+                            onClicked: root.actAuthed("createPairingInvite", [inviteeInput.text], 30000, function (obj) {
+                                root.inviteOutText = "sender_ed25519 " + String(obj.sender_ed25519_pub_hex || "")
+                                        + "\ninvite_hex " + String(obj.invite_hex || "")
+                                root.lastNote = "Invite created"
                             })
+                        }
+                    }
+                    Text {
+                        width: parent.width
+                        visible: root.inviteOutText.length > 0
+                        text: root.inviteOutText
+                        color: "#d5e2da"
+                        wrapMode: Text.WrapAnywhere
+                        textFormat: Text.PlainText
+                    }
+                    Text {
+                        text: "Sender Ed25519 public key (hex)"
+                        color: "#b7c4bc"
+                        textFormat: Text.PlainText
+                    }
+                    Rectangle {
+                        width: parent.width
+                        height: 32
+                        radius: 4
+                        color: "#0e1411"
+                        border.color: "#3d4a44"
+                        TextInput {
+                            id: senderInput
+                            anchors.fill: parent
+                            anchors.margins: 6
+                            color: "#f4f7f5"
+                            clip: true
+                            selectByMouse: true
+                            font.pixelSize: 13
+                        }
+                    }
+                    Text {
+                        text: "Invite hex"
+                        color: "#b7c4bc"
+                        textFormat: Text.PlainText
+                    }
+                    Rectangle {
+                        width: parent.width
+                        height: 64
+                        radius: 4
+                        color: "#0e1411"
+                        border.color: "#3d4a44"
+                        TextInput {
+                            id: inviteInput
+                            anchors.fill: parent
+                            anchors.margins: 6
+                            color: "#f4f7f5"
+                            wrapMode: TextInput.WordWrap
+                            clip: true
+                            selectByMouse: true
+                            font.pixelSize: 13
+                        }
+                    }
+                    Rectangle {
+                        width: labelAccept.implicitWidth + 22
+                        height: 34
+                        radius: 6
+                        color: acceptArea.pressed ? "#1f6f4a" : "#2f9e6b"
+                        opacity: root.busy || !root.unlocked ? 0.45 : 1
+                        Text {
+                            id: labelAccept
+                            anchors.centerIn: parent
+                            text: "Accept KDP2 Invite"
+                            color: "#f4f7f5"
+                            textFormat: Text.PlainText
+                        }
+                        MouseArea {
+                            id: acceptArea
+                            anchors.fill: parent
+                            enabled: !root.busy && root.unlocked
+                            onClicked: root.actAuthed("acceptPairingInvite", [senderInput.text, inviteInput.text], 30000, function () {
+                                inviteInput.text = ""
+                                root.lastNote = "Invite accepted"
+                            })
+                        }
+                    }
+
+                    Text {
+                        text: "Epoch rotation"
+                        color: "#f4f7f5"
+                        font.pixelSize: 14
+                        font.bold: true
+                        textFormat: Text.PlainText
+                    }
+                    Text {
+                        text: "Recovery phrase"
+                        color: "#b7c4bc"
+                        textFormat: Text.PlainText
+                    }
+                    Rectangle {
+                        width: parent.width
+                        height: 64
+                        radius: 4
+                        color: "#0e1411"
+                        border.color: "#3d4a44"
+                        TextInput {
+                            id: rotatePhraseInput
+                            anchors.fill: parent
+                            anchors.margins: 6
+                            color: "#f4f7f5"
+                            echoMode: TextInput.Password
+                            wrapMode: TextInput.WordWrap
+                            clip: true
+                            selectByMouse: true
+                            font.pixelSize: 13
+                        }
+                    }
+                    Text {
+                        text: "Revoked peer Ed25519 public key (hex, optional)"
+                        color: "#b7c4bc"
+                        textFormat: Text.PlainText
+                    }
+                    Rectangle {
+                        width: parent.width
+                        height: 32
+                        radius: 4
+                        color: "#0e1411"
+                        border.color: "#3d4a44"
+                        TextInput {
+                            id: revokedInput
+                            anchors.fill: parent
+                            anchors.margins: 6
+                            color: "#f4f7f5"
+                            clip: true
+                            selectByMouse: true
+                            font.pixelSize: 13
+                        }
+                    }
+                    Rectangle {
+                        width: labelRotate.implicitWidth + 22
+                        height: 34
+                        radius: 6
+                        color: rotateArea.pressed ? "#7a3b34" : "#a4503f"
+                        opacity: root.busy || !root.unlocked ? 0.45 : 1
+                        Text {
+                            id: labelRotate
+                            anchors.centerIn: parent
+                            text: "Rotate Epoch"
+                            color: "#f4f7f5"
+                            textFormat: Text.PlainText
+                        }
+                        MouseArea {
+                            id: rotateArea
+                            anchors.fill: parent
+                            enabled: !root.busy && root.unlocked
+                            onClicked: {
+                                var phrase = rotatePhraseInput.text
+                                rotatePhraseInput.text = ""
+                                root.actAuthed("rotateEpoch", [phrase, revokedInput.text], 60000, function (obj) {
+                                    wrapCidInput.text = String(obj.recovery_wrap_cid || wrapCidInput.text)
+                                    root.lastNote = "Epoch rotated to " + obj.epoch
+                                })
+                            }
                         }
                     }
                 }
@@ -374,6 +995,7 @@ Item {
         width: 1
         height: 1
         opacity: 0
+        visible: false
         textFormat: Text.PlainText
     }
 
