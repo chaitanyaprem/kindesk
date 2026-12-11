@@ -883,7 +883,17 @@ def test_prepare_uds_path_never_unlinks_a_live_socket(short_uds_dir: Path) -> No
             prepare_uds_path(uds_path)
 
         assert stat.S_ISSOCK(uds_path.lstat().st_mode)
-        # The live listener is still accepting connections.
+        # The liveness probe connects and then closes. On macOS that connection
+        # stays in a listen(1) accept queue until accept(), so a second connect
+        # is refused even though the listener is still the same socket. Drain
+        # the probe, then prove the listener still accepts.
+        listener.settimeout(1.0)
+        try:
+            queued, _ = listener.accept()
+        except TimeoutError:
+            queued = None
+        else:
+            queued.close()
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
             client.settimeout(5.0)
             client.connect(str(uds_path))
