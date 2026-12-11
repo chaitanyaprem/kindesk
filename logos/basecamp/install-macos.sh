@@ -76,7 +76,9 @@ if [[ ! -d "$CORE_DIR" ]]; then
   exit 1
 fi
 UI_DIR="$PLUGINS/kindesk_ui"
-if [[ -f "$UI_DIR/icon.png" && ! -f "$UI_DIR/assets/icon.png" ]]; then
+# lgpm drops package-root assets/. Basecamp loads plugins/kindesk_ui/assets/icon.png
+# and hashes it, so replace that file from the installed icon on every install.
+if [[ -f "$UI_DIR/icon.png" ]]; then
   mkdir -p "$UI_DIR/assets"
   cp "$UI_DIR/icon.png" "$UI_DIR/assets/icon.png"
   chmod 644 "$UI_DIR/assets/icon.png"
