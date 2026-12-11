@@ -52,6 +52,14 @@ MAX_HLC_FUTURE_DRIFT_MS = 300_000
 MAX_HLC_COUNTER = 999_999
 MAX_REMOTE_HLC_COUNTER = 999_000
 
+# Largest id-only page (``/sync/event-ids``): ids are small, so a far larger page
+# than the payload-bearing pull surface keeps a catch-up scan cheap.
+MAX_SYNC_EVENT_IDS_LIMIT = 10_000
+
+# Default byte budget for one ``/sync/events`` page (the C++ core asks for a
+# bounded page; a page that would exceed it is truncated with ``has_more``).
+DEFAULT_SYNC_PAGE_MAX_BYTES = 8 * 1024 * 1024
+
 __all__ = [
     "SYNCED_ENTITY_TABLES",
     "TABLE_META",
@@ -84,6 +92,9 @@ __all__ = [
     "emit_local_link_delete",
     "emit_local_extraction_completed",
     "list_sync_events",
+    "list_sync_event_ids",
+    "MAX_SYNC_EVENT_IDS_LIMIT",
+    "DEFAULT_SYNC_PAGE_MAX_BYTES",
 ]
 
 
@@ -2159,6 +2170,20 @@ def _apply_one(fold: _Fold, event: dict) -> str:
     return outcome
 
 
+def _submitted_event_id(raw: object) -> str | None:
+    """The batch's own event id for ``raw``, when it has a usable one.
+
+    A malformed event still deserves a per-event outcome whenever the caller
+    named it; an event with no usable id cannot be keyed and is only counted.
+    """
+    if not isinstance(raw, dict):
+        return None
+    event_id = raw.get("event_id")
+    if isinstance(event_id, str) and event_id.strip():
+        return event_id
+    return None
+
+
 def apply_sync_events(
     conn: sqlite3.Connection,
     events: list[dict],
@@ -2170,21 +2195,32 @@ def apply_sync_events(
     fold = _Fold(conn, Path(data_dir) if data_dir is not None else None, allow_demo)
     now_ms = int(time.time() * 1000)
     had_hard_delete = False
+    # Per-event outcomes for the ids this batch submitted. The batch counters
+    # alone cannot answer "what happened to *my* event": an unrelated orphan
+    # already sitting in ``sync_deferred_events`` would otherwise leak into the
+    # global ``deferred`` count and make a skipped event look deferred.
+    outcomes: dict[str, str] = {}
     for raw in events or []:
+        submitted_id = _submitted_event_id(raw)
         event, error = _normalize_event(raw)
         # B2: a validation error is terminal — never fold a half-validated event.
         if error is not None or event is None:
             fold.rejected += 1
             fold.errors.append(error or "invalid event")
+            if submitted_id is not None:
+                outcomes[submitted_id] = "rejected"
             continue
-        if _event_exists(conn, event["event_id"]):
+        event_id = event["event_id"]
+        if _event_exists(conn, event_id):
             fold.skipped += 1
+            outcomes[event_id] = "skipped"
             continue
         parsed_hlc = parse_hlc(event["hlc"])
         if parsed_hlc is None or parsed_hlc[0] > now_ms + MAX_HLC_FUTURE_DRIFT_MS:
             # B7: an unbounded future clock would pin every peer's HLC forever.
             fold.rejected += 1
-            fold.errors.append(f"{event['event_id']}: hlc outside the drift window")
+            fold.errors.append(f"{event_id}: hlc outside the drift window")
+            outcomes[event_id] = "rejected"
             continue
         fields = event["payload"].get("fields")
         if (
@@ -2194,7 +2230,8 @@ def apply_sync_events(
         ):
             # B4: a demo row is rejected outright and never enters the log.
             fold.rejected += 1
-            fold.errors.append(f"{event['event_id']}: demo rows never sync")
+            fold.errors.append(f"{event_id}: demo rows never sync")
+            outcomes[event_id] = "rejected"
             continue
         if event["kind"] == "hard_delete":
             # The stored tombstone event must stay PHI-free.
@@ -2210,14 +2247,17 @@ def apply_sync_events(
         if outcome == "applied":
             fold.applied += 1
             fold.progress = True
+            outcomes[event_id] = "applied"
             if event["kind"] == "hard_delete":
                 had_hard_delete = True
         elif outcome == "skipped":
             fold.skipped += 1
+            outcomes[event_id] = "skipped"
         elif outcome == "defer":
-            pass  # counted from sync_deferred_events at the end
+            outcomes[event_id] = "deferred"
         else:
             fold.rejected += 1
+            outcomes[event_id] = "rejected"
 
     # Deferred replay: only worth sweeping when this batch actually changed the
     # vault (M11) — otherwise nothing a buffered event waits on has moved.
@@ -2252,6 +2292,15 @@ def apply_sync_events(
                 fold.skipped += 1
             else:
                 fold.rejected += 1
+            # Only an event *this batch* submitted can have its outcome revised
+            # here; an unrelated orphan resolved by the sweep must never write
+            # into the submitted batch's map.
+            if outcomes.get(event["event_id"]) == "deferred":
+                outcomes[event["event_id"]] = (
+                    "applied" if outcome == "applied"
+                    else "skipped" if outcome == "skipped"
+                    else "rejected"
+                )
         if not progress:
             break
 
@@ -2279,6 +2328,7 @@ def apply_sync_events(
         "deferred": int(deferred),
         "rejected": fold.rejected,
         "errors": fold.errors,
+        "outcomes": outcomes,
     }
 
 
@@ -3078,24 +3128,85 @@ def emit_local_extraction_completed(
     return event_id
 
 
+def list_sync_event_ids(
+    conn: sqlite3.Connection, *, after_seq: int = 0, limit: int = 5000
+) -> dict:
+    """The id-only pull surface: event ids after ``after_seq``, ordered by ``seq``.
+
+    A caller pages with ``after_seq=last_seq``; ``last_seq`` is the ``seq`` of the
+    last id on the page (or ``after_seq`` when the page is empty), and ``has_more``
+    says whether rows remain beyond it. Raises ``ValueError`` for an out-of-range
+    ``after_seq`` / ``limit``.
+    """
+    try:
+        after = int(after_seq)
+        page_limit = int(limit)
+    except (TypeError, ValueError):
+        raise ValueError("invalid sync id query parameters") from None
+    if after < 0 or not (1 <= page_limit <= MAX_SYNC_EVENT_IDS_LIMIT):
+        raise ValueError("invalid sync id query parameters")
+    rows = conn.execute(
+        "SELECT seq, event_id FROM sync_events WHERE seq > ? ORDER BY seq ASC LIMIT ?",
+        (after, page_limit + 1),
+    ).fetchall()
+    has_more = len(rows) > page_limit
+    page = rows[:page_limit]
+    event_ids = [str(row["event_id"]) for row in page]
+    last_seq = int(page[-1]["seq"]) if page else after
+    return {"event_ids": event_ids, "last_seq": last_seq, "has_more": has_more}
+
+
+def _serialized_size(event: dict) -> int:
+    """Serialized JSON **bytes** of one pull row (plus its separator).
+
+    ``len(str)`` counts characters, not bytes: a Devanagari or emoji field
+    serialises to two to four bytes per character, so a character count would
+    let a page blow past ``max_bytes`` on the wire by a factor of four.
+    """
+    return len(json.dumps(event, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) + 1
+
+
 def list_sync_events(
-    conn: sqlite3.Connection, *, after_seq: int = 0, limit: int = 500
+    conn: sqlite3.Connection,
+    *,
+    after_seq: int = 0,
+    limit: int = 500,
+    max_bytes: int = DEFAULT_SYNC_PAGE_MAX_BYTES,
 ) -> dict:
     """The pull surface: events after ``after_seq`` with the payload bytes verbatim.
 
     ``payload`` stays the canonical JSON string stored in ``sync_events`` so the
     C++ core can seal exactly the bytes the engine wrote.
+
+    ``max_bytes`` caps the estimated serialized JSON size of one page: rows are
+    accumulated while they fit, and a page that stopped early for the budget sets
+    ``has_more`` with ``last_seq`` at its last row. At least one row is always
+    emitted when any row exists, so a caller always makes progress.
     """
     after = max(0, _as_int(after_seq))
     raw_limit = _as_int(limit)
     capped = 1 if raw_limit < 1 else min(1000, raw_limit)
+    budget = _as_int(max_bytes)
+    if budget < 1:
+        raise ValueError("invalid sync max_bytes")
     rows = conn.execute(
         "SELECT seq, event_id, hlc, kind, origin_device, payload, created_at"
         " FROM sync_events WHERE seq > ? ORDER BY seq ASC LIMIT ?",
         (after, capped + 1),
     ).fetchall()
     has_more = len(rows) > capped
-    events = [dict(row) for row in rows[:capped]]
+    events: list[dict] = []
+    size = 0
+    for row in rows:
+        if len(events) >= capped:
+            break
+        event = dict(row)
+        cost = _serialized_size(event)
+        if events and size + cost > budget:
+            has_more = True
+            break
+        events.append(event)
+        size += cost
     last_seq = int(events[-1]["seq"]) if events else after
     return {
         "device_id": ensure_device_id(conn),
