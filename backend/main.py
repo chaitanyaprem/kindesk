@@ -14,6 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .auth import HandoffTokenStore, SameOriginMutationMiddleware, SecurityHeadersMiddleware
+from .backup import sweep_stale_snapshots
 from .config import DEFAULT_AUTH_PASSPHRASE, MIN_PASSPHRASE_LENGTH, Settings
 from .db import get_connection, init_db
 from .guidelines import seed_guidelines_fts
@@ -108,6 +109,8 @@ async def engine_lifespan(settings: Settings, state_target: EngineRuntime) -> As
     # Vault + schema are materialized at startup only, never at import time,
     # so tests can construct isolated apps cleanly.
     init_vault(Path(settings.data_dir))
+    # Crash recovery: drop staging directories a killed snapshot run left behind.
+    sweep_stale_snapshots(Path(settings.data_dir))
     init_db(settings.db_path)
     # Curated offline guideline library (idempotent FTS5 seed).
     conn = get_connection(settings.db_path)
