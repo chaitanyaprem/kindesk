@@ -189,6 +189,7 @@ Ingestion jobs, PDF passwords (RAM-only), LLM settings, UI prefs, drafts, and ma
 | Caching | `private, max-age=3600` / `86400` on DICOM frames and thumbnails (`routers/dicom.py:901,948,962`) | `Cache-Control: no-store` on all of `/api/*` — the browser must not keep decrypted images on disk |
 | Bind | `host: str = "0.0.0.0"` (`config.py:21`) | `127.0.0.1` under Logos |
 | Browser | — | Document the extension risk: an extension can read the page, and cookies are not port-scoped on `127.0.0.1`. Recommend a clean browser profile |
+| Login handoff | — | The one-time handoff URL is visible in `/proc/<pid>/cmdline` of the browser process, so it is safe only on a **single-user desktop**; it now lives 15 s (`HANDOFF_TTL_SECONDS`), and `POST /api/auth/handoff` with `{"token": …}` is available for a `0600` local-file / core handoff that never puts the token in a URL |
 
 ### Supervisor
 

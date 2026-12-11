@@ -1,0 +1,114 @@
+"""Logos control surface — a separate ASGI app served only on the 0600 unix socket.
+
+The core talks to the engine here (status, one-time login handoff, shutdown); the
+browser listener never mounts these routes (invariant 4). Every response is
+PHI-free and carries no passphrase or secret beyond the single-use handoff token
+the caller itself requested.
+"""
+from __future__ import annotations
+
+import hmac
+import time
+from collections.abc import Callable
+from typing import TYPE_CHECKING
+
+from fastapi import Depends, FastAPI, HTTPException, Request
+
+if TYPE_CHECKING:  # pragma: no cover - typing only
+    from .main import EngineRuntime
+
+MIN_CONTROL_TOKEN_LENGTH = 16
+# Short on purpose: a URL handoff token is visible in /proc/<pid>/cmdline of the
+# browser process on a single-user desktop, so it must expire almost immediately.
+HANDOFF_TTL_SECONDS = 15.0
+
+
+def validate_control_token(token: str) -> str:
+    """Return the stripped control token, or raise ``ValueError`` when it is unusable.
+
+    Single source of truth for the control-token floor: both the control app and
+    ``backend/launcher.py`` go through this, so they can never drift apart.
+    """
+    candidate = (token or "").strip()
+    if len(candidate) < MIN_CONTROL_TOKEN_LENGTH:
+        raise ValueError(
+            "Refusing to build the KinDesk control app without a KINDESK_CONTROL_TOKEN "
+            f"of at least {MIN_CONTROL_TOKEN_LENGTH} characters."
+        )
+    return candidate
+
+
+def _handoff_host(settings) -> str:
+    """Loopback host for the browser handoff URL.
+
+    Logos mode always hands the browser ``127.0.0.1``: never ``0.0.0.0`` (not
+    routable) and never a bare ``::1`` (an unbracketed IPv6 literal breaks the URL).
+    """
+    if settings.logos_mode:
+        return "127.0.0.1"
+    host = (settings.effective_host or "").strip()
+    if not host or host in ("0.0.0.0", "::", "[::]"):
+        return "127.0.0.1"
+    if ":" in host and not host.startswith("["):
+        return f"[{host}]"
+    return host
+
+
+def create_control_app(
+    runtime: EngineRuntime,
+    control_token: str,
+    shutdown_callback: Callable[[], None] | None = None,
+) -> FastAPI:
+    """Build the UDS-only control app. Fails closed on a missing/short token."""
+    token = validate_control_token(control_token)
+
+    app = FastAPI(
+        title="KinDesk control",
+        version="0.1.0",
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+    )
+
+    async def require_control_token(request: Request) -> None:
+        scheme, _, provided = request.headers.get("authorization", "").partition(" ")
+        if scheme.lower() != "bearer" or not hmac.compare_digest(
+            provided.encode("utf-8"), token.encode("utf-8")
+        ):
+            raise HTTPException(status_code=401, detail="control authentication required")
+
+    control_auth = Depends(require_control_token)
+
+    @app.get("/control/health", dependencies=[control_auth])
+    async def control_health() -> dict:
+        settings = runtime.settings
+        return {
+            "status": "ok",
+            "logos_mode": bool(settings.logos_mode),
+            "host": settings.effective_host,
+            "port": int(settings.port),
+            "uptime_seconds": max(0.0, time.monotonic() - runtime.started_at),
+            "worker_running": bool(runtime.ingestion_worker.running),
+        }
+
+    @app.post("/control/login-handoff", dependencies=[control_auth])
+    async def control_login_handoff() -> dict:
+        """Mint a single-use token the browser exchanges for the session cookie."""
+        handoff_token, ttl = runtime.handoff_store.mint(HANDOFF_TTL_SECONDS)
+        settings = runtime.settings
+        return {
+            "token": handoff_token,
+            "url": (
+                f"http://{_handoff_host(settings)}:{settings.port}"
+                f"/api/auth/handoff?token={handoff_token}"
+            ),
+            "expires_in_seconds": ttl,
+        }
+
+    @app.post("/control/shutdown", dependencies=[control_auth])
+    async def control_shutdown() -> dict:
+        if shutdown_callback is not None:
+            shutdown_callback()
+        return {"status": "shutting_down"}
+
+    return app

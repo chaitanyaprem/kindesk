@@ -5,6 +5,7 @@ import time
 from collections import deque
 
 from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi.responses import RedirectResponse
 from pydantic import BaseModel
 
 from ..auth import (
@@ -45,6 +46,10 @@ class LoginRequest(BaseModel):
     passphrase: str
 
 
+class HandoffRequest(BaseModel):
+    token: str
+
+
 @router.get("/status")
 def auth_status(request: Request) -> dict:
     settings = request.app.state.settings
@@ -79,3 +84,34 @@ def login(body: LoginRequest, request: Request, response: Response) -> dict:
 def logout(response: Response) -> dict:
     clear_session_cookie(response)
     return {"authenticated": False}
+
+
+@router.get("/handoff")
+def handoff(token: str, request: Request) -> RedirectResponse:
+    """Redeem a single-use Logos handoff token for the household session cookie.
+
+    The core mints the token over the 0600 UDS control app and hands the browser
+    this URL, so the passphrase never crosses the process boundary. RAM-only and
+    single-use: a replay or an expired token is a 401 with no cookie.
+    """
+    store = request.app.state.handoff_store
+    if not store.consume(token):
+        raise HTTPException(status_code=401, detail="invalid or expired handoff token")
+    response = RedirectResponse(url="/", status_code=303)
+    set_session_cookie(response, request.app.state.settings)
+    return response
+
+
+@router.post("/handoff")
+def handoff_post(body: HandoffRequest, request: Request, response: Response) -> dict:
+    """Redeem a handoff token from a JSON body instead of a query string.
+
+    A token in a URL is visible in ``/proc/<pid>/cmdline`` and in browser history;
+    POSTing it keeps the token out of every URL. Same single-use semantics as the
+    GET route: a replay or an expired token is a 401 with no cookie.
+    """
+    store = request.app.state.handoff_store
+    if not store.consume(body.token):
+        raise HTTPException(status_code=401, detail="invalid or expired handoff token")
+    set_session_cookie(response, request.app.state.settings)
+    return {"authenticated": True}

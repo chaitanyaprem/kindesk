@@ -2,14 +2,18 @@
 from __future__ import annotations
 
 import logging
+import time
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from .auth import SecurityHeadersMiddleware
+from .auth import HandoffTokenStore, SameOriginMutationMiddleware, SecurityHeadersMiddleware
 from .config import DEFAULT_AUTH_PASSPHRASE, MIN_PASSPHRASE_LENGTH, Settings
 from .db import get_connection, init_db
 from .guidelines import seed_guidelines_fts
@@ -31,10 +35,29 @@ from .vault import init_vault
 _DEFAULT_FRONTEND_DIST = Path(__file__).resolve().parent.parent / "frontend" / "dist"
 _LOGGER = logging.getLogger("kindesk.startup")
 _LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
+_CONTROL_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"]
 
 
 def _validate_auth_settings(settings: Settings) -> None:
     """Fail closed if auth is enabled with the placeholder or an empty/short passphrase."""
+    if settings.logos_mode:
+        # Logos mode is the hardened path: it must never be the *weaker* one.
+        if settings.auth_disabled:
+            raise RuntimeError(
+                "Refusing to start in Logos mode with authentication disabled "
+                "(KINDESK_AUTH_DISABLED=true). The Logos core opens the browser through "
+                "a one-time login handoff, which requires the household passphrase."
+            )
+        if "*" in settings.effective_allowed_hosts:
+            raise RuntimeError(
+                "Refusing to start in Logos mode with wildcard allowed_hosts "
+                "(KINDESK_ALLOWED_HOSTS='*') — the Host header must stay validated."
+            )
+        if settings.cookie_secure:
+            raise RuntimeError(
+                "Refusing to start in Logos mode with cookie_secure=True on plain "
+                "http://127.0.0.1 — the browser would never send the session cookie."
+            )
     if settings.auth_disabled:
         if settings.host not in _LOOPBACK_HOSTS:
             _LOGGER.warning(
@@ -51,29 +74,81 @@ def _validate_auth_settings(settings: Settings) -> None:
         )
 
 
-def create_app(settings: Settings | None = None, frontend_dist: str | Path | None = None) -> FastAPI:
-    if settings is None:
+@dataclass
+class EngineRuntime:
+    """Process-wide engine singletons shared by every listener.
+
+    ``backend/launcher.py`` builds one of these and runs :func:`engine_lifespan`
+    around both uvicorn servers; standalone ``uvicorn backend.main:app`` builds its
+    own inside the FastAPI lifespan. Either way the startup sequence runs once.
+    """
+
+    settings: Settings
+    llm_router: LLMRouter
+    ingestion_worker: IngestionWorker
+    handoff_store: HandoffTokenStore
+    started_at: float
+
+
+def build_runtime(settings: Settings) -> EngineRuntime:
+    llm_router = LLMRouter(settings)
+    return EngineRuntime(
+        settings=settings,
+        llm_router=llm_router,
+        ingestion_worker=IngestionWorker(settings, llm_router),
+        handoff_store=HandoffTokenStore(),
+        started_at=time.monotonic(),
+    )
+
+
+@asynccontextmanager
+async def engine_lifespan(settings: Settings, state_target: EngineRuntime) -> AsyncIterator[None]:
+    """The single engine startup/shutdown sequence (vault, schema, seed, worker)."""
+    _validate_auth_settings(settings)
+    # Vault + schema are materialized at startup only, never at import time,
+    # so tests can construct isolated apps cleanly.
+    init_vault(Path(settings.data_dir))
+    init_db(settings.db_path)
+    # Curated offline guideline library (idempotent FTS5 seed).
+    conn = get_connection(settings.db_path)
+    try:
+        seed_guidelines_fts(conn)
+    finally:
+        conn.close()
+    state_target.started_at = time.monotonic()
+    # Crash recovery: stale 'running' jobs resume as 'queued' automatically.
+    await state_target.ingestion_worker.start()
+    try:
+        yield
+    finally:
+        await state_target.ingestion_worker.stop()
+
+
+def create_app(
+    settings: Settings | None = None,
+    frontend_dist: str | Path | None = None,
+    runtime: EngineRuntime | None = None,
+) -> FastAPI:
+    """Build the browser-facing app.
+
+    Pass ``runtime`` (from ``backend/launcher.py``) to share an already-started
+    engine: the app then binds the runtime's singletons and runs **no** lifespan of
+    its own, so the startup sequence never runs twice.
+    """
+    if runtime is not None:
+        settings = runtime.settings
+    elif settings is None:
         settings = Settings()
 
-    @asynccontextmanager
-    async def lifespan(app: FastAPI):
-        _validate_auth_settings(settings)
-        # Vault + schema are materialized at startup only, never at import time,
-        # so tests can construct isolated apps cleanly.
-        init_vault(Path(settings.data_dir))
-        init_db(settings.db_path)
-        # Curated offline guideline library (idempotent FTS5 seed).
-        conn = get_connection(settings.db_path)
-        try:
-            seed_guidelines_fts(conn)
-        finally:
-            conn.close()
-        # Crash recovery: stale 'running' jobs resume as 'queued' automatically.
-        await app.state.ingestion_worker.start()
-        try:
-            yield
-        finally:
-            await app.state.ingestion_worker.stop()
+    if runtime is None:
+        runtime = build_runtime(settings)
+
+        @asynccontextmanager
+        async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+            async with engine_lifespan(settings, runtime):
+                yield
+    else:
+        lifespan = None
 
     app = FastAPI(
         title="KinDesk",
@@ -83,10 +158,28 @@ def create_app(settings: Settings | None = None, frontend_dist: str | Path | Non
         redoc_url="/redoc" if settings.enable_api_docs else None,
         openapi_url="/openapi.json" if settings.enable_api_docs else None,
     )
+    app.state.runtime = runtime
     app.state.settings = settings
-    app.state.llm_router = LLMRouter(settings)
-    app.state.ingestion_worker = IngestionWorker(settings, app.state.llm_router)
+    app.state.llm_router = runtime.llm_router
+    app.state.ingestion_worker = runtime.ingestion_worker
+    app.state.handoff_store = runtime.handoff_store
+    app.state.started_at = runtime.started_at
+
+    # Middleware is added innermost-first: Starlette wraps the last one added on the
+    # outside, so TrustedHost rejects a forged Host with 400 before routing, and
+    # SecurityHeaders still stamps every response the mutation guard produces.
+    app.add_middleware(SameOriginMutationMiddleware)
     app.add_middleware(SecurityHeadersMiddleware)
+    allowed_hosts = settings.effective_allowed_hosts
+    if allowed_hosts and "*" not in allowed_hosts:
+        app.add_middleware(TrustedHostMiddleware, allowed_hosts=allowed_hosts)
+    else:
+        _LOGGER.warning(
+            "TrustedHostMiddleware is inactive (allowed_hosts=%r) — the Host header is "
+            "not validated, so DNS rebinding can reach this API.",
+            allowed_hosts,
+        )
+
     app.include_router(auth_routes.router)
     app.include_router(members_routes.router)
     app.include_router(documents_routes.router)
@@ -97,6 +190,14 @@ def create_app(settings: Settings | None = None, frontend_dist: str | Path | Non
     app.include_router(chat_routes.router)
     app.include_router(system_routes.router)
     app.include_router(timeline_routes.router)
+
+    # The Logos control surface lives only on the 0600 UDS app (invariant 4). Register
+    # an explicit 404 for /control* on the browser listener so the SPA fallback can
+    # never answer it — and never with a 405 for non-GET methods.
+    @app.api_route("/control", methods=_CONTROL_METHODS, include_in_schema=False)
+    @app.api_route("/control/{rest_of_path:path}", methods=_CONTROL_METHODS, include_in_schema=False)
+    async def control_never_mounted() -> None:
+        raise HTTPException(status_code=404, detail="not found")
 
     # --- Single-port SPA serving (registered AFTER every /api/* router, so the
     # API surface always wins: unknown /api/* paths 404 as JSON, never HTML).

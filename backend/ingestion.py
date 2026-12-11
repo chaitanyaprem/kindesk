@@ -1078,6 +1078,12 @@ class IngestionWorker:
                 pass
         self._subscribers.clear()
 
+    @property
+    def running(self) -> bool:
+        """True while the queue-drain task is alive (surfaced by /control/health)."""
+        task = self._task
+        return task is not None and not task.done()
+
     async def _run(self) -> None:
         while not self._stop.is_set():
             try:
@@ -1119,6 +1125,19 @@ class IngestionWorker:
         queues = self._subscribers.get(document_id)
         if queues and q in queues:
             queues.remove(q)
+
+    def notify_shutdown(self) -> None:
+        """Push a terminal sentinel to every live SSE subscriber.
+
+        An open ``/events`` stream would otherwise hold graceful shutdown open until
+        uvicorn's timeout expires; the sentinel lets each generator return at once.
+        Safe to call more than once and from a signal handler.
+        """
+        for document_id, queues in list(self._subscribers.items()):
+            for q in list(queues):
+                q.put_nowait(
+                    {"document_id": document_id, "type": "shutdown", "stage": "shutdown"}
+                )
 
     def _publish(self, document_id: str, event: dict) -> None:
         event = {"document_id": document_id, **event}

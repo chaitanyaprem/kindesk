@@ -883,7 +883,7 @@ def document_status(member_id: str, doc_id: str, request: Request):
 # SSE events
 # ---------------------------------------------------------------------------
 
-_SSE_TERMINAL = ("completed", "failed", "password_required")
+_SSE_TERMINAL = ("completed", "failed", "password_required", "shutdown")
 
 
 @router.get("/api/members/{member_id}/documents/{doc_id}/events")
