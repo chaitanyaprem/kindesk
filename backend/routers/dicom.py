@@ -898,7 +898,7 @@ async def get_dicom_instance_pixels(
             "X-Dicom-Photometric": decoded.photometric,
             "X-Dicom-Min": str(decoded.min_val),
             "X-Dicom-Max": str(decoded.max_val),
-            "Cache-Control": "private, max-age=3600",
+            "Cache-Control": "no-store",
         },
     )
 
@@ -945,7 +945,7 @@ async def get_dicom_series_thumbnail(
         return Response(
             content=thumb_path.read_bytes(),
             media_type="image/png",
-            headers={"Cache-Control": "private, max-age=86400"},
+            headers={"Cache-Control": "no-store"},
         )
 
     mid = instances[len(instances) // 2]
@@ -959,5 +959,5 @@ async def get_dicom_series_thumbnail(
     return Response(
         content=png_bytes,
         media_type="image/png",
-        headers={"Cache-Control": "private, max-age=86400"},
+        headers={"Cache-Control": "no-store"},
     )
