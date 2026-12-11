@@ -1,0 +1,27 @@
+{
+  "name": "kindesk_core",
+  "version": "0.1.0",
+  "type": "core",
+  "interface": "universal",
+  "category": "general",
+  "description": "KinDesk engine supervisor for Phase 0 lifecycle and Phase 1 encrypted backup",
+  "author": "KinDesk",
+  "main": "kindesk_core_plugin",
+  "dependencies": [],
+  "codegen": {
+    "impl_class": "KinDeskCoreImpl",
+    "impl_header": "src/kindesk_core_impl.h"
+  },
+  "nix": {
+    "packages": {
+      "build": ["openssl"],
+      "runtime": ["openssl"]
+    },
+    "external_libraries": [],
+    "cmake": {
+      "find_packages": ["OpenSSL"],
+      "extra_include_dirs": [],
+      "extra_link_libraries": ["OpenSSL::Crypto"]
+    }
+  }
+}

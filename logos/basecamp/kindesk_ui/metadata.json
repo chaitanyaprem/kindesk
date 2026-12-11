@@ -1,0 +1,11 @@
+{
+  "name": "kindesk_ui",
+  "version": "0.1.0",
+  "type": "ui_qml",
+  "category": "general",
+  "description": "KinDesk Phase 0 and Phase 1 status screen",
+  "author": "KinDesk",
+  "view": "Main.qml",
+  "icon": "icon.png",
+  "dependencies": ["kindesk_ui_backend", "kindesk_core"]
+}

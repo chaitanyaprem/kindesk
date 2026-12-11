@@ -39,3 +39,10 @@ frontend/dist/
 *.egg-info/
 build/
 dist/
+
+# Basecamp package builds (host paths stay on the machine, not in git)
+logos/basecamp/**/generated_code/
+logos/basecamp/**/vendor/
+logos/basecamp/**/host-paths.txt
+logos/basecamp/result
+logos/basecamp/result-*
