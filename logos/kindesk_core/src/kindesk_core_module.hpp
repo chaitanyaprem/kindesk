@@ -81,6 +81,13 @@ public:
     bool requestLoginHandoffUrl(const std::string& caller_id, std::string& url_out,
                                 std::string& error_out) const;
 
+    /// Host-only handle for the Basecamp plugin. Backup and restore run here,
+    /// in-process, and never become their own Logos methods: the plugin is what
+    /// turns them into the PHI-free JSON actions. Not safe to use from a caller
+    /// that does not already own this module.
+    EngineSupervisor& hostEngine() { return supervisor_; }
+    const EngineSupervisor& hostEngine() const { return supervisor_; }
+
 private:
     bool isAllowedHandoffCallerLocked(const std::string& caller_id) const;
 
