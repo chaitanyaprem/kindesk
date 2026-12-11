@@ -847,6 +847,20 @@ export interface SystemStatusLlm {
   fallback: LLMTierProbe
 }
 
+/**
+ * PHI-free Logos sync-engine counters (routers/system.py).
+ * Never carries uds_path, control_token or the passphrase.
+ */
+export interface LogosStatus {
+  logos_mode: boolean
+  uds_enabled: boolean
+  sync_events_count: number
+  latest_sync_seq: number
+  deferred_events_count: number
+  tombstones_count: number
+  blob_refs_count: number
+}
+
 export interface SystemStatus {
   vault: {
     path: string
@@ -862,6 +876,8 @@ export interface SystemStatus {
     authenticated: boolean
   }
   llm: SystemStatusLlm
+  /** Present on every engine; absent only on a pre-Logos backend. */
+  logos?: LogosStatus
 }
 
 // ---------------------------------------------------------------------------

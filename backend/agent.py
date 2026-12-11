@@ -223,7 +223,8 @@ def _biomarker_rows(
         " WHERE b.member_id = ?"
     )
     order = (
-        " ORDER BY COALESCE(b.observed_on, d.report_date) DESC, b.id DESC LIMIT ?"
+        " ORDER BY COALESCE(b.observed_on, d.report_date) DESC,"
+        "          COALESCE(b.sync_uid, b.id) DESC LIMIT ?"
     )
     if biomarker:
         key = resolve_canonical_key(biomarker)
@@ -251,17 +252,20 @@ def _biomarker_rows(
 _CLINICAL_LIST_SQL = {
     "medications": (
         "SELECT * FROM medications WHERE member_id = ?"
-        " ORDER BY active DESC, id ASC LIMIT ?"
+        " ORDER BY active DESC, COALESCE(sync_uid, id) ASC LIMIT ?"
     ),
-    "allergies": "SELECT * FROM allergies WHERE member_id = ? ORDER BY id ASC LIMIT ?",
-    "conditions": "SELECT * FROM conditions WHERE member_id = ? ORDER BY id ASC LIMIT ?",
+    "allergies": "SELECT * FROM allergies WHERE member_id = ?"
+        " ORDER BY COALESCE(sync_uid, id) ASC LIMIT ?",
+    "conditions": "SELECT * FROM conditions WHERE member_id = ?"
+        " ORDER BY COALESCE(sync_uid, id) ASC LIMIT ?",
     "vitals": (
         "SELECT * FROM vitals WHERE member_id = ?"
-        " ORDER BY observed_at DESC, id DESC LIMIT ?"
+        " ORDER BY observed_at DESC, COALESCE(sync_uid, id) DESC LIMIT ?"
     ),
     "immunizations": (
         "SELECT * FROM immunizations WHERE member_id = ?"
-        " ORDER BY COALESCE(administered_on, due_on, created_at) DESC, id DESC LIMIT ?"
+        " ORDER BY COALESCE(administered_on, due_on, created_at) DESC,"
+        "          COALESCE(sync_uid, id) DESC LIMIT ?"
     ),
 }
 
@@ -278,7 +282,8 @@ def _all_immunization_rows(conn: sqlite3.Connection, member_id: str) -> list[dic
         dict(row)
         for row in conn.execute(
             "SELECT * FROM immunizations WHERE member_id = ?"
-            " ORDER BY COALESCE(administered_on, due_on, created_at) DESC, id DESC",
+            " ORDER BY COALESCE(administered_on, due_on, created_at) DESC,"
+            "          COALESCE(sync_uid, id) DESC",
             (member_id,),
         ).fetchall()
     ]
@@ -359,7 +364,8 @@ def _tool_query_records(
         docs = conn.execute(
             "SELECT id, title, kind, modality, report_date, status, summary"
             " FROM documents WHERE member_id = ?"
-            " ORDER BY COALESCE(report_date, date(created_at)) DESC, id DESC LIMIT ?",
+            " ORDER BY COALESCE(report_date, date(created_at)) DESC,"
+            "          COALESCE(sync_uid, id) DESC LIMIT ?",
             (member["id"], limit),
         ).fetchall()
         data["documents"] = [dict(row) for row in docs]
@@ -843,7 +849,7 @@ def _group_biomarkers(conn: sqlite3.Connection, member_id: str) -> list[dict]:
         " LEFT JOIN documents d ON d.id = b.document_id"
         " WHERE b.member_id = ?"
         " ORDER BY (COALESCE(b.observed_on, d.report_date) IS NOT NULL),"
-        "          COALESCE(b.observed_on, d.report_date), b.id",
+        "          COALESCE(b.observed_on, d.report_date), COALESCE(b.sync_uid, b.id)",
         (member_id,),
     ).fetchall()
     groups: dict[str, dict] = {}
@@ -1025,7 +1031,8 @@ def _recent_documents(conn: sqlite3.Connection, member_id: str, limit: int = 6) 
         " (SELECT COUNT(*) FROM biomarkers b WHERE b.document_id = d.id)"
         " AS biomarker_count"
         " FROM documents d WHERE d.member_id = ?"
-        " ORDER BY COALESCE(d.report_date, date(d.created_at)) DESC, d.id DESC LIMIT ?",
+        " ORDER BY COALESCE(d.report_date, date(d.created_at)) DESC,"
+        "          COALESCE(d.sync_uid, d.id) DESC LIMIT ?",
         (member_id, limit),
     ).fetchall()
     return [dict(row) for row in rows]
