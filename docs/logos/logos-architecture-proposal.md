@@ -164,6 +164,17 @@ Ingestion jobs, PDF passwords (RAM-only), LLM settings, UI prefs, drafts, and ma
 **Specified before phase 1.**
 
 - **Hierarchy:** household root key → KDF subkeys — sync epoch key, backup key, topic id, local auth token.
+- **Per-epoch keys are independent random secrets.** A device holds an `EpochKeyring` of *random* `EpochKey`s
+  (one per epoch) and **never** the `HouseholdRootKey`, which stays offline on the 24-word paper phrase. Each
+  epoch key is sealed for recovery with `sealEpochKeyForRecovery()` (envelope kind `EpochKeyRecovery`, stored as
+  an opaque blob on Storage alongside the backup manifest; rotating to a new epoch with a fresh recovery wrap
+  prompts the owner to enter the 24-word phrase during device removal — or uses a future asymmetric wrap from a
+  root-derived public key), so the paper phrase alone can recover any epoch key. Removing a device therefore
+  generates a fresh random `EpochKey(epoch+1)` that the removed device mathematically cannot derive — it holds
+  only the old epoch key and no root key — so revocation is cryptographic, not merely a floor check. The
+  deterministic `deriveDeterministicEpochKey()` mode exists only for paper-phrase-only single-device setups,
+  where holding the root key means every future epoch key is derivable and revocation would require a full root
+  re-key.
 - **Recovery:** a 24-word paper phrase, with Keycard optional (D1).
 - **`key_id` + epoch in every AEAD envelope.** Removing a device rotates to a new epoch. Revocation is
   **forward-only**: whoever held the old epoch key can still open old ciphertext, so a rotation that must

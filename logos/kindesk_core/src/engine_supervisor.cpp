@@ -36,9 +36,28 @@ constexpr int kStartupProbeTimeoutMs = 750;
 constexpr int kStatusProbeTimeoutMs = 1500;
 constexpr int kHandoffProbeTimeoutMs = 2000;
 constexpr int kShutdownProbeTimeoutMs = 2000;
+// An online snapshot copies the whole database on the engine side, and the
+// response carries the vault-file manifest, so the response cap is generous.
+// The timeout comes from `UdsControlClient::kSnapshotTimeoutMs` so both sides
+// agree on one value.
+constexpr std::size_t kSnapshotMaxResponseBytes = 16u << 20;  // 16 MiB
 constexpr int kReapPollIntervalMs = 25;
 constexpr int kPrivateSocketGraceMs = 3000;
 constexpr const char* kPlaceholderPassphrase = "change-me-household-passphrase";
+/// Wipes a local copy of a secret on every scope exit, including early
+/// returns. Used for the control token copied out from under `mu_` so a
+/// snapshot round trip never needs to hold the supervisor lock.
+class ScopedTokenWipe {
+public:
+    explicit ScopedTokenWipe(std::string& value) : value_(value) {}
+    ~ScopedTokenWipe() { wipeString(value_); }
+    ScopedTokenWipe(const ScopedTokenWipe&) = delete;
+    ScopedTokenWipe& operator=(const ScopedTokenWipe&) = delete;
+
+private:
+    std::string& value_;
+};
+
 constexpr const char* kSupervisorLockName = "supervisor.lock";
 constexpr const char* kEngineLogDirName = "logs";
 constexpr const char* kEngineLogFileName = "engine.log";
@@ -1145,6 +1164,74 @@ bool EngineSupervisor::requestLoginHandoffUrl(std::string& url_out,
         return false;
     }
     url_out = std::move(url);
+    return true;
+}
+
+bool EngineSupervisor::requestSnapshotJson(std::string& json_out, std::string& error_out) const {
+    json_out.clear();
+    error_out.clear();
+    // `mu_` is held only long enough to read the state the round trip needs, so
+    // `stop()` and `isRunning()` are never blocked by a slow snapshot.
+    std::string uds_path;
+    std::string token;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!isRunningLocked()) {
+            error_out = "engine is not running";
+            return false;
+        }
+        uds_path = resolvedUdsPathLocked();
+        token = control_token_;
+    }
+    const ScopedTokenWipe token_wipe(token);
+    UdsControlClient client(uds_path, token);
+    client.setTimeoutMs(UdsControlClient::kSnapshotTimeoutMs);
+    client.setMaxResponseBytes(kSnapshotMaxResponseBytes);
+    HttpResponse response = client.createSnapshot();
+    if (!response.error.empty()) {
+        error_out = "control snapshot request failed: " + response.error;
+        wipeString(response.body);
+        return false;
+    }
+    if (response.status_code != 200) {
+        error_out = "control snapshot returned HTTP " + std::to_string(response.status_code);
+        wipeString(response.body);
+        return false;
+    }
+    json_out = std::move(response.body);
+    return true;
+}
+
+bool EngineSupervisor::deleteSnapshot(const std::string& snapshot_id,
+                                      std::string& error_out) const {
+    error_out.clear();
+    // `mu_` is held only long enough to read the state the round trip needs, so
+    // `stop()` and `isRunning()` are never blocked by a slow delete.
+    std::string uds_path;
+    std::string token;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!isRunningLocked()) {
+            error_out = "engine is not running";
+            return false;
+        }
+        uds_path = resolvedUdsPathLocked();
+        token = control_token_;
+    }
+    const ScopedTokenWipe token_wipe(token);
+    UdsControlClient client(uds_path, token);
+    client.setTimeoutMs(UdsControlClient::kSnapshotTimeoutMs);
+    client.setMaxResponseBytes(kSnapshotMaxResponseBytes);
+    HttpResponse response = client.deleteSnapshot(snapshot_id);
+    if (!response.error.empty()) {
+        error_out = "control snapshot delete failed: " + response.error;
+        return false;
+    }
+    if (response.status_code != 200) {
+        error_out = "control snapshot delete returned HTTP " +
+                    std::to_string(response.status_code);
+        return false;
+    }
     return true;
 }
 

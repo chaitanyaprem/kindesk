@@ -632,6 +632,8 @@ HttpResponse UdsControlClient::get(const std::string& path) { return request("GE
 
 HttpResponse UdsControlClient::post(const std::string& path) { return request("POST", path); }
 
+HttpResponse UdsControlClient::del(const std::string& path) { return request("DELETE", path); }
+
 HttpResponse UdsControlClient::health() { return request("GET", "/control/health"); }
 
 HttpResponse UdsControlClient::requestLoginHandoff() {
@@ -640,7 +642,42 @@ HttpResponse UdsControlClient::requestLoginHandoff() {
 
 HttpResponse UdsControlClient::shutdown() { return request("POST", "/control/shutdown"); }
 
+bool UdsControlClient::isValidSnapshotId(const std::string& snapshot_id) {
+    if (snapshot_id.size() != 32) {
+        return false;
+    }
+    for (const char c : snapshot_id) {
+        const bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+        if (!hex) {
+            return false;
+        }
+    }
+    return true;
+}
+
+HttpResponse UdsControlClient::createSnapshot() {
+    // The engine copies the whole database, so this exchange always gets at
+    // least the snapshot headroom; a caller that raised either limit keeps it.
+    return requestWith("POST", "/control/snapshot", std::max(timeout_ms_, kSnapshotTimeoutMs),
+                       std::max(max_response_bytes_, kSnapshotMaxResponseBytes));
+}
+
+HttpResponse UdsControlClient::deleteSnapshot(const std::string& snapshot_id) {
+    if (!isValidSnapshotId(snapshot_id)) {
+        HttpResponse response;
+        response.error = "invalid snapshot id";
+        return response;
+    }
+    return requestWith("DELETE", "/control/snapshot/" + snapshot_id,
+                       std::max(timeout_ms_, kSnapshotTimeoutMs), max_response_bytes_);
+}
+
 HttpResponse UdsControlClient::request(const char* method, const std::string& path) {
+    return requestWith(method, path, timeout_ms_, max_response_bytes_);
+}
+
+HttpResponse UdsControlClient::requestWith(const char* method, const std::string& path,
+                                           int timeout_ms, std::size_t max_response_bytes) {
     HttpResponse response;
 
     std::string error;
@@ -667,9 +704,8 @@ HttpResponse UdsControlClient::request(const char* method, const std::string& pa
     }
 
     // One deadline for connect + send + the whole response: a slow-drip server
-    // can never stretch the exchange beyond timeout_ms_.
-    const Clock::time_point deadline =
-        Clock::now() + std::chrono::milliseconds(timeout_ms_);
+    // can never stretch the exchange beyond timeout_ms.
+    const Clock::time_point deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
 
     const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0) {
@@ -692,7 +728,7 @@ HttpResponse UdsControlClient::request(const char* method, const std::string& pa
         return response;
     }
 
-    const bool is_post = std::strcmp(method, "POST") == 0;
+    const bool has_body = std::strcmp(method, "POST") == 0 || std::strcmp(method, "DELETE") == 0;
     std::string request_text;
     request_text.reserve(160 + path.size() + bearer_token_.size());
     request_text += method;
@@ -701,7 +737,7 @@ HttpResponse UdsControlClient::request(const char* method, const std::string& pa
     request_text += " HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer ";
     request_text += bearer_token_;
     request_text += "\r\nConnection: close\r\n";
-    if (is_post) {
+    if (has_body) {
         request_text += "Content-Length: 0\r\n";
     }
     request_text += "\r\n";
@@ -712,7 +748,7 @@ HttpResponse UdsControlClient::request(const char* method, const std::string& pa
         return response;
     }
 
-    ResponseAssembler assembler(max_response_bytes_);
+    ResponseAssembler assembler(max_response_bytes);
     char buffer[kReadChunkBytes];
     while (true) {
         const int left = remainingMs(deadline);
