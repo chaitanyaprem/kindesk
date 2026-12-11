@@ -16,6 +16,7 @@ point it at the main project's venv or data dir.
 | [`logos-component-mapping.md`](logos-component-mapping.md) | Current → target component map |
 | [`logos-reference-apps.md`](logos-reference-apps.md) | Survey of official + vpavlin + xAlisher Basecamp apps (source-level) |
 | [`peer-review-neon-2026-12-10.md`](peer-review-neon-2026-12-10.md) | Accepted peer review (blockers B1–B4, majors M1–M8) |
+| [`PROGRESS-2026-12-11.md`](PROGRESS-2026-12-11.md) | Detailed Phase 0–3 completion summary, commit stack, invariants, and next-session handoff |
 
 ## Decisions so far
 
