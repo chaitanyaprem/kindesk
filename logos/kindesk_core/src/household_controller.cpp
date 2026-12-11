@@ -1,0 +1,1881 @@
+// Phase-4 stateful household controller for kindesk_core.
+//
+// The controller is the single object a Logos host holds to drive a household.
+// It owns local passphrase auth, the encrypted local device state, pairing,
+// epoch rotation, encrypted backup/restore and the encrypted sync engine.
+//
+// Two rules shape every function below:
+//
+//  * **Nothing secret ever reaches the disk in the clear.** `household_auth.json`
+//    holds a random salt and a 32-byte verifier; `keyring_state.kdl1` is a
+//    `EnvelopeKind::LocalKeyringState` KDL1 envelope sealed under a wrap SubKey
+//    derived from the passphrase. The `HouseholdRootKey`, the 24-word phrase and
+//    the session token exist in RAM only and are wiped on every exit path.
+//  * **Every authenticated operation needs a live session token**, compared in
+//    constant time and expired after `session_idle_timeout_ms` of inactivity —
+//    at which point the controller locks itself and wipes every key it holds.
+#include "household_controller.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <chrono>
+#include <cstdint>
+#include <cstring>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <span>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+#include "crypto.hpp"
+#include "device_identity.hpp"
+#include "json_min.hpp"
+#include "secret_wipe.hpp"
+
+namespace kindesk {
+namespace {
+
+constexpr std::uint8_t kStatePayloadVersion = 1;
+constexpr std::size_t kStatePadQuantum = 16u * 1024u;  // 16 KiB
+constexpr std::size_t kMaxStateFileBytes = 32u << 20;  // sanity cap on a read
+constexpr std::size_t kAuthSaltBytes = 32;
+constexpr std::size_t kSessionTokenBytes = 32;
+constexpr std::size_t kSessionTokenHexBytes = kSessionTokenBytes * 2;
+constexpr std::size_t kDeviceIdHexBytes = 16;
+
+// Structural ceilings for the sealed state payload, so a corrupt (but
+// correctly authenticated) or hostile file can never make this device allocate
+// without bound.
+constexpr std::uint32_t kMaxStateEpochKeys = 4096;
+constexpr std::uint32_t kMaxStatePeers = 4096;
+constexpr std::uint32_t kMaxStateFrozenDigests = 65536;
+constexpr std::uint32_t kMaxStateRecoveryCids = 4096;
+constexpr std::uint32_t kMaxStateCidBytes = 256;
+constexpr std::uint32_t kMaxStateTopicBytes = 64;
+
+constexpr char kStateAadContext[] = "kindesk:local-state:v1";
+constexpr char kAuthFileName[] = "household_auth.json";
+constexpr char kStateFileName[] = "keyring_state.kdl1";
+constexpr char kSyncStoreDirName[] = "sync_store";
+constexpr char kLocalStateKeyIdPrefix[] = "kindesk:v1:key-id:local-state-wrap:";
+
+bool setError(std::string& error_out, const std::string& message) {
+    error_out = message;
+    return false;
+}
+
+std::string errnoText(const std::string& what) {
+    return what + ": " + std::strerror(errno);
+}
+
+void appendBe32ToString(std::string& out, std::uint32_t value) {
+    out.push_back(static_cast<char>((value >> 24) & 0xff));
+    out.push_back(static_cast<char>((value >> 16) & 0xff));
+    out.push_back(static_cast<char>((value >> 8) & 0xff));
+    out.push_back(static_cast<char>(value & 0xff));
+}
+
+void appendBe32(std::vector<std::uint8_t>& out, std::uint32_t value) {
+    out.push_back(static_cast<std::uint8_t>((value >> 24) & 0xff));
+    out.push_back(static_cast<std::uint8_t>((value >> 16) & 0xff));
+    out.push_back(static_cast<std::uint8_t>((value >> 8) & 0xff));
+    out.push_back(static_cast<std::uint8_t>(value & 0xff));
+}
+
+/// A plaintext byte buffer that is cleansed before its storage is released.
+/// The local state payload carries device seeds and epoch secrets, so it is
+/// never held in a plain `std::vector` that would leave copies behind.
+struct WipedBytes {
+    std::vector<std::uint8_t> bytes;
+    WipedBytes() = default;
+    WipedBytes(const WipedBytes&) = delete;
+    WipedBytes& operator=(const WipedBytes&) = delete;
+    ~WipedBytes() { wipe(); }
+    void wipe() {
+        if (!bytes.empty()) {
+            OPENSSL_cleanse(bytes.data(), bytes.size());
+        }
+        bytes.clear();
+    }
+};
+
+/// Strictly bounds-checked reader over a decrypted payload.
+class ByteReader {
+public:
+    explicit ByteReader(std::span<const std::uint8_t> data) : data_(data) {}
+
+    std::size_t remaining() const { return data_.size() - pos_; }
+    bool atEnd() const { return pos_ == data_.size(); }
+
+    bool u8(std::uint8_t& out) {
+        if (remaining() < 1) {
+            return false;
+        }
+        out = data_[pos_];
+        ++pos_;
+        return true;
+    }
+
+    bool u32(std::uint32_t& out) {
+        if (remaining() < 4) {
+            return false;
+        }
+        out = (static_cast<std::uint32_t>(data_[pos_]) << 24) |
+              (static_cast<std::uint32_t>(data_[pos_ + 1]) << 16) |
+              (static_cast<std::uint32_t>(data_[pos_ + 2]) << 8) |
+              static_cast<std::uint32_t>(data_[pos_ + 3]);
+        pos_ += 4;
+        return true;
+    }
+
+    bool bytes(std::size_t count, std::span<const std::uint8_t>& out) {
+        if (remaining() < count) {
+            return false;
+        }
+        out = data_.subspan(pos_, count);
+        pos_ += count;
+        return true;
+    }
+
+private:
+    std::span<const std::uint8_t> data_;
+    std::size_t pos_ = 0;
+};
+
+/// Constant-time equality over two byte ranges. A length mismatch returns
+/// false without touching either buffer, so nothing about the expected value
+/// leaks through timing.
+bool constantTimeEquals(std::span<const std::uint8_t> lhs, std::span<const std::uint8_t> rhs) {
+    if (lhs.size() != rhs.size() || lhs.empty()) {
+        return false;
+    }
+    return CRYPTO_memcmp(lhs.data(), rhs.data(), lhs.size()) == 0;
+}
+
+bool constantTimeEquals(const std::string& lhs, const std::string& rhs) {
+    return constantTimeEquals(
+        std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(lhs.data()),
+                                      lhs.size()),
+        std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(rhs.data()),
+                                      rhs.size()));
+}
+
+bool isAllZero(std::span<const std::uint8_t> bytes) {
+    std::uint8_t accumulator = 0;
+    for (const std::uint8_t byte : bytes) {
+        accumulator = static_cast<std::uint8_t>(accumulator | byte);
+    }
+    return accumulator == 0;
+}
+
+std::span<const std::uint8_t> asBytes(const std::string& text) {
+    return std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(text.data()),
+                                         text.size());
+}
+
+/// The device id of a peer: the first 16 lowercase hex characters of
+/// `SHA-256(ed25519_pub)`, exactly as `DeviceIdentity::publicPeer()` computes it
+/// for this device's own identity.
+std::string deviceIdForEd25519PublicKey(const std::array<std::uint8_t, 32>& ed25519_pub) {
+    const std::array<std::uint8_t, 32> digest =
+        sha256(std::span<const std::uint8_t>(ed25519_pub.data(), ed25519_pub.size()));
+    return toHex(std::span<const std::uint8_t>(digest.data(), 8));
+}
+
+/// Ancestor components that are symlinks by platform design (macOS points
+/// `/tmp` at `/private/tmp` and `/var` at `/private/var`). Every other symlinked
+/// ancestor is refused, so a hostile parent directory cannot capture the state,
+/// storage or spool directory.
+bool isPlatformSymlinkRoot(const std::string& prefix) {
+    return prefix == "/tmp" || prefix == "/var" || prefix == "/private/tmp" ||
+           prefix == "/private/var" || prefix == "/var/tmp" || prefix == "/private/var/tmp";
+}
+
+/// Creates every missing component of `path` as a 0700 directory and forces the
+/// final component to 0700. An existing non-directory (or symlink) is refused,
+/// and so is a symlinked ancestor that is not a platform temp root.
+bool ensurePrivateDirPath(const std::string& path, std::string& error_out) {
+    if (path.empty()) {
+        return setError(error_out, "directory path is empty");
+    }
+
+    std::size_t index = 0;
+    while (index <= path.size()) {
+        const std::size_t slash = path.find('/', index);
+        const bool is_last = slash == std::string::npos;
+        const std::size_t end = is_last ? path.size() : slash;
+        const std::string partial = path.substr(0, end);
+        index = is_last ? path.size() + 1 : slash + 1;
+        if (partial.empty()) {
+            continue;  // leading '/'
+        }
+        if (is_last) {
+            break;  // the leaf is hardened below
+        }
+
+        struct stat st {};
+        if (::lstat(partial.c_str(), &st) == 0) {
+            if (S_ISLNK(st.st_mode)) {
+                // A symlinked ancestor is only tolerated for the platform temp
+                // roots; anywhere else it could redirect our private files into
+                // a directory someone else controls.
+                if (!isPlatformSymlinkRoot(partial)) {
+                    return setError(error_out, "refusing to follow a symlink: " + partial);
+                }
+                struct stat resolved {};
+                if (::stat(partial.c_str(), &resolved) != 0 || !S_ISDIR(resolved.st_mode)) {
+                    return setError(error_out, "refusing to use a non-directory path: " +
+                                                   partial);
+                }
+                continue;
+            }
+            if (!S_ISDIR(st.st_mode)) {
+                return setError(error_out, "refusing to use a non-directory path: " + partial);
+            }
+            continue;
+        }
+        if (errno != ENOENT) {
+            return setError(error_out, errnoText("lstat " + partial));
+        }
+        if (::mkdir(partial.c_str(), 0700) != 0 && errno != EEXIST) {
+            return setError(error_out, errnoText("mkdir(0700) " + partial));
+        }
+    }
+
+    struct stat st {};
+    if (::lstat(path.c_str(), &st) != 0) {
+        if (errno != ENOENT) {
+            return setError(error_out, errnoText("lstat " + path));
+        }
+        if (::mkdir(path.c_str(), 0700) != 0 && errno != EEXIST) {
+            return setError(error_out, errnoText("mkdir(0700) " + path));
+        }
+        if (::lstat(path.c_str(), &st) != 0) {
+            return setError(error_out, errnoText("lstat " + path));
+        }
+    }
+    if (S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode)) {
+        return setError(error_out, "refusing to use a non-directory path: " + path);
+    }
+    if (::chmod(path.c_str(), 0700) != 0) {
+        return setError(error_out, errnoText("chmod(0700) " + path));
+    }
+    return true;
+}
+
+bool writeAll(int fd, const std::uint8_t* data, std::size_t size) {
+    std::size_t written = 0;
+    while (written < size) {
+        const ssize_t chunk = ::write(fd, data + written, size - written);
+        if (chunk < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+        written += static_cast<std::size_t>(chunk);
+    }
+    return true;
+}
+
+/// Writes `data` to `path` as a 0600 regular file, atomically: a private temp
+/// file is written, fsynced and renamed over the target.
+bool writePrivateFileAtomic(const std::string& path, std::span<const std::uint8_t> data,
+                            std::string& error_out) {
+    std::array<std::uint8_t, 8> suffix{};
+    std::string error;
+    if (!randomBytes(suffix.data(), suffix.size(), &error)) {
+        return setError(error_out, "failed to generate a temporary file name: " + error);
+    }
+    const std::string temp_path = path + ".tmp-" + toHex(suffix);
+
+    const int fd = ::open(temp_path.c_str(),
+                          O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        return setError(error_out, errnoText("open " + temp_path));
+    }
+    bool ok = writeAll(fd, data.data(), data.size());
+    ok = (::fchmod(fd, 0600) == 0) && ok;
+    ok = (::fsync(fd) == 0) && ok;
+    ok = (::close(fd) == 0) && ok;
+    if (!ok) {
+        const std::string reason = errnoText("write " + temp_path);
+        ::unlink(temp_path.c_str());
+        return setError(error_out, reason);
+    }
+    if (::rename(temp_path.c_str(), path.c_str()) != 0) {
+        const std::string reason = errnoText("rename " + temp_path);
+        ::unlink(temp_path.c_str());
+        return setError(error_out, reason);
+    }
+    return true;
+}
+
+/// Reads a regular file, refusing symlinks, non-regular files and anything
+/// above `max_bytes`.
+bool readFileBytes(const std::string& path, std::size_t max_bytes,
+                   std::vector<std::uint8_t>& bytes_out, std::string& error_out) {
+    bytes_out.clear();
+    const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        return setError(error_out, errnoText("open " + path));
+    }
+    struct stat st {};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        ::close(fd);
+        return setError(error_out, "refusing to read a non-regular file: " + path);
+    }
+    if (st.st_size < 0 || static_cast<std::uint64_t>(st.st_size) > max_bytes) {
+        ::close(fd);
+        return setError(error_out, "file exceeds the accepted size: " + path);
+    }
+    bytes_out.resize(static_cast<std::size_t>(st.st_size));
+    std::size_t read_total = 0;
+    while (read_total < bytes_out.size()) {
+        const ssize_t chunk =
+            ::read(fd, bytes_out.data() + read_total, bytes_out.size() - read_total);
+        if (chunk < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            ::close(fd);
+            bytes_out.clear();
+            return setError(error_out, errnoText("read " + path));
+        }
+        if (chunk == 0) {
+            break;
+        }
+        read_total += static_cast<std::size_t>(chunk);
+    }
+    ::close(fd);
+    bytes_out.resize(read_total);
+    return true;
+}
+
+bool fileExists(const std::string& path) {
+    struct stat st {};
+    return ::lstat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
+}
+
+std::string boolJson(bool value) { return value ? "true" : "false"; }
+
+}  // namespace
+
+// ------------------------------------------------------------------ ctor ----
+
+HouseholdController::HouseholdController(HouseholdControllerConfig config,
+                                         const EngineSupervisor* supervisor,
+                                         StorageAdapter* external_storage,
+                                         MessagingTransport* external_transport)
+    : config_(std::move(config)), supervisor_(supervisor) {
+    std::lock_guard<std::mutex> guard(mu_);
+
+    std::string ignored;
+    if (!config_.state_dir.empty()) {
+        ensurePrivateDirPath(config_.state_dir, ignored);
+    }
+    if (!config_.storage_dir.empty()) {
+        ensurePrivateDirPath(config_.storage_dir, ignored);
+    }
+
+    if (external_storage != nullptr) {
+        storage_ = external_storage;
+    } else if (!config_.storage_dir.empty()) {
+        local_storage_ = std::make_unique<LocalDirStorageAdapter>(config_.storage_dir);
+        storage_ = local_storage_.get();
+    }
+
+    if (external_transport != nullptr) {
+        transport_ = external_transport;
+        has_external_transport_ = true;
+    } else if (!config_.transport_dir.empty()) {
+        ensurePrivateDirPath(config_.transport_dir, ignored);
+        // The built-in spool is created in `openStoreAndEngineLocked()`: its
+        // peer id is derived from this device's Ed25519 public key, which only
+        // exists once local state has been opened. Deriving it from the state
+        // directory path instead would give two machines with identical home
+        // paths the same peer id — and each would then discard the other's
+        // frames as its own.
+    }
+}
+
+HouseholdController::~HouseholdController() { forceLock(); }
+
+// ------------------------------------------------------ private helpers -----
+
+std::uint64_t HouseholdController::nowMsLocked() const {
+    if (config_.now_ms_fn) {
+        return config_.now_ms_fn();
+    }
+    // Idle expiry and the lockout window must not be defeatable by stepping the
+    // wall clock, so the default is monotonic.
+    const auto now = std::chrono::steady_clock::now().time_since_epoch();
+    return static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(now).count());
+}
+
+std::string HouseholdController::authFilePathLocked() const {
+    return config_.state_dir + "/" + kAuthFileName;
+}
+
+std::string HouseholdController::stateFilePathLocked() const {
+    return config_.state_dir + "/" + kStateFileName;
+}
+
+std::string HouseholdController::syncStoreDirLocked() const {
+    return config_.state_dir + "/" + kSyncStoreDirName;
+}
+
+bool HouseholdController::readAuthFileLocked(AuthFile& auth_out, std::string& error_out) const {
+    std::vector<std::uint8_t> raw;
+    if (!readFileBytes(authFilePathLocked(), 64u * 1024u, raw, error_out)) {
+        return false;
+    }
+    const std::string text(reinterpret_cast<const char*>(raw.data()), raw.size());
+    JsonValue root;
+    std::string parse_error;
+    JsonParser parser(text);
+    if (!parser.parse(root, parse_error)) {
+        return setError(error_out, "household_auth.json is malformed: " + parse_error);
+    }
+
+    std::size_t version = 0;
+    if (!jsonSize(root, "version", &version) || version != 1) {
+        return setError(error_out, "household_auth.json has an unsupported version");
+    }
+    std::string salt_hex;
+    std::string verifier_hex;
+    if (!jsonString(root, "salt_hex", &salt_hex) ||
+        !jsonString(root, "verifier_hex", &verifier_hex)) {
+        return setError(error_out, "household_auth.json is missing a field");
+    }
+    std::size_t iterations = 0;
+    if (!jsonSize(root, "iterations", &iterations) || iterations == 0 ||
+        iterations > kMaxPassphraseKdfIterations) {
+        return setError(error_out, "household_auth.json has an unusable iteration count");
+    }
+
+    std::vector<std::uint8_t> salt;
+    std::vector<std::uint8_t> verifier;
+    if (!fromHex(salt_hex, salt) || salt.size() < 16) {
+        return setError(error_out, "household_auth.json carries a malformed salt");
+    }
+    if (!fromHex(verifier_hex, verifier) || verifier.size() != 32) {
+        return setError(error_out, "household_auth.json carries a malformed verifier");
+    }
+
+    auth_out.version = static_cast<std::uint32_t>(version);
+    auth_out.salt = std::move(salt);
+    std::memcpy(auth_out.verifier.data(), verifier.data(), auth_out.verifier.size());
+    auth_out.iterations = static_cast<std::uint32_t>(iterations);
+    return true;
+}
+
+bool HouseholdController::writeAuthFileLocked(const AuthFile& auth, std::string& error_out) const {
+    if (auth.salt.size() < 16) {
+        return setError(error_out, "refusing to write an auth file with a short salt");
+    }
+    std::string document = "{\"version\":1,\"salt_hex\":\"";
+    document += toHex(std::span<const std::uint8_t>(auth.salt.data(), auth.salt.size()));
+    document += "\",\"verifier_hex\":\"";
+    document += toHex(std::span<const std::uint8_t>(auth.verifier.data(), auth.verifier.size()));
+    document += "\",\"iterations\":";
+    document += std::to_string(auth.iterations);
+    document += "}";
+
+    return writePrivateFileAtomic(authFilePathLocked(), asBytes(document), error_out);
+}
+
+bool HouseholdController::deriveAndVerifyLocked(const AuthFile& auth, const std::string& passphrase,
+                                                SubKey& wrap_key_out,
+                                                std::string& error_out) const {
+    SubKey derived;
+    std::array<std::uint8_t, 32> verifier{};
+    std::string error;
+    if (!deriveLocalAuthAndWrapKeys(passphrase,
+                                    std::span<const std::uint8_t>(auth.salt.data(),
+                                                                  auth.salt.size()),
+                                    auth.iterations, derived, verifier, &error)) {
+        return setError(error_out, "failed to derive the local wrap key: " + error);
+    }
+
+    const bool matches = CRYPTO_memcmp(verifier.data(), auth.verifier.data(),
+                                       auth.verifier.size()) == 0;
+    OPENSSL_cleanse(verifier.data(), verifier.size());
+    if (!matches) {
+        derived.key.wipe();
+        return setError(error_out, "passphrase is incorrect");
+    }
+
+    wrap_key_out.key = derived.key.clone();
+    wrap_key_out.key_id = derived.key_id;
+    wrap_key_out.epoch = derived.epoch;
+    derived.key.wipe();
+    return true;
+}
+
+bool HouseholdController::sealStateLocked(std::string& error_out) const {
+    if (isAllZero(wrap_key_.view())) {
+        return setError(error_out, "no local wrap key is loaded");
+    }
+
+    // Fail closed on an inconsistent household: a joined device without a topic
+    // id, an active epoch or the key for that epoch would seal state that the
+    // next unlock could never use — and a not-yet-joined device carrying any of
+    // them would silently look joined. Neither is ever written.
+    if (joined_) {
+        if (topic_id_hex_.size() != kMaxStateTopicBytes || active_epoch_ == 0 ||
+            keyring_.find(active_epoch_) == nullptr) {
+            return setError(error_out,
+                            "refusing to seal inconsistent joined household state");
+        }
+    } else if (!topic_id_hex_.empty() || active_epoch_ != 0 || keyring_.size() != 0) {
+        return setError(error_out,
+                        "refusing to seal household state for a device that has not joined");
+    }
+
+    // Rebuild the exact SubKey the passphrase KDF produced: epoch 1 and a key
+    // id over the domain prefix, so `unsealEnvelope` accepts it.
+    std::string key_id_input(kLocalStateKeyIdPrefix);
+    appendBe32ToString(key_id_input, 1);
+    key_id_input.append(reinterpret_cast<const char*>(wrap_key_.view().data()),
+                        SecretKey32::kSize);
+    const std::array<std::uint8_t, 32> key_id_digest = sha256(asBytes(key_id_input));
+    OPENSSL_cleanse(key_id_input.data(), key_id_input.size());
+
+    SubKey wrap;
+    wrap.key = wrap_key_.clone();
+    std::memcpy(wrap.key_id.data(), key_id_digest.data(), wrap.key_id.size());
+    wrap.epoch = 1;
+
+    WipedBytes payload;
+    std::vector<std::uint8_t>& bytes = payload.bytes;
+
+    // Size the buffer exactly before the first byte is written: growing a
+    // vector reallocates, and a freed intermediate buffer would keep the device
+    // seeds and every epoch secret in the heap unwiped.
+    std::size_t expected_size = 2 + 2 * SecretKey32::kSize;
+    if (topic_id_hex_.size() == kMaxStateTopicBytes) {
+        expected_size += kMaxStateTopicBytes;
+    }
+    expected_size += 4 + 4 + keyring_.size() * (4 + SecretKey32::kSize);
+    const std::vector<DeviceIdentity::PublicPeer> roster = trusted_peers_.list();
+    expected_size += 4;
+    for (const DeviceIdentity::PublicPeer& peer : roster) {
+        expected_size += peer.ed25519_pub.size() + peer.x25519_pub.size() +
+                         kDeviceIdHexBytes + 4 + 4 +
+                         peer.frozen_frame_digests.size() * 32;
+    }
+    expected_size += 4;
+    for (const auto& entry : recovery_wrap_cids_) {
+        expected_size += 4 + 4 + entry.second.size();
+    }
+    expected_size += 4 + latest_backup_manifest_cid_.size();
+    bytes.reserve(expected_size);
+
+    bytes.push_back(kStatePayloadVersion);
+    bytes.push_back(joined_ ? 1u : 0u);
+
+    SecretKey32 ed25519_seed;
+    SecretKey32 x25519_seed;
+    if (!identity_.exportPrivateSeeds(ed25519_seed, x25519_seed)) {
+        return setError(error_out, "device identity has no private seeds to persist");
+    }
+    bytes.insert(bytes.end(), ed25519_seed.view().begin(), ed25519_seed.view().end());
+    bytes.insert(bytes.end(), x25519_seed.view().begin(), x25519_seed.view().end());
+    ed25519_seed.wipe();
+    x25519_seed.wipe();
+
+    if (topic_id_hex_.size() != kMaxStateTopicBytes) {
+        if (!topic_id_hex_.empty()) {
+            return setError(error_out, "local topic id has an unusable length");
+        }
+    } else {
+        bytes.insert(bytes.end(), topic_id_hex_.begin(), topic_id_hex_.end());
+    }
+
+    appendBe32(bytes, active_epoch_);
+
+    const std::vector<std::uint32_t> epochs = keyring_.epochs();
+    appendBe32(bytes, static_cast<std::uint32_t>(epochs.size()));
+    for (const std::uint32_t epoch : epochs) {
+        const EpochKey* key = keyring_.find(epoch);
+        if (key == nullptr) {
+            return setError(error_out, "keyring changed while sealing local state");
+        }
+        appendBe32(bytes, key->epoch);
+        bytes.insert(bytes.end(), key->secret.view().begin(), key->secret.view().end());
+    }
+
+    const std::vector<DeviceIdentity::PublicPeer> peers = roster;
+    appendBe32(bytes, static_cast<std::uint32_t>(peers.size()));
+    for (const DeviceIdentity::PublicPeer& peer : peers) {
+        bytes.insert(bytes.end(), peer.ed25519_pub.begin(), peer.ed25519_pub.end());
+        bytes.insert(bytes.end(), peer.x25519_pub.begin(), peer.x25519_pub.end());
+        if (peer.device_id_hex.size() != kDeviceIdHexBytes) {
+            return setError(error_out, "a trusted peer has an unusable device id");
+        }
+        bytes.insert(bytes.end(), peer.device_id_hex.begin(), peer.device_id_hex.end());
+        appendBe32(bytes, peer.revoked_at_epoch);
+        appendBe32(bytes, static_cast<std::uint32_t>(peer.frozen_frame_digests.size()));
+        for (const std::array<std::uint8_t, 32>& digest : peer.frozen_frame_digests) {
+            bytes.insert(bytes.end(), digest.begin(), digest.end());
+        }
+    }
+
+    appendBe32(bytes, static_cast<std::uint32_t>(recovery_wrap_cids_.size()));
+    for (const auto& entry : recovery_wrap_cids_) {
+        if (entry.second.empty() || entry.second.size() > kMaxStateCidBytes) {
+            return setError(error_out, "a recovery wrap CID has an unusable length");
+        }
+        appendBe32(bytes, entry.first);
+        appendBe32(bytes, static_cast<std::uint32_t>(entry.second.size()));
+        bytes.insert(bytes.end(), entry.second.begin(), entry.second.end());
+    }
+
+    if (latest_backup_manifest_cid_.size() > kMaxStateCidBytes) {
+        return setError(error_out, "the latest backup manifest CID is too long");
+    }
+    appendBe32(bytes, static_cast<std::uint32_t>(latest_backup_manifest_cid_.size()));
+    bytes.insert(bytes.end(), latest_backup_manifest_cid_.begin(),
+                 latest_backup_manifest_cid_.end());
+
+    if (bytes.size() != expected_size) {
+        return setError(error_out, "local state payload size disagrees with its layout");
+    }
+
+    const std::size_t padded =
+        std::max<std::size_t>(kStatePadQuantum,
+                              ((bytes.size() + kStatePadQuantum - 1) / kStatePadQuantum) *
+                                  kStatePadQuantum);
+
+    std::vector<std::uint8_t> sealed;
+    std::string error;
+    const bool sealed_ok =
+        sealEnvelope(wrap, EnvelopeKind::LocalKeyringState,
+                     std::span<const std::uint8_t>(bytes.data(), bytes.size()), padded,
+                     kStateAadContext, sealed, &error);
+    wrap.key.wipe();
+    payload.wipe();
+    if (!sealed_ok) {
+        return setError(error_out, "failed to seal the local state: " + error);
+    }
+
+    return writePrivateFileAtomic(
+        stateFilePathLocked(), std::span<const std::uint8_t>(sealed.data(), sealed.size()),
+        error_out);
+}
+
+bool HouseholdController::openStateLocked(const SubKey& wrap_key, std::string& error_out) {
+    std::vector<std::uint8_t> sealed;
+    if (!readFileBytes(stateFilePathLocked(), kMaxStateFileBytes, sealed, error_out)) {
+        return false;
+    }
+
+    SecretBytes plaintext;
+    std::string error;
+    if (!unsealEnvelope(wrap_key, EnvelopeKind::LocalKeyringState,
+                        std::span<const std::uint8_t>(sealed.data(), sealed.size()),
+                        kStateAadContext, plaintext, &error)) {
+        return setError(error_out, "failed to open the local state: " + error);
+    }
+
+    ByteReader reader(plaintext.view());
+    std::uint8_t version = 0;
+    std::uint8_t joined = 0;
+    if (!reader.u8(version) || version != kStatePayloadVersion) {
+        return setError(error_out, "local state has an unsupported version");
+    }
+    if (!reader.u8(joined) || joined > 1) {
+        return setError(error_out, "local state carries a malformed joined flag");
+    }
+
+    std::span<const std::uint8_t> ed25519_seed_bytes;
+    std::span<const std::uint8_t> x25519_seed_bytes;
+    if (!reader.bytes(SecretKey32::kSize, ed25519_seed_bytes) ||
+        !reader.bytes(SecretKey32::kSize, x25519_seed_bytes)) {
+        return setError(error_out, "local state is truncated at the device seeds");
+    }
+
+    std::string topic;
+    if (joined == 1) {
+        std::span<const std::uint8_t> topic_bytes;
+        if (!reader.bytes(kMaxStateTopicBytes, topic_bytes)) {
+            return setError(error_out, "local state is truncated at the topic id");
+        }
+        topic.assign(reinterpret_cast<const char*>(topic_bytes.data()), topic_bytes.size());
+    }
+
+    std::uint32_t active_epoch = 0;
+    if (!reader.u32(active_epoch)) {
+        return setError(error_out, "local state is truncated at the active epoch");
+    }
+
+    std::uint32_t epoch_count = 0;
+    if (!reader.u32(epoch_count) || epoch_count > kMaxStateEpochKeys) {
+        return setError(error_out, "local state declares an unusable epoch key count");
+    }
+    std::vector<EpochKey> parsed_keys;
+    parsed_keys.reserve(epoch_count);
+    for (std::uint32_t i = 0; i < epoch_count; ++i) {
+        EpochKey key;
+        std::span<const std::uint8_t> secret;
+        if (!reader.u32(key.epoch) || key.epoch == 0 ||
+            !reader.bytes(SecretKey32::kSize, secret) || !key.secret.assign(secret)) {
+            return setError(error_out, "local state carries a malformed epoch key");
+        }
+        parsed_keys.push_back(std::move(key));
+    }
+
+    std::uint32_t peer_count = 0;
+    if (!reader.u32(peer_count) || peer_count > kMaxStatePeers) {
+        return setError(error_out, "local state declares an unusable peer count");
+    }
+    std::vector<DeviceIdentity::PublicPeer> parsed_peers;
+    parsed_peers.reserve(peer_count);
+    for (std::uint32_t i = 0; i < peer_count; ++i) {
+        DeviceIdentity::PublicPeer peer;
+        std::span<const std::uint8_t> ed25519_pub;
+        std::span<const std::uint8_t> x25519_pub;
+        std::span<const std::uint8_t> device_id;
+        std::uint32_t digest_count = 0;
+        if (!reader.bytes(32, ed25519_pub) || !reader.bytes(32, x25519_pub) ||
+            !reader.bytes(kDeviceIdHexBytes, device_id) ||
+            !reader.u32(peer.revoked_at_epoch) || !reader.u32(digest_count) ||
+            digest_count > kMaxStateFrozenDigests) {
+            return setError(error_out, "local state carries a malformed trusted peer");
+        }
+        std::memcpy(peer.ed25519_pub.data(), ed25519_pub.data(), peer.ed25519_pub.size());
+        std::memcpy(peer.x25519_pub.data(), x25519_pub.data(), peer.x25519_pub.size());
+        peer.device_id_hex.assign(reinterpret_cast<const char*>(device_id.data()),
+                                  device_id.size());
+        peer.frozen_frame_digests.reserve(digest_count);
+        for (std::uint32_t d = 0; d < digest_count; ++d) {
+            std::span<const std::uint8_t> digest;
+            if (!reader.bytes(32, digest)) {
+                return setError(error_out, "local state is truncated in a frozen digest list");
+            }
+            std::array<std::uint8_t, 32> entry{};
+            std::memcpy(entry.data(), digest.data(), entry.size());
+            peer.frozen_frame_digests.push_back(entry);
+        }
+        parsed_peers.push_back(std::move(peer));
+    }
+
+    std::uint32_t cid_count = 0;
+    if (!reader.u32(cid_count) || cid_count > kMaxStateRecoveryCids) {
+        return setError(error_out, "local state declares an unusable recovery CID count");
+    }
+    std::map<std::uint32_t, std::string> parsed_cids;
+    for (std::uint32_t i = 0; i < cid_count; ++i) {
+        std::uint32_t epoch = 0;
+        std::uint32_t length = 0;
+        std::span<const std::uint8_t> cid_bytes;
+        if (!reader.u32(epoch) || !reader.u32(length) || length > kMaxStateCidBytes ||
+            !reader.bytes(length, cid_bytes)) {
+            return setError(error_out, "local state carries a malformed recovery wrap CID");
+        }
+        parsed_cids[epoch] =
+            std::string(reinterpret_cast<const char*>(cid_bytes.data()), cid_bytes.size());
+    }
+
+    std::uint32_t manifest_length = 0;
+    std::span<const std::uint8_t> manifest_bytes;
+    if (!reader.u32(manifest_length) || manifest_length > kMaxStateCidBytes ||
+        !reader.bytes(manifest_length, manifest_bytes)) {
+        return setError(error_out, "local state carries a malformed backup manifest CID");
+    }
+    std::string manifest_cid(reinterpret_cast<const char*>(manifest_bytes.data()),
+                             manifest_bytes.size());
+
+    if (!reader.atEnd()) {
+        return setError(error_out, "local state has trailing bytes");
+    }
+
+    // ---- consistency: the payload must describe exactly one of the two valid
+    // shapes, so a joined device never loads without a topic id / active epoch /
+    // matching key, and an unjoined one never loads household material ---------
+    if (joined == 1) {
+        if (topic.size() != kMaxStateTopicBytes || active_epoch == 0) {
+            return setError(error_out, "local state claims to be joined without a usable topic "
+                                       "id or active epoch");
+        }
+        bool has_active_key = false;
+        for (const EpochKey& key : parsed_keys) {
+            if (key.epoch == active_epoch) {
+                has_active_key = true;
+                break;
+            }
+        }
+        if (!has_active_key) {
+            return setError(error_out, "local state holds no key for its active epoch");
+        }
+    } else if (!topic.empty() || active_epoch != 0 || !parsed_keys.empty()) {
+        return setError(error_out,
+                        "local state carries household material for an unjoined device");
+    }
+
+    // ---- validation passed: apply ------------------------------------------------
+    std::string identity_error;
+    if (!DeviceIdentity::fromPrivateSeeds(ed25519_seed_bytes, x25519_seed_bytes, identity_,
+                                          &identity_error)) {
+        return setError(error_out, "local state carries an unusable device identity: " +
+                                       identity_error);
+    }
+
+    EpochKeyring keyring;
+    for (EpochKey& key : parsed_keys) {
+        if (!keyring.addEpochKey(std::move(key))) {
+            return setError(error_out, "local state repeats an epoch key");
+        }
+    }
+
+    TrustedPeerSet roster;
+    for (const DeviceIdentity::PublicPeer& peer : parsed_peers) {
+        std::string peer_error;
+        if (!roster.add(peer, &peer_error)) {
+            return setError(error_out, "local state carries an unusable trusted peer: " +
+                                           peer_error);
+        }
+    }
+
+    keyring_ = std::move(keyring);
+    trusted_peers_ = std::move(roster);
+    topic_id_hex_ = std::move(topic);
+    recovery_wrap_cids_ = std::move(parsed_cids);
+    latest_backup_manifest_cid_ = std::move(manifest_cid);
+    joined_ = (joined == 1);
+    active_epoch_ = active_epoch;
+    return true;
+}
+
+bool HouseholdController::mintSessionLocked(std::string& session_token_out,
+                                            std::string& error_out) {
+    std::array<std::uint8_t, kSessionTokenBytes> token{};
+    std::string error;
+    if (!randomBytes(token.data(), token.size(), &error)) {
+        OPENSSL_cleanse(token.data(), token.size());
+        return setError(error_out, "failed to mint a session token: " + error);
+    }
+    session_token_ = toHex(std::span<const std::uint8_t>(token.data(), token.size()));
+    OPENSSL_cleanse(token.data(), token.size());
+    if (session_token_.size() != kSessionTokenHexBytes) {
+        wipeString(session_token_);
+        return setError(error_out, "minted session token has an unusable length");
+    }
+    last_activity_ms_ = nowMsLocked();
+    session_token_out = session_token_;
+    return true;
+}
+
+bool HouseholdController::expireIfIdleLocked() {
+    if (session_token_.empty()) {
+        return false;
+    }
+    const std::uint64_t now = nowMsLocked();
+    // Overflow-safe and monotonic-safe: a clock that stepped backwards expires
+    // nothing, and `now - last` can never wrap because `now >= last` is checked
+    // first.
+    if (now < last_activity_ms_ || (now - last_activity_ms_) <= config_.session_idle_timeout_ms) {
+        return false;
+    }
+    wipeSecretsLocked();
+    return true;
+}
+
+bool HouseholdController::validateSessionLocked(const std::string& session_token,
+                                                std::string& error_out, bool refresh_activity) {
+    // Expiry is enforced *before* the token is compared: an idle session is
+    // already locked, so no token — not even the right one — can revive it or
+    // refresh its activity.
+    if (expireIfIdleLocked()) {
+        return setError(error_out, "session expired through inactivity");
+    }
+    if (session_token_.empty()) {
+        return setError(error_out, "no unlocked session");
+    }
+    if (!constantTimeEquals(session_token, session_token_)) {
+        return setError(error_out, "invalid session token");
+    }
+
+    const std::uint64_t now = nowMsLocked();
+    if (refresh_activity) {
+        last_activity_ms_ = now;
+    }
+    return true;
+}
+
+bool HouseholdController::openStoreAndEngineLocked(std::string& error_out) {
+    closeStoreAndEngineLocked();
+
+    if (config_.state_dir.empty()) {
+        return setError(error_out, "no state directory is configured");
+    }
+    std::string ignored;
+    ensurePrivateDirPath(syncStoreDirLocked(), ignored);
+
+    auto store = std::make_unique<SealedEventStore>();
+    std::string error;
+    if (!store->open(syncStoreDirLocked(), &error)) {
+        return setError(error_out, "failed to open the sealed event store: " + error);
+    }
+    store_ = std::move(store);
+
+    if (!has_external_transport_ && !config_.transport_dir.empty()) {
+        // The spool's peer id is this device's own id — 16 hex characters of
+        // SHA-256 over its Ed25519 public key — so two machines that happen to
+        // share a home path can never mistake each other's frames for their
+        // own. The transport is rebuilt only when the identity changes, which
+        // keeps the delivered-frame set and the online switch across a lock.
+        const std::string peer_id = identity_.deviceIdHex();
+        if (shared_transport_ == nullptr || shared_transport_->peerId() != peer_id) {
+            shared_transport_ = std::make_unique<SharedDirMessagingTransport>(
+                config_.transport_dir, peer_id);
+        }
+        transport_ = shared_transport_.get();
+    }
+
+    if (transport_ == nullptr || storage_ == nullptr) {
+        // No delivery seam: every sync call fails closed below. The store is
+        // still open so a later `acceptPairingInvite()` can re-attach.
+        return true;
+    }
+
+    sync_engine_ = std::make_unique<SyncEngine>(supervisor_, identity_, trusted_peers_, keyring_,
+                                                active_epoch_, topic_id_hex_, *store_, *storage_,
+                                                *transport_);
+    return true;
+}
+
+void HouseholdController::closeStoreAndEngineLocked() {
+    // The engine holds references to the store, keyring, roster and identity,
+    // so it must be destroyed first.
+    sync_engine_.reset();
+    store_.reset();
+}
+
+void HouseholdController::wipeSecretsLocked() {
+    closeStoreAndEngineLocked();
+    identity_.clear();
+    keyring_.clear();
+
+    const std::vector<DeviceIdentity::PublicPeer> peers = trusted_peers_.list();
+    for (const DeviceIdentity::PublicPeer& peer : peers) {
+        trusted_peers_.remove(peer.ed25519_pub);
+    }
+
+    wrap_key_.wipe();
+    wipeString(session_token_);
+    topic_id_hex_.clear();
+    recovery_wrap_cids_.clear();
+    latest_backup_manifest_cid_.clear();
+    joined_ = false;
+    active_epoch_ = 0;
+    last_activity_ms_ = 0;
+}
+
+bool HouseholdController::requireJoinedLocked(std::string& error_out) const {
+    if (!joined_) {
+        return setError(error_out, "this device has not joined a household");
+    }
+    return true;
+}
+
+// --------------------------------------------------------- unauthenticated --
+
+bool HouseholdController::isInitialized() const {
+    std::lock_guard<std::mutex> guard(mu_);
+    return fileExists(authFilePathLocked());
+}
+
+bool HouseholdController::isUnlocked() {
+    std::lock_guard<std::mutex> guard(mu_);
+    expireIfIdleLocked();
+    return !session_token_.empty();
+}
+
+std::string HouseholdController::authStatusJson() {
+    std::lock_guard<std::mutex> guard(mu_);
+    expireIfIdleLocked();
+    const bool initialized = fileExists(authFilePathLocked());
+    const bool unlocked = !session_token_.empty();
+    const bool locked_out = nowMsLocked() < locked_until_ms_;
+
+    std::string document = "{\"initialized\":";
+    document += boolJson(initialized);
+    document += ",\"joined\":";
+    document += boolJson(unlocked && joined_);
+    document += ",\"unlocked\":";
+    document += boolJson(unlocked);
+    document += ",\"locked_out\":";
+    document += boolJson(locked_out);
+    document += ",\"failed_attempts\":";
+    document += std::to_string(failed_attempts_);
+    document += "}";
+    return document;
+}
+
+std::string HouseholdController::syncStatusJson() {
+    std::lock_guard<std::mutex> guard(mu_);
+    expireIfIdleLocked();
+    const bool initialized = fileExists(authFilePathLocked());
+    const bool unlocked = !session_token_.empty();
+
+    std::uint32_t active_epoch = 0;
+    std::size_t peers_active = 0;
+    std::size_t peers_revoked = 0;
+    std::size_t stored_frames = 0;
+    std::size_t purged_ids = 0;
+    std::int64_t last_pulled_seq = 0;
+    bool has_latest_backup = false;
+
+    if (unlocked) {
+        active_epoch = active_epoch_;
+        for (const DeviceIdentity::PublicPeer& peer : trusted_peers_.list()) {
+            if (peer.revoked_at_epoch == 0) {
+                ++peers_active;
+            } else {
+                ++peers_revoked;
+            }
+        }
+        if (store_ != nullptr) {
+            stored_frames = store_->size();
+            purged_ids = store_->purgedCount();
+            last_pulled_seq = store_->lastPulledSeq();
+        }
+        has_latest_backup = !latest_backup_manifest_cid_.empty();
+    }
+
+    std::string document = "{\"initialized\":";
+    document += boolJson(initialized);
+    document += ",\"joined\":";
+    document += boolJson(unlocked && joined_);
+    document += ",\"unlocked\":";
+    document += boolJson(unlocked);
+    // `device_id` is deliberately omitted from this unauthenticated document;
+    // callers must use authenticated `getDevicePublicIdentity()`.
+    document += ",\"active_epoch\":";
+    document += std::to_string(active_epoch);
+    document += ",\"trusted_peers_active\":";
+    document += std::to_string(peers_active);
+    document += ",\"trusted_peers_revoked\":";
+    document += std::to_string(peers_revoked);
+    document += ",\"stored_frames\":";
+    document += std::to_string(stored_frames);
+    document += ",\"purged_ids\":";
+    document += std::to_string(purged_ids);
+    document += ",\"last_pulled_seq\":";
+    document += std::to_string(last_pulled_seq);
+    document += ",\"has_latest_backup\":";
+    document += boolJson(has_latest_backup);
+    document += "}";
+    return document;
+}
+
+// --------------------------------------------------- lifecycle / init / auth
+
+bool HouseholdController::initializeHousehold(const std::string& passphrase,
+                                              std::string& session_token_out,
+                                              std::string& recovery_phrase_out,
+                                              std::string& recovery_wrap_cid_out,
+                                              std::string& error_out) {
+    std::lock_guard<std::mutex> guard(mu_);
+    wipeString(session_token_out);
+    wipeString(recovery_phrase_out);
+    recovery_wrap_cid_out.clear();
+
+    if (fileExists(authFilePathLocked())) {
+        return setError(error_out, "a household is already initialized on this device");
+    }
+    if (!session_token_.empty()) {
+        return setError(error_out, "a session is already unlocked");
+    }
+    if (passphrase.size() < EngineSupervisor::kMinPassphraseLength) {
+        return setError(error_out, "passphrase is too short");
+    }
+    if (config_.kdf_iterations < kMinPassphraseKdfIterations) {
+        return setError(error_out, "configured KDF iterations are below the minimum");
+    }
+    if (storage_ == nullptr) {
+        return setError(error_out, "no storage adapter is configured");
+    }
+    if (config_.state_dir.empty()) {
+        return setError(error_out, "no state directory is configured");
+    }
+
+    // The root key lives only inside this scope; its destructor wipes it.
+    HouseholdRootKey root;
+    std::string error;
+    if (!HouseholdRootKey::generate(root, &error)) {
+        return setError(error_out, "failed to generate the household root key: " + error);
+    }
+
+    EpochKey epoch_key;
+    if (!generateEpochKey(1, epoch_key, &error)) {
+        return setError(error_out, "failed to generate the epoch 1 key: " + error);
+    }
+
+    if (!DeviceIdentity::generate(identity_, &error)) {
+        wipeSecretsLocked();
+        return setError(error_out, "failed to generate a device identity: " + error);
+    }
+
+    std::string topic_id_hex;
+    if (!deriveTopicIdHex(root, topic_id_hex, &error)) {
+        wipeSecretsLocked();
+        return setError(error_out, "failed to derive the topic id: " + error);
+    }
+
+    std::vector<std::uint8_t> recovery_wrap;
+    if (!sealEpochKeyForRecovery(root, epoch_key, recovery_wrap, &error)) {
+        wipeSecretsLocked();
+        return setError(error_out, "failed to seal the epoch key for recovery: " + error);
+    }
+    std::string recovery_cid;
+    if (!storage_->putBlob(std::span<const std::uint8_t>(recovery_wrap.data(),
+                                                         recovery_wrap.size()),
+                           recovery_cid, error_out)) {
+        wipeSecretsLocked();
+        return false;
+    }
+
+    AuthFile auth;
+    auth.version = 1;
+    auth.salt.resize(kAuthSaltBytes);
+    if (!randomBytes(auth.salt.data(), auth.salt.size(), &error)) {
+        wipeSecretsLocked();
+        return setError(error_out, "failed to generate the auth salt: " + error);
+    }
+    auth.iterations = config_.kdf_iterations;
+
+    SubKey wrap;
+    std::array<std::uint8_t, 32> verifier{};
+    if (!deriveLocalAuthAndWrapKeys(
+            passphrase, std::span<const std::uint8_t>(auth.salt.data(), auth.salt.size()),
+            auth.iterations, wrap, verifier, &error)) {
+        wipeSecretsLocked();
+        return setError(error_out, "failed to derive the local wrap key: " + error);
+    }
+    auth.verifier = verifier;
+    OPENSSL_cleanse(verifier.data(), verifier.size());
+
+    // Adopt the new state only now that every secret exists.
+    keyring_.clear();
+    if (!keyring_.addEpochKey(std::move(epoch_key))) {
+        wipeSecretsLocked();
+        return setError(error_out, "failed to build the epoch keyring");
+    }
+    trusted_peers_ = TrustedPeerSet();
+    std::string peer_error;
+    if (!trusted_peers_.add(identity_.publicPeer(), &peer_error)) {
+        wipeSecretsLocked();
+        return setError(error_out, "failed to add this device to the roster: " + peer_error);
+    }
+    topic_id_hex_ = std::move(topic_id_hex);
+    joined_ = true;
+    active_epoch_ = 1;
+    recovery_wrap_cids_.clear();
+    recovery_wrap_cids_[1] = recovery_cid;
+    latest_backup_manifest_cid_.clear();
+    wrap_key_.assign(wrap.key.view());
+    wrap.key.wipe();
+
+    if (!sealStateLocked(error_out)) {
+        wipeSecretsLocked();
+        ::unlink(stateFilePathLocked().c_str());
+        return false;
+    }
+    if (!writeAuthFileLocked(auth, error_out)) {
+        wipeSecretsLocked();
+        ::unlink(stateFilePathLocked().c_str());
+        return false;
+    }
+    if (!openStoreAndEngineLocked(error_out)) {
+        wipeSecretsLocked();
+        return false;
+    }
+    if (!mintSessionLocked(session_token_out, error_out)) {
+        wipeSecretsLocked();
+        return false;
+    }
+
+    recovery_phrase_out = root.toRecoveryPhrase();
+    recovery_wrap_cid_out = recovery_cid;
+    return true;
+}
+
+bool HouseholdController::prepareJoinerIdentity(const std::string& passphrase,
+                                                std::string& session_token_out,
+                                                std::string& error_out) {
+    std::lock_guard<std::mutex> guard(mu_);
+    wipeString(session_token_out);
+
+    if (fileExists(authFilePathLocked())) {
+        return setError(error_out, "a household is already initialized on this device");
+    }
+    if (!session_token_.empty()) {
+        return setError(error_out, "a session is already unlocked");
+    }
+    if (passphrase.size() < EngineSupervisor::kMinPassphraseLength) {
+        return setError(error_out, "passphrase is too short");
+    }
+    if (config_.kdf_iterations < kMinPassphraseKdfIterations) {
+        return setError(error_out, "configured KDF iterations are below the minimum");
+    }
+    if (config_.state_dir.empty()) {
+        return setError(error_out, "no state directory is configured");
+    }
+
+    std::string error;
+    if (!DeviceIdentity::generate(identity_, &error)) {
+        wipeSecretsLocked();
+        return setError(error_out, "failed to generate a device identity: " + error);
+    }
+
+    AuthFile auth;
+    auth.version = 1;
+    auth.salt.resize(kAuthSaltBytes);
+    if (!randomBytes(auth.salt.data(), auth.salt.size(), &error)) {
+        wipeSecretsLocked();
+        return setError(error_out, "failed to generate the auth salt: " + error);
+    }
+    auth.iterations = config_.kdf_iterations;
+
+    SubKey wrap;
+    std::array<std::uint8_t, 32> verifier{};
+    if (!deriveLocalAuthAndWrapKeys(
+            passphrase, std::span<const std::uint8_t>(auth.salt.data(), auth.salt.size()),
+            auth.iterations, wrap, verifier, &error)) {
+        wipeSecretsLocked();
+        return setError(error_out, "failed to derive the local wrap key: " + error);
+    }
+    auth.verifier = verifier;
+    OPENSSL_cleanse(verifier.data(), verifier.size());
+
+    keyring_.clear();
+    trusted_peers_ = TrustedPeerSet();
+    topic_id_hex_.clear();
+    recovery_wrap_cids_.clear();
+    latest_backup_manifest_cid_.clear();
+    joined_ = false;
+    active_epoch_ = 0;
+    wrap_key_.assign(wrap.key.view());
+    wrap.key.wipe();
+
+    if (!sealStateLocked(error_out)) {
+        wipeSecretsLocked();
+        ::unlink(stateFilePathLocked().c_str());
+        return false;
+    }
+    if (!writeAuthFileLocked(auth, error_out)) {
+        wipeSecretsLocked();
+        ::unlink(stateFilePathLocked().c_str());
+        return false;
+    }
+    if (!mintSessionLocked(session_token_out, error_out)) {
+        wipeSecretsLocked();
+        return false;
+    }
+    return true;
+}
+
+bool HouseholdController::unlockSession(const std::string& passphrase,
+                                        std::string& session_token_out, std::string& error_out) {
+    std::lock_guard<std::mutex> guard(mu_);
+    wipeString(session_token_out);
+
+    // A session that idled out is locked here rather than reported as "already
+    // unlocked", so an expired device can be re-opened with the passphrase
+    // without restarting the host.
+    expireIfIdleLocked();
+
+    if (!session_token_.empty()) {
+        return setError(error_out, "a session is already unlocked");
+    }
+    if (config_.kdf_iterations < kMinPassphraseKdfIterations) {
+        return setError(error_out, "configured KDF iterations are below the minimum");
+    }
+
+    const std::uint64_t now = nowMsLocked();
+    if (now < locked_until_ms_) {
+        return setError(error_out, "too many failed attempts; try again later");
+    }
+
+    AuthFile auth;
+    if (!readAuthFileLocked(auth, error_out)) {
+        return false;
+    }
+
+    SubKey wrap;
+    if (!deriveAndVerifyLocked(auth, passphrase, wrap, error_out)) {
+        ++failed_attempts_;
+        if (failed_attempts_ >= config_.max_auth_failures) {
+            // Saturating: an absurdly large window must not wrap the deadline
+            // back into the past and hand out a free retry.
+            locked_until_ms_ = (now > UINT64_MAX - config_.lockout_window_ms)
+                                   ? UINT64_MAX
+                                   : (now + config_.lockout_window_ms);
+        }
+        return false;
+    }
+
+    if (!openStateLocked(wrap, error_out)) {
+        wrap.key.wipe();
+        wipeSecretsLocked();
+        return false;
+    }
+    wrap_key_.assign(wrap.key.view());
+    wrap.key.wipe();
+
+    if (joined_ && !openStoreAndEngineLocked(error_out)) {
+        wipeSecretsLocked();
+        return false;
+    }
+
+    if (!mintSessionLocked(session_token_out, error_out)) {
+        wipeSecretsLocked();
+        return false;
+    }
+
+    failed_attempts_ = 0;
+    locked_until_ms_ = 0;
+    return true;
+}
+
+bool HouseholdController::lockSession(const std::string& session_token, std::string& error_out) {
+    std::lock_guard<std::mutex> guard(mu_);
+    if (!validateSessionLocked(session_token, error_out)) {
+        return false;
+    }
+    wipeSecretsLocked();
+    return true;
+}
+
+void HouseholdController::forceLock() {
+    std::lock_guard<std::mutex> guard(mu_);
+    wipeSecretsLocked();
+}
+
+// ------------------------------------------------------ authenticated ops ---
+
+bool HouseholdController::getDevicePublicIdentity(const std::string& session_token,
+                                                  std::string& device_id_out,
+                                                  std::string& ed25519_pub_hex_out,
+                                                  std::string& x25519_pub_hex_out,
+                                                  std::string& error_out) {
+    std::lock_guard<std::mutex> guard(mu_);
+    if (!validateSessionLocked(session_token, error_out)) {
+        return false;
+    }
+    device_id_out = identity_.deviceIdHex();
+    ed25519_pub_hex_out = toHex(std::span<const std::uint8_t>(
+        identity_.ed25519PublicKey().data(), identity_.ed25519PublicKey().size()));
+    x25519_pub_hex_out = toHex(std::span<const std::uint8_t>(
+        identity_.x25519PublicKey().data(), identity_.x25519PublicKey().size()));
+    return true;
+}
+
+bool HouseholdController::addTrustedPeer(const std::string& session_token,
+                                         const std::string& ed25519_pub_hex,
+                                         const std::string& x25519_pub_hex,
+                                         std::string& error_out) {
+    std::lock_guard<std::mutex> guard(mu_);
+    if (!validateSessionLocked(session_token, error_out)) {
+        return false;
+    }
+
+    std::vector<std::uint8_t> ed25519_pub;
+    std::vector<std::uint8_t> x25519_pub;
+    if (!fromHex(ed25519_pub_hex, ed25519_pub) || ed25519_pub.size() != 32) {
+        return setError(error_out, "ed25519 public key must be 32 bytes of hex");
+    }
+    if (!fromHex(x25519_pub_hex, x25519_pub) || x25519_pub.size() != 32) {
+        return setError(error_out, "x25519 public key must be 32 bytes of hex");
+    }
+
+    DeviceIdentity::PublicPeer peer;
+    std::memcpy(peer.ed25519_pub.data(), ed25519_pub.data(), peer.ed25519_pub.size());
+    std::memcpy(peer.x25519_pub.data(), x25519_pub.data(), peer.x25519_pub.size());
+    peer.device_id_hex = deviceIdForEd25519PublicKey(peer.ed25519_pub);
+
+    // Revocation is monotonic: re-adding a key must never clear a revocation or
+    // its frozen allowlist, so an existing roster entry is never replaced.
+    if (trusted_peers_.contains(peer.ed25519_pub)) {
+        for (const DeviceIdentity::PublicPeer& existing : trusted_peers_.list()) {
+            if (existing.ed25519_pub != peer.ed25519_pub) {
+                continue;
+            }
+            if (existing.revoked_at_epoch != 0 || !existing.frozen_frame_digests.empty()) {
+                return setError(error_out,
+                                "this device was revoked and cannot be re-admitted");
+            }
+            if (existing.x25519_pub != peer.x25519_pub) {
+                return setError(error_out,
+                                "this device is already trusted with a different X25519 key");
+            }
+            return true;  // already trusted with exactly these keys
+        }
+    }
+
+    std::string peer_error;
+    if (!trusted_peers_.add(peer, &peer_error)) {
+        return setError(error_out, "failed to add the trusted peer: " + peer_error);
+    }
+    return sealStateLocked(error_out);
+}
+
+bool HouseholdController::createPairingInvite(const std::string& session_token,
+                                              const std::string& invitee_x25519_pub_hex,
+                                              std::string& invite_hex_out,
+                                              std::string& sender_ed25519_pub_hex_out,
+                                              std::string& error_out) {
+    std::lock_guard<std::mutex> guard(mu_);
+    invite_hex_out.clear();
+    sender_ed25519_pub_hex_out.clear();
+    if (!validateSessionLocked(session_token, error_out)) {
+        return false;
+    }
+    if (!requireJoinedLocked(error_out)) {
+        return false;
+    }
+
+    std::vector<std::uint8_t> invitee_pub;
+    if (!fromHex(invitee_x25519_pub_hex, invitee_pub) || invitee_pub.size() != 32) {
+        return setError(error_out, "invitee x25519 public key must be 32 bytes of hex");
+    }
+    std::array<std::uint8_t, 32> recipient{};
+    std::memcpy(recipient.data(), invitee_pub.data(), recipient.size());
+
+    std::vector<std::uint8_t> invite;
+    std::string error;
+    if (!sealKeyringInvite(identity_, recipient, keyring_, topic_id_hex_, trusted_peers_, invite,
+                           &error)) {
+        return setError(error_out, "failed to seal the pairing invite: " + error);
+    }
+
+    invite_hex_out = toHex(std::span<const std::uint8_t>(invite.data(), invite.size()));
+    sender_ed25519_pub_hex_out = toHex(std::span<const std::uint8_t>(
+        identity_.ed25519PublicKey().data(), identity_.ed25519PublicKey().size()));
+    return true;
+}
+
+bool HouseholdController::acceptPairingInvite(const std::string& session_token,
+                                              const std::string& sender_ed25519_pub_hex,
+                                              const std::string& invite_hex,
+                                              std::string& error_out) {
+    std::lock_guard<std::mutex> guard(mu_);
+    if (!validateSessionLocked(session_token, error_out)) {
+        return false;
+    }
+
+    std::vector<std::uint8_t> sender_pub;
+    if (!fromHex(sender_ed25519_pub_hex, sender_pub) || sender_pub.size() != 32) {
+        return setError(error_out, "sender ed25519 public key must be 32 bytes of hex");
+    }
+    std::array<std::uint8_t, 32> expected_sender{};
+    std::memcpy(expected_sender.data(), sender_pub.data(), expected_sender.size());
+
+    std::vector<std::uint8_t> invite;
+    if (!fromHex(invite_hex, invite) || invite.empty()) {
+        return setError(error_out, "pairing invite is not valid hex");
+    }
+
+    // ---- adopt atomically -----------------------------------------------------
+    // The invite is opened into private copies of the keyring and the roster,
+    // and its topic id into a local string. Nothing this device holds changes
+    // until every check below has passed, so a bad paste — a truncated frame, a
+    // malformed payload, or a well-formed KDP2 from a *different* household —
+    // leaves local state byte-for-byte intact.
+    EpochKeyring candidate_keyring;
+    for (const std::uint32_t epoch : keyring_.epochs()) {
+        const EpochKey* held = keyring_.find(epoch);
+        if (held == nullptr) {
+            continue;
+        }
+        EpochKey copy;
+        copy.epoch = held->epoch;
+        copy.secret = held->secret.clone();
+        if (!candidate_keyring.addEpochKey(std::move(copy))) {
+            return setError(error_out, "failed to snapshot the local keyring");
+        }
+    }
+    TrustedPeerSet candidate_roster = trusted_peers_;
+    std::string invite_topic;
+
+    std::string error;
+    if (!unsealKeyringInvite(identity_, expected_sender,
+                             std::span<const std::uint8_t>(invite.data(), invite.size()),
+                             candidate_keyring, invite_topic, candidate_roster, &error)) {
+        return setError(error_out, "failed to open the pairing invite: " + error);
+    }
+
+    // A device that already belongs to a household must never adopt a second
+    // one: the invite's topic id has to be this household's, compared in
+    // constant time so nothing about the expected value leaks.
+    if (joined_ && !constantTimeEquals(invite_topic, topic_id_hex_)) {
+        wipeString(invite_topic);
+        return setError(error_out, "pairing invite belongs to a different household");
+    }
+
+    const std::uint32_t adopted_epoch = candidate_keyring.latestEpoch();
+    if (adopted_epoch == 0) {
+        wipeString(invite_topic);
+        return setError(error_out, "the pairing invite carried no epoch key");
+    }
+
+    // The joiner must be able to verify its own frames.
+    if (!candidate_roster.contains(identity_.ed25519PublicKey())) {
+        std::string peer_error;
+        if (!candidate_roster.add(identity_.publicPeer(), &peer_error)) {
+            wipeString(invite_topic);
+            return setError(error_out,
+                            "failed to add this device to the roster: " + peer_error);
+        }
+    }
+
+    // ---- commit ----------------------------------------------------------------
+    keyring_ = std::move(candidate_keyring);
+    trusted_peers_ = std::move(candidate_roster);
+    topic_id_hex_ = std::move(invite_topic);
+    active_epoch_ = adopted_epoch;
+    joined_ = true;
+
+    // From here on the adopted state must be durable: if it cannot be sealed to
+    // disk, or the store/engine cannot be re-attached, the controller fails
+    // closed by wiping the session rather than keeping household state in RAM
+    // that the next unlock would silently discard.
+    std::string persist_error;
+    if (!sealStateLocked(persist_error)) {
+        wipeSecretsLocked();
+        return setError(error_out, "failed to persist local state; session locked: " +
+                                       persist_error);
+    }
+    std::string attach_error;
+    if (!openStoreAndEngineLocked(attach_error)) {
+        wipeSecretsLocked();
+        return setError(error_out, "failed to attach the sync engine; session locked: " +
+                                       attach_error);
+    }
+    return true;
+}
+
+bool HouseholdController::rotateEpoch(const std::string& session_token,
+                                      const std::string& recovery_phrase,
+                                      const std::string& revoked_ed25519_pub_hex_or_empty,
+                                      std::uint32_t& new_epoch_out,
+                                      std::string& recovery_wrap_cid_out,
+                                      std::string& error_out) {
+    std::lock_guard<std::mutex> guard(mu_);
+    new_epoch_out = 0;
+    recovery_wrap_cid_out.clear();
+    if (!validateSessionLocked(session_token, error_out)) {
+        return false;
+    }
+    if (!requireJoinedLocked(error_out)) {
+        return false;
+    }
+    if (sync_engine_ == nullptr) {
+        return setError(error_out, "no sync engine is attached");
+    }
+    if (storage_ == nullptr) {
+        return setError(error_out, "no storage adapter is configured");
+    }
+
+    std::array<std::uint8_t, 32> revoked_pub{};
+    bool has_revoked = false;
+    if (!revoked_ed25519_pub_hex_or_empty.empty()) {
+        std::vector<std::uint8_t> parsed;
+        if (!fromHex(revoked_ed25519_pub_hex_or_empty, parsed) || parsed.size() != 32) {
+            return setError(error_out, "revoked ed25519 public key must be 32 bytes of hex");
+        }
+        std::memcpy(revoked_pub.data(), parsed.data(), revoked_pub.size());
+        has_revoked = true;
+    }
+
+    // The root key exists only inside this scope; its destructor wipes it.
+    HouseholdRootKey root;
+    std::string error;
+    if (!HouseholdRootKey::fromRecoveryPhrase(recovery_phrase, root, &error)) {
+        return setError(error_out, "recovery phrase is not valid: " + error);
+    }
+    std::string derived_topic;
+    if (!deriveTopicIdHex(root, derived_topic, &error)) {
+        return setError(error_out, "failed to derive the topic id: " + error);
+    }
+    const bool topic_matches = constantTimeEquals(derived_topic, topic_id_hex_);
+    wipeString(derived_topic);
+    if (!topic_matches) {
+        return setError(error_out, "recovery phrase belongs to a different household");
+    }
+
+    const std::uint32_t new_epoch = active_epoch_ + 1;
+    EpochKey new_key;
+    if (!generateEpochKey(new_epoch, new_key, &error)) {
+        return setError(error_out, "failed to generate the new epoch key: " + error);
+    }
+
+    std::vector<std::uint8_t> recovery_wrap;
+    if (!sealEpochKeyForRecovery(root, new_key, recovery_wrap, &error)) {
+        return setError(error_out, "failed to seal the new epoch key for recovery: " + error);
+    }
+    std::string recovery_cid;
+    if (!storage_->putBlob(std::span<const std::uint8_t>(recovery_wrap.data(),
+                                                         recovery_wrap.size()),
+                           recovery_cid, error_out)) {
+        return false;
+    }
+
+    if (!sync_engine_->rotateActiveEpoch(std::move(new_key),
+                                         has_revoked ? &revoked_pub : nullptr, error_out)) {
+        return false;
+    }
+
+    active_epoch_ = new_epoch;
+    recovery_wrap_cids_[new_epoch] = recovery_cid;
+    std::string persist_error;
+    if (!sealStateLocked(persist_error)) {
+        // The engine, the keyring and the roster are already at epoch N+1 and
+        // its recovery wrap is already on Storage, so this device cannot fall
+        // back to epoch N without losing the ability to open — and to recover —
+        // the new epoch. Fail closed and name the uploaded wrap CID, so the
+        // household can still recover epoch N+1 from the 24-word phrase.
+        wipeSecretsLocked();
+        return setError(error_out,
+                        "epoch " + std::to_string(new_epoch) +
+                            " was rotated and its recovery wrap uploaded as " + recovery_cid +
+                            ", but local state could not be persisted; session locked: " +
+                            persist_error);
+    }
+
+    new_epoch_out = new_epoch;
+    recovery_wrap_cid_out = recovery_cid;
+    return true;
+}
+
+bool HouseholdController::createBackup(const std::string& session_token, BackupResult& result_out,
+                                      std::string& recovery_wrap_cid_out,
+                                      std::string& error_out) {
+    std::lock_guard<std::mutex> guard(mu_);
+    recovery_wrap_cid_out.clear();
+    if (!validateSessionLocked(session_token, error_out)) {
+        return false;
+    }
+    if (!requireJoinedLocked(error_out)) {
+        return false;
+    }
+    if (supervisor_ == nullptr) {
+        return setError(error_out, "no engine supervisor is attached");
+    }
+    if (storage_ == nullptr) {
+        return setError(error_out, "no storage adapter is configured");
+    }
+
+    BackupManager manager(*storage_, keyring_, active_epoch_);
+    std::string error;
+    if (!latest_backup_manifest_cid_.empty() &&
+        !manager.loadDedupFromManifest(latest_backup_manifest_cid_, error)) {
+        // A missing or unusable previous manifest only costs dedup reuse.
+        error.clear();
+    }
+
+    BackupResult result;
+    if (!manager.createBackupFromEngine(*supervisor_, result, error_out)) {
+        return false;
+    }
+
+    const std::string previous_manifest = latest_backup_manifest_cid_;
+    latest_backup_manifest_cid_ = result.manifest_cid;
+    if (!sealStateLocked(error_out)) {
+        latest_backup_manifest_cid_ = previous_manifest;
+        return false;
+    }
+
+    const auto entry = recovery_wrap_cids_.find(active_epoch_);
+    if (entry == recovery_wrap_cids_.end()) {
+        return setError(error_out, "no recovery wrap is recorded for the active epoch");
+    }
+    result_out = result;
+    recovery_wrap_cid_out = entry->second;
+    return true;
+}
+
+bool HouseholdController::restoreFromRecoveryPhrase(
+    const std::string& session_token, const std::string& manifest_cid,
+    const std::vector<std::string>& recovery_wrap_cids, const std::string& recovery_phrase,
+    std::uint32_t min_allowed_epoch, const std::string& target_dir, RestoreResult& result_out,
+    std::string& error_out) {
+    std::lock_guard<std::mutex> guard(mu_);
+    if (!validateSessionLocked(session_token, error_out)) {
+        return false;
+    }
+    if (storage_ == nullptr) {
+        return setError(error_out, "no storage adapter is configured");
+    }
+    if (recovery_wrap_cids.empty()) {
+        return setError(error_out, "no recovery wraps were supplied");
+    }
+    if (manifest_cid.empty()) {
+        return setError(error_out, "no manifest CID was supplied");
+    }
+    if (target_dir.empty()) {
+        return setError(error_out, "no restore target directory was supplied");
+    }
+
+    // The root key exists only inside this scope; its destructor wipes it.
+    HouseholdRootKey root;
+    std::string error;
+    if (!HouseholdRootKey::fromRecoveryPhrase(recovery_phrase, root, &error)) {
+        return setError(error_out, "recovery phrase is not valid: " + error);
+    }
+
+    EpochKeyring temp_keyring;
+    for (const std::string& cid : recovery_wrap_cids) {
+        std::vector<std::uint8_t> blob;
+        if (!storage_->getBlob(cid, blob, error_out)) {
+            temp_keyring.clear();
+            return false;
+        }
+        EpochKey epoch_key;
+        if (!unsealEpochKeyForRecovery(root, std::span<const std::uint8_t>(blob.data(),
+                                                                           blob.size()),
+                                       epoch_key, &error)) {
+            temp_keyring.clear();
+            return setError(error_out, "failed to open a recovery wrap: " + error);
+        }
+        if (!temp_keyring.addEpochKey(std::move(epoch_key))) {
+            temp_keyring.clear();
+            return setError(error_out, "a recovery wrap repeats an epoch");
+        }
+    }
+
+    const std::uint32_t restore_epoch = temp_keyring.latestEpoch();
+    if (restore_epoch == 0) {
+        temp_keyring.clear();
+        return setError(error_out, "no usable recovery wrap was opened");
+    }
+
+    // Device mode: a manifest sealed under an epoch this temporary keyring does
+    // not hold fails closed — there is deliberately no root-derived fallback.
+    BackupManager manager(*storage_, temp_keyring, restore_epoch);
+    const bool restored =
+        manager.restoreBackupToDir(manifest_cid, target_dir, min_allowed_epoch, result_out,
+                                   error_out);
+    temp_keyring.clear();
+    return restored;
+}
+
+bool HouseholdController::syncPullAndBroadcast(const std::string& session_token,
+                                               SyncStats& stats_out, std::string& error_out) {
+    std::lock_guard<std::mutex> guard(mu_);
+    if (!validateSessionLocked(session_token, error_out)) {
+        return false;
+    }
+    if (!requireJoinedLocked(error_out)) {
+        return false;
+    }
+    if (sync_engine_ == nullptr) {
+        return setError(error_out, "no sync engine is attached");
+    }
+    return sync_engine_->pullAndBroadcastLocalChanges(stats_out, error_out);
+}
+
+bool HouseholdController::syncInitiateCatchup(const std::string& session_token,
+                                              std::string& error_out) {
+    std::lock_guard<std::mutex> guard(mu_);
+    if (!validateSessionLocked(session_token, error_out)) {
+        return false;
+    }
+    if (!requireJoinedLocked(error_out)) {
+        return false;
+    }
+    if (sync_engine_ == nullptr) {
+        return setError(error_out, "no sync engine is attached");
+    }
+    return sync_engine_->initiateCatchup(error_out);
+}
+
+bool HouseholdController::syncPollIncoming(const std::string& session_token,
+                                           std::size_t& frames_delivered_out,
+                                           std::string& error_out) {
+    std::lock_guard<std::mutex> guard(mu_);
+    frames_delivered_out = 0;
+    // Background polling must not count as user activity: otherwise a host that
+    // polls every few seconds would defeat the idle lock entirely.
+    if (!validateSessionLocked(session_token, error_out, false)) {
+        return false;
+    }
+    if (!requireJoinedLocked(error_out)) {
+        return false;
+    }
+    if (shared_transport_ == nullptr) {
+        // An injected transport is driven by the host; the controller never
+        // polls on its behalf.
+        return true;
+    }
+    std::string error;
+    frames_delivered_out = shared_transport_->pollIncoming(&error);
+    if (!error.empty()) {
+        error_out = error;
+    }
+    return true;
+}
+
+bool HouseholdController::syncCompact(const std::string& session_token, std::size_t& removed_out,
+                                      std::string& error_out) {
+    std::lock_guard<std::mutex> guard(mu_);
+    removed_out = 0;
+    if (!validateSessionLocked(session_token, error_out)) {
+        return false;
+    }
+    if (!requireJoinedLocked(error_out)) {
+        return false;
+    }
+    if (sync_engine_ == nullptr) {
+        return setError(error_out, "no sync engine is attached");
+    }
+    return sync_engine_->compactStoreWithEngine(&removed_out, error_out);
+}
+
+bool HouseholdController::getRecoveryWrapCids(const std::string& session_token,
+                                              std::map<std::uint32_t, std::string>& out,
+                                              std::string& error_out) {
+    std::lock_guard<std::mutex> guard(mu_);
+    out.clear();
+    if (!validateSessionLocked(session_token, error_out)) {
+        return false;
+    }
+    out = recovery_wrap_cids_;
+    return true;
+}
+
+bool HouseholdController::setTransportOnline(const std::string& session_token, bool online,
+                                             std::string& error_out) {
+    std::lock_guard<std::mutex> guard(mu_);
+    if (!validateSessionLocked(session_token, error_out)) {
+        return false;
+    }
+    if (shared_transport_ == nullptr) {
+        return setError(error_out, "no built-in shared-dir transport is configured");
+    }
+    shared_transport_->setOnline(online);
+    return true;
+}
+
+SyncEngine* HouseholdController::syncEngineForTesting() {
+    std::lock_guard<std::mutex> guard(mu_);
+    expireIfIdleLocked();
+    if (session_token_.empty()) {
+        return nullptr;
+    }
+    return sync_engine_.get();
+}
+
+}  // namespace kindesk

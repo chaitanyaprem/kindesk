@@ -273,7 +273,8 @@ bool isKnownKind(std::uint8_t raw) {
     return raw == static_cast<std::uint8_t>(EnvelopeKind::BackupChunk) ||
            raw == static_cast<std::uint8_t>(EnvelopeKind::BackupManifest) ||
            raw == static_cast<std::uint8_t>(EnvelopeKind::SyncEvent) ||
-           raw == static_cast<std::uint8_t>(EnvelopeKind::EpochKeyRecovery);
+           raw == static_cast<std::uint8_t>(EnvelopeKind::EpochKeyRecovery) ||
+           raw == static_cast<std::uint8_t>(EnvelopeKind::LocalKeyringState);
 }
 
 }  // namespace
@@ -386,6 +387,42 @@ std::string toHex(std::span<const std::uint8_t> data) {
         hex.push_back(kDigits[byte & 0x0f]);
     }
     return hex;
+}
+
+bool fromHex(std::string_view hex, std::vector<std::uint8_t>& out) {
+    out.clear();
+    if ((hex.size() % 2) != 0) {
+        return false;
+    }
+    // Strict nibble decode: upper- and lowercase hex digits only. Anything
+    // else (whitespace, `0x`, separators, non-ASCII) fails closed and leaves
+    // `out` empty.
+    const auto nibble = [](char c, unsigned int& value) -> bool {
+        if (c >= '0' && c <= '9') {
+            value = static_cast<unsigned int>(c - '0');
+            return true;
+        }
+        if (c >= 'a' && c <= 'f') {
+            value = static_cast<unsigned int>(c - 'a') + 10u;
+            return true;
+        }
+        if (c >= 'A' && c <= 'F') {
+            value = static_cast<unsigned int>(c - 'A') + 10u;
+            return true;
+        }
+        return false;
+    };
+    out.reserve(hex.size() / 2);
+    for (std::size_t i = 0; i < hex.size(); i += 2) {
+        unsigned int high = 0;
+        unsigned int low = 0;
+        if (!nibble(hex[i], high) || !nibble(hex[i + 1], low)) {
+            out.clear();
+            return false;
+        }
+        out.push_back(static_cast<std::uint8_t>((high << 4) | low));
+    }
+    return true;
 }
 
 Sha256Hasher::Sha256Hasher() {
@@ -858,6 +895,82 @@ bool deriveTopicIdHex(const HouseholdRootKey& root, std::string& hex_out,
 bool deriveLocalAuthTokenHex(const HouseholdRootKey& root, std::string& hex_out,
                              std::string* error_out) {
     return deriveOpaqueHex(root, "kindesk:v1:local-auth", hex_out, error_out);
+}
+
+// ------------------------------------------------ local passphrase auth ----
+
+bool deriveLocalAuthAndWrapKeys(std::string_view passphrase,
+                                std::span<const std::uint8_t> salt, std::uint32_t iterations,
+                                SubKey& wrap_key_out, std::array<std::uint8_t, 32>& verifier_out,
+                                std::string* error_out) {
+    // Every failure path leaves both outputs wiped: no caller can ever observe
+    // a partially derived key or verifier.
+    const auto wipe_outputs = [&]() {
+        wrap_key_out.key.wipe();
+        wrap_key_out.key_id.fill(0);
+        wrap_key_out.epoch = 0;
+        verifier_out.fill(0);
+    };
+    wipe_outputs();
+
+    if (passphrase.empty()) {
+        return fail(error_out, "passphrase must not be empty");
+    }
+    if (salt.size() < 16) {
+        return fail(error_out, "passphrase KDF salt must be at least 16 bytes");
+    }
+    if (iterations < kMinPassphraseKdfIterations) {
+        return fail(error_out, "passphrase KDF iteration count is below the minimum");
+    }
+    if (iterations > kMaxPassphraseKdfIterations) {
+        return fail(error_out, "passphrase KDF iteration count is above the maximum");
+    }
+    if (passphrase.size() > static_cast<std::size_t>(INT_MAX) ||
+        salt.size() > static_cast<std::size_t>(INT_MAX) ||
+        iterations > static_cast<std::uint32_t>(INT_MAX)) {
+        return fail(error_out, "passphrase KDF input is too large");
+    }
+
+    // The intermediate PBKDF2 output is key material: it is wiped on every
+    // exit path below, and by `SecretKey32`'s destructor regardless.
+    std::array<std::uint8_t, 32> prk_material{};
+    const bool stretched =
+        PKCS5_PBKDF2_HMAC(passphrase.data(), static_cast<int>(passphrase.size()), salt.data(),
+                          static_cast<int>(salt.size()), static_cast<int>(iterations),
+                          EVP_sha256(), static_cast<int>(prk_material.size()),
+                          prk_material.data()) == 1;
+    SecretKey32 prk;
+    const bool prk_assigned = stretched && prk.assign(prk_material);
+    OPENSSL_cleanse(prk_material.data(), prk_material.size());
+    if (!prk_assigned) {
+        prk.wipe();
+        wipe_outputs();
+        return fail(error_out, "PKCS5_PBKDF2_HMAC(SHA256) failed");
+    }
+
+    // Domain-separated HKDF over the PBKDF2 output: the wrap key and the auth
+    // verifier are independent, so leaking one never yields the other.
+    SubKey wrap;
+    if (!deriveSubKeyFromIkm(prk.view(), "kindesk:v1:local-state-wrap",
+                             "kindesk:v1:key-id:local-state-wrap:", 1, wrap, error_out)) {
+        prk.wipe();
+        wipe_outputs();
+        return false;
+    }
+    std::array<std::uint8_t, 32> verifier{};
+    if (!hkdfSha256(prk.view(), "kindesk:v1:local-auth-verifier", verifier.data(),
+                    verifier.size(), error_out)) {
+        OPENSSL_cleanse(verifier.data(), verifier.size());
+        prk.wipe();
+        wipe_outputs();
+        return false;
+    }
+    prk.wipe();
+
+    wrap_key_out = std::move(wrap);
+    verifier_out = verifier;
+    OPENSSL_cleanse(verifier.data(), verifier.size());
+    return true;
 }
 
 // ------------------------------------------------------------ KDL1 envelope --

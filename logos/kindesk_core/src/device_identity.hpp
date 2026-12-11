@@ -52,6 +52,25 @@ public:
     /// key-agreement keypair.
     static bool generate(DeviceIdentity& out, std::string* error_out);
 
+    /// Adopts two existing 32-byte private seeds instead of generating fresh
+    /// ones, deriving each public key with
+    /// `EVP_PKEY_new_raw_private_key` + `EVP_PKEY_get_raw_public_key`.
+    ///
+    /// Fails closed when a seed is not exactly 32 bytes or is all zero, and
+    /// leaves `out` fully wiped on every failure path.
+    static bool fromPrivateSeeds(std::span<const std::uint8_t> ed25519_seed,
+                                 std::span<const std::uint8_t> x25519_seed, DeviceIdentity& out,
+                                 std::string* error_out);
+
+    /// Copies the two private seeds out, so a device can persist its identity
+    /// inside an encrypted local state blob. Fails closed (leaving both outputs
+    /// wiped) when this identity is uninitialized.
+    bool exportPrivateSeeds(SecretKey32& ed25519_seed_out, SecretKey32& x25519_seed_out) const;
+
+    /// Wipes both private keys and zeroes both public keys, returning this
+    /// identity to its uninitialized state.
+    void clear();
+
     /// First 16 lowercase hex characters of `SHA-256(ed25519_pub)`.
     std::string deviceIdHex() const;
 
