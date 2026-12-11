@@ -40,9 +40,12 @@
         };
       };
     in {
-      packages = lib.genAttrs [ "aarch64-darwin" ] (system: {
-        # Portable slices are variant darwin-arm64 and rewrite Qt/OpenSSL
-        # to @rpath / @loader_path. The .lgx attr is darwin-arm64-dev and
+      # aarch64-darwin, x86_64-linux, and aarch64-linux match Basecamp 0.4
+      # and the systems this POSIX plugin can compile for. The builder also
+      # has an x86_64-windows cross target; this plugin is not on it.
+      packages = lib.genAttrs [ "aarch64-darwin" "aarch64-linux" "x86_64-linux" ] (system: {
+        # Portable slices are the variant Basecamp loads (darwin-arm64,
+        # linux-amd64, linux-arm64). The .lgx attr is the -dev variant and
         # the installed Basecamp build does not load it.
         kindesk_core = core.packages.${system}."lgx-portable";
         kindesk_ui_backend = backend.packages.${system}."lgx-portable";

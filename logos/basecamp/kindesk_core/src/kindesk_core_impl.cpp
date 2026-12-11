@@ -14,7 +14,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(__linux__)
 #include <spawn.h>
 extern char** environ;
 #endif
@@ -381,8 +381,31 @@ bool removeTree(const std::string& path, int depth, bool root, std::string& erro
     return true;
 }
 
+#if defined(__APPLE__) || defined(__linux__)
+const char* browserOpener() {
 #if defined(__APPLE__)
+    return "/usr/bin/open";
+#else
+    static const char* candidates[] = {
+        "/usr/bin/xdg-open",
+        "/usr/local/bin/xdg-open",
+        "/run/current-system/sw/bin/xdg-open",
+    };
+    for (const char* candidate : candidates) {
+        if (::access(candidate, X_OK) == 0) {
+            return candidate;
+        }
+    }
+    return nullptr;
+#endif
+}
+
 bool spawnOpen(const std::string& url, std::string& error) {
+    const char* program = browserOpener();
+    if (program == nullptr) {
+        error = "could not start the browser";
+        return false;
+    }
     posix_spawnattr_t attr;
     if (::posix_spawnattr_init(&attr) != 0) {
         error = "could not start the browser";
@@ -391,9 +414,9 @@ bool spawnOpen(const std::string& url, std::string& error) {
 #ifdef POSIX_SPAWN_CLOEXEC_DEFAULT
     ::posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT);
 #endif
-    char* argv[] = {const_cast<char*>("/usr/bin/open"), const_cast<char*>(url.c_str()), nullptr};
+    char* argv[] = {const_cast<char*>(program), const_cast<char*>(url.c_str()), nullptr};
     pid_t child = -1;
-    const int rc = ::posix_spawn(&child, "/usr/bin/open", nullptr, &attr, argv, environ);
+    const int rc = ::posix_spawn(&child, program, nullptr, &attr, argv, environ);
     ::posix_spawnattr_destroy(&attr);
     if (rc != 0) {
         error = "could not start the browser";
@@ -577,8 +600,8 @@ std::string KinDeskCoreImpl::pid(const std::string& request) {
 
 std::string KinDeskCoreImpl::openKinDeskInBrowser(const std::string& request) {
     touch(request);
-#if !defined(__APPLE__)
-    return failJson("Open KinDesk in Browser is only implemented on macOS");
+#if !defined(__APPLE__) && !defined(__linux__)
+    return failJson("Open KinDesk in Browser is not implemented on this operating system");
 #else
     std::string url;
     std::string error;
