@@ -128,7 +128,10 @@ exercising the real engine.
   different mechanism (a `kqueue` `NOTE_EXIT` watch, or a pipe the child polls).
 - `sun_path` is 104 bytes on macOS; the 103-byte cap already covers both
   platforms.
-- `MSG_NOSIGNAL` is absent, so the client sets `SO_NOSIGPIPE` instead, and
-  `close_range` falls back to a descriptor loop.
+- `MSG_NOSIGNAL` is absent, so the client sets `SO_NOSIGPIPE` and passes
+  `flags = 0` to `send()`. `SOCK_NONBLOCK` / `SOCK_CLOEXEC` are hidden from
+  Apple Clang under a strict C++ feature macro, so the socket is made
+  non-blocking and close-on-exec with `fcntl`. `close_range` falls back to a
+  descriptor loop.
 - The `/proc/<pid>/{environ,cmdline}` assertions in the E2E test are Linux-only;
   on macOS the test prints a `NOTE` and skips them.

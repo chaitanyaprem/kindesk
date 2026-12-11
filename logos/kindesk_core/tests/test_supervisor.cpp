@@ -22,6 +22,7 @@
 #include <vector>
 
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
@@ -1320,10 +1321,20 @@ void test_backlog_timeout_and_framing() {
         std::vector<int> fillers;
         bool saturated = false;
         for (int i = 0; i < 256 && !saturated; ++i) {
+#if defined(__APPLE__)
+            const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+            if (fd < 0 || ::fcntl(fd, F_SETFL, O_NONBLOCK) != 0) {
+                if (fd >= 0) {
+                    ::close(fd);
+                }
+                break;
+            }
+#else
             const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0);
             if (fd < 0) {
                 break;
             }
+#endif
             if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
                 fillers.push_back(fd);
                 continue;
