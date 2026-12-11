@@ -21,9 +21,12 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from .backup import create_online_snapshot, delete_snapshot, validate_snapshot_id
 from .db import get_connection
 from .sync_fold import (
+    DEFAULT_SYNC_PAGE_MAX_BYTES,
+    MAX_SYNC_EVENT_IDS_LIMIT,
     apply_sync_events,
     emit_genesis_events,
     ensure_device_id,
+    list_sync_event_ids,
     list_sync_events,
 )
 
@@ -33,6 +36,9 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 MIN_CONTROL_TOKEN_LENGTH = 16
 # Hard ceiling on one sync page / one apply batch: keeps a single UDS call bounded.
 MAX_SYNC_PAGE = 1000
+# Accepted ``max_bytes`` budget for one ``/sync/events`` page.
+MIN_SYNC_PAGE_MAX_BYTES = 1024
+MAX_SYNC_PAGE_MAX_BYTES = 16 * 1024 * 1024
 # Hard ceiling on one apply request body (Minor 2 / B2): the batch is parsed
 # before anything touches SQLite, so an oversize body is refused, not buffered.
 MAX_SYNC_APPLY_BODY_BYTES = 8 * 1024 * 1024
@@ -104,10 +110,21 @@ def create_control_app(
     # commits per event and must never interleave with a second apply batch.
     sync_lock = asyncio.Lock()
 
-    def _read_sync_events(db_path, after_seq: int, limit: int) -> dict:
+    def _read_sync_events(
+        db_path, after_seq: int, limit: int, max_bytes: int
+    ) -> dict:
         conn = get_connection(db_path)
         try:
-            return list_sync_events(conn, after_seq=after_seq, limit=limit)
+            return list_sync_events(
+                conn, after_seq=after_seq, limit=limit, max_bytes=max_bytes
+            )
+        finally:
+            conn.close()
+
+    def _read_sync_event_ids(db_path, after_seq: int, limit: int) -> dict:
+        conn = get_connection(db_path)
+        try:
+            return list_sync_event_ids(conn, after_seq=after_seq, limit=limit)
         finally:
             conn.close()
 
@@ -128,15 +145,39 @@ def create_control_app(
 
     @app.get("/sync/events", dependencies=[control_auth])
     @app.get("/control/sync/events", dependencies=[control_auth])
-    async def sync_events(after_seq: int = 0, limit: int = 500) -> dict:
+    async def sync_events(
+        after_seq: int = 0,
+        limit: int = 500,
+        max_bytes: int = DEFAULT_SYNC_PAGE_MAX_BYTES,
+    ) -> dict:
         """Pull one page of the local event log. ``payload`` is verbatim JSON text."""
         if after_seq < 0 or not (1 <= limit <= MAX_SYNC_PAGE):
             raise HTTPException(status_code=400, detail="invalid sync query parameters")
+        if not (MIN_SYNC_PAGE_MAX_BYTES <= max_bytes <= MAX_SYNC_PAGE_MAX_BYTES):
+            raise HTTPException(status_code=400, detail="invalid sync query parameters")
         try:
             return await asyncio.to_thread(
-                _read_sync_events, runtime.settings.db_path, after_seq, limit
+                _read_sync_events,
+                runtime.settings.db_path,
+                after_seq,
+                limit,
+                max_bytes,
             )
         except (RuntimeError, OSError, sqlite3.Error):
+            raise HTTPException(status_code=500, detail="sync read failed") from None
+
+    @app.get("/sync/event-ids", dependencies=[control_auth])
+    @app.get("/control/sync/event-ids", dependencies=[control_auth])
+    async def sync_event_ids(after_seq: int = 0, limit: int = 5000) -> dict:
+        """Pull one page of event ids only (no payloads), ordered by ``seq ASC``."""
+        if after_seq < 0 or not (1 <= limit <= MAX_SYNC_EVENT_IDS_LIMIT):
+            raise HTTPException(status_code=400, detail="invalid sync query parameters")
+        try:
+            return await asyncio.to_thread(
+                _read_sync_event_ids, runtime.settings.db_path, after_seq, limit
+            )
+        except (RuntimeError, OSError, sqlite3.Error):
+            # Never echo the underlying message: it can name vault paths.
             raise HTTPException(status_code=500, detail="sync read failed") from None
 
     @app.post("/sync/apply", dependencies=[control_auth])
@@ -181,6 +222,14 @@ def create_control_app(
             "skipped": int(result.get("skipped", 0)),
             "deferred": int(result.get("deferred", 0)),
             "rejected": int(result.get("rejected", 0)),
+            # Per-event outcomes for the ids this request submitted. The counters
+            # above stay for backward compatibility, but a peer must key off this
+            # map: an unrelated deferred orphan in the engine's queue must never
+            # decide what happened to the caller's own event.
+            "outcomes": {
+                str(key): str(value)
+                for key, value in (result.get("outcomes") or {}).items()
+            },
         }
 
     @app.post("/sync/genesis", dependencies=[control_auth])

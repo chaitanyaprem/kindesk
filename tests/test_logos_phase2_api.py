@@ -629,3 +629,327 @@ def test_document_hard_delete_preserves_verified_medication_across_all_peers(
         assert row["document_id"] is None and row["verified"] == 1
     finally:
         conn_c.close()
+
+
+# ---------------------------------------------------------------------------
+# 6. id-only pull surface + byte-budgeted pull pages
+# ---------------------------------------------------------------------------
+
+
+def _emit_synthetic_members(settings: Settings, count: int) -> None:
+    """Insert ``count`` synthetic members and emit one upsert event for each."""
+    conn = get_connection(settings.db_path)
+    try:
+        for index in range(count):
+            member_id = f"synthetic-member-{index:04d}"
+            conn.execute(
+                "INSERT INTO members (id, name, created_at, updated_at)"
+                " VALUES (?, ?, ?, ?)",
+                (member_id, f"Synthetic Member {index:04d}", NOW, NOW),
+            )
+            emit_local_upsert(conn, "members", member_id)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_sync_event_ids_pagination_and_tcp_404(tmp_path: Path) -> None:
+    settings = _live_vault(tmp_path, "vault-event-ids")
+    _emit_synthetic_members(settings, 7)
+    ctl = _control(settings)
+
+    for path in ("/sync/event-ids", "/control/sync/event-ids"):
+        assert ctl.get(path).status_code == 401
+        assert (
+            ctl.get(path, headers={"Authorization": "Bearer wrong"}).status_code == 401
+        )
+        assert ctl.get(path, params={"after_seq": -1}, headers=AUTH).status_code == 400
+        assert ctl.get(path, params={"limit": 0}, headers=AUTH).status_code == 400
+        assert ctl.get(path, params={"limit": 10001}, headers=AUTH).status_code == 400
+
+    full_events = _pull_all(ctl, limit=100)
+    expected = [event["event_id"] for event in full_events]
+    assert len(expected) == 7
+    last_event_seq = full_events[-1]["seq"]
+
+    first = _ok(
+        ctl.get("/sync/event-ids", params={"after_seq": 0, "limit": 2}, headers=AUTH)
+    )
+    assert set(first) == {"event_ids", "last_seq", "has_more"}
+    assert first["event_ids"] == expected[:2]
+    assert first["has_more"] is True
+
+    collected: list[str] = []
+    after = 0
+    pages = 0
+    while True:
+        body = _ok(
+            ctl.get(
+                "/sync/event-ids",
+                params={"after_seq": after, "limit": 2},
+                headers=AUTH,
+            )
+        )
+        collected.extend(body["event_ids"])
+        after = body["last_seq"]
+        pages += 1
+        assert pages < 20
+        if not body["has_more"]:
+            break
+    assert pages > 1
+    assert collected == expected
+
+    # The alias answers the same page as the primary path.
+    alias = _ok(
+        ctl.get(
+            "/control/sync/event-ids",
+            params={"after_seq": 0, "limit": 10000},
+            headers=AUTH,
+        )
+    )
+    assert alias["event_ids"] == expected
+    assert alias["has_more"] is False
+    assert alias["last_seq"] == last_event_seq
+
+    # An exhausted page reports the caller's own cursor back.
+    empty = _ok(
+        ctl.get(
+            "/sync/event-ids",
+            params={"after_seq": alias["last_seq"], "limit": 5},
+            headers=AUTH,
+        )
+    )
+    assert empty == {
+        "event_ids": [],
+        "last_seq": alias["last_seq"],
+        "has_more": False,
+    }
+
+    browser = _browser(settings)
+    try:
+        for path in ("/sync/event-ids", "/control/sync/event-ids"):
+            assert browser.get(path).status_code == 404, path
+            assert browser.post(path, json={}).status_code == 404, path
+    finally:
+        browser.__exit__(None, None, None)
+
+
+def test_sync_events_max_bytes_pagination(tmp_path: Path) -> None:
+    settings = _live_vault(tmp_path, "vault-max-bytes")
+    _emit_synthetic_members(settings, 40)
+    ctl = _control(settings)
+
+    full = _pull_all(ctl, limit=500)
+    assert len(full) == 40
+
+    first = _ok(
+        ctl.get(
+            "/sync/events",
+            params={"after_seq": 0, "limit": 500, "max_bytes": 1024},
+            headers=AUTH,
+        )
+    )
+    assert 1 <= len(first["events"]) < len(full)
+    assert first["has_more"] is True
+
+    collected: list[dict] = []
+    after = 0
+    for _ in range(500):
+        body = _ok(
+            ctl.get(
+                "/sync/events",
+                params={"after_seq": after, "limit": 500, "max_bytes": 1024},
+                headers=AUTH,
+            )
+        )
+        assert body["events"], "a budgeted page must always make progress"
+        collected.extend(body["events"])
+        after = body["last_seq"]
+        if not body["has_more"]:
+            break
+    ids = [event["event_id"] for event in collected]
+    assert ids == [event["event_id"] for event in full]
+    assert len(set(ids)) == len(ids)
+
+    for bad in (1023, 16 * 1024 * 1024 + 1):
+        assert (
+            ctl.get(
+                "/sync/events", params={"max_bytes": bad}, headers=AUTH
+            ).status_code
+            == 400
+        )
+
+
+# ---------------------------------------------------------------------------
+# Phase 3 rev3 — per-event outcomes and UTF-8 byte budgets
+# ---------------------------------------------------------------------------
+
+
+def test_sync_apply_returns_per_event_outcomes_isolated_from_deferred_orphans(
+    tmp_path: Path,
+) -> None:
+    """A deferred orphan the caller never submitted must not decide its outcome.
+
+    The batch counters are global: an unrelated row already waiting in
+    ``sync_deferred_events`` makes ``deferred`` non-zero for *every* request. A
+    peer that keyed off the counters would index a frame the engine actually
+    skipped, so a hard-deleted event could be resurrected and re-broadcast.
+    """
+    from backend.sync_fold import generate_uuid7, hlc_tick
+
+    settings = _live_vault(tmp_path, "vault-outcomes")
+    _emit_synthetic_members(settings, 3)
+    ctl = _control(settings)
+
+    pulled = _pull_all(ctl, limit=100)
+    assert len(pulled) == 3
+    duplicate = pulled[0]
+
+    orphan_id = "synthetic-deferred-orphan-0001"
+    fresh_hlc = ""
+    conn = get_connection(settings.db_path)
+    try:
+        # An orphan waiting on a parent that never arrives — planted directly so
+        # it is in the queue before this request is made.
+        conn.execute(
+            "INSERT INTO sync_deferred_events"
+            "(event_id, hlc, kind, origin_device, payload, created_at, reason)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                orphan_id,
+                duplicate["hlc"],
+                "entity.upsert",
+                "synthetic-remote-device",
+                json.dumps(
+                    {
+                        "table": "documents",
+                        "sync_uid": generate_uuid7(),
+                        "fields": {"title": "SYNTHETIC_ORPHAN_DOCUMENT"},
+                        "refs": {"member_id": generate_uuid7()},
+                    }
+                ),
+                NOW,
+                "missing parent",
+            ),
+        )
+        fresh_hlc = hlc_tick(conn)
+        conn.commit()
+    finally:
+        conn.close()
+
+    body = _apply(ctl, [duplicate])
+    # The submitted event was already in the log, so *its* outcome is "skipped"
+    # even though the global deferred count is 1 because of the orphan.
+    assert body["outcomes"] == {duplicate["event_id"]: "skipped"}
+    assert orphan_id not in body["outcomes"]
+    assert body["skipped"] == 1
+    assert body["applied"] == 0
+    assert body["deferred"] == 1
+
+    # A brand-new event still reports its own "applied" outcome.
+    fresh = {
+        "event_id": "synthetic-outcome-fresh-0001",
+        "hlc": fresh_hlc,
+        "kind": "entity.upsert",
+        "origin_device": "synthetic-remote-device",
+        "payload": {
+            "table": "members",
+            "sync_uid": generate_uuid7(),
+            "fields": {
+                "name": "Synthetic Remote Member",
+                "created_at": NOW,
+                "updated_at": NOW,
+            },
+            "refs": {},
+        },
+        "created_at": NOW,
+    }
+    body = _apply(ctl, [fresh])
+    assert body["outcomes"] == {fresh["event_id"]: "applied"}
+    assert body["applied"] == 1
+    assert orphan_id not in body["outcomes"]
+
+    # A malformed event the caller named is reported as "rejected" under its id.
+    bad = {"event_id": "synthetic-outcome-bad-0001", "hlc": "not-a-canonical-hlc"}
+    body = _apply(ctl, [bad])
+    assert body["outcomes"] == {"synthetic-outcome-bad-0001": "rejected"}
+    assert body["rejected"] == 1
+
+
+def test_sync_events_max_bytes_counts_utf8_bytes_for_multibyte_text(
+    tmp_path: Path,
+) -> None:
+    """``max_bytes`` is a wire budget: it must count UTF-8 bytes, not characters."""
+    settings = _live_vault(tmp_path, "vault-utf8-bytes")
+    conn = get_connection(settings.db_path)
+    try:
+        for index in range(6):
+            member_id = f"synthetic-member-utf8-{index:04d}"
+            conn.execute(
+                "INSERT INTO members (id, name, created_at, updated_at) VALUES (?, ?, ?, ?)",
+                (
+                    member_id,
+                    "सिंथेटिक सदस्य " + ("क" * 150),
+                    NOW,
+                    NOW,
+                ),
+            )
+            emit_local_upsert(conn, "members", member_id)
+        conn.commit()
+    finally:
+        conn.close()
+
+    ctl = _control(settings)
+    full = _pull_all(ctl, limit=500)
+    assert len(full) == 6
+
+    def _serialized(event: dict) -> str:
+        return json.dumps(event, ensure_ascii=False, separators=(",", ":"))
+
+    byte_costs = [len(_serialized(event).encode("utf-8")) + 1 for event in full]
+    char_costs = [len(_serialized(event)) + 1 for event in full]
+    # The rows really are multibyte: bytes strictly exceed characters.
+    assert all(b > c for b, c in zip(byte_costs, char_costs))
+
+    def _rows_that_fit(costs: list[int], budget: int) -> int:
+        rows = 0
+        total = 0
+        for cost in costs:
+            if rows and total + cost > budget:
+                break
+            total += cost
+            rows += 1
+        return rows
+
+    budget = 2048
+    assert _rows_that_fit(byte_costs, budget) < _rows_that_fit(char_costs, budget)
+
+    page = _ok(
+        ctl.get(
+            "/sync/events",
+            params={"after_seq": 0, "limit": 500, "max_bytes": budget},
+            headers=AUTH,
+        )
+    )
+    assert len(page["events"]) == _rows_that_fit(byte_costs, budget)
+    assert page["has_more"] is True
+
+    # Paging with the byte budget still walks the whole log exactly once.
+    collected: list[dict] = []
+    after = 0
+    for _ in range(50):
+        body = _ok(
+            ctl.get(
+                "/sync/events",
+                params={"after_seq": after, "limit": 500, "max_bytes": budget},
+                headers=AUTH,
+            )
+        )
+        assert body["events"], "a budgeted page must always make progress"
+        collected.extend(body["events"])
+        after = body["last_seq"]
+        if not body["has_more"]:
+            break
+    assert [event["event_id"] for event in collected] == [
+        event["event_id"] for event in full
+    ]
