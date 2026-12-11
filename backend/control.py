@@ -7,12 +7,17 @@ the caller itself requested.
 """
 from __future__ import annotations
 
+import asyncio
 import hmac
+import sqlite3
 import time
 from collections.abc import Callable
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from fastapi import Depends, FastAPI, HTTPException, Request
+
+from .backup import create_online_snapshot, delete_snapshot, validate_snapshot_id
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from .main import EngineRuntime
@@ -78,6 +83,10 @@ def create_control_app(
             raise HTTPException(status_code=401, detail="control authentication required")
 
     control_auth = Depends(require_control_token)
+    # Serialises concurrent UDS snapshot create/delete operations against the same
+    # engine: two online backups (or a backup and a delete) would otherwise race
+    # over the same staging root. The startup sweep is not guarded by this lock.
+    snapshot_lock = asyncio.Lock()
 
     @app.get("/control/health", dependencies=[control_auth])
     async def control_health() -> dict:
@@ -110,5 +119,39 @@ def create_control_app(
         if shutdown_callback is not None:
             shutdown_callback()
         return {"status": "shutting_down"}
+
+    @app.post("/control/snapshot", dependencies=[control_auth])
+    async def control_snapshot() -> dict:
+        """Stage an online snapshot of the live vault (DB + file manifest)."""
+        settings = runtime.settings
+        async with snapshot_lock:
+            try:
+                return await asyncio.to_thread(
+                    create_online_snapshot, Path(settings.data_dir), settings.db_path
+                )
+            except (RuntimeError, OSError, sqlite3.Error):
+                # Never echo the underlying message: it can name vault paths.
+                raise HTTPException(status_code=500, detail="snapshot failed") from None
+
+    @app.delete("/control/snapshot/{snapshot_id:path}", dependencies=[control_auth])
+    async def control_snapshot_delete(snapshot_id: str) -> dict:
+        try:
+            validate_snapshot_id(snapshot_id)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="invalid snapshot id") from None
+        settings = runtime.settings
+        async with snapshot_lock:
+            try:
+                deleted = await asyncio.to_thread(
+                    delete_snapshot, Path(settings.data_dir), snapshot_id
+                )
+            except (RuntimeError, OSError):
+                # Never echo the underlying message: it can name vault paths.
+                raise HTTPException(
+                    status_code=500, detail="snapshot delete failed"
+                ) from None
+        if not deleted:
+            raise HTTPException(status_code=404, detail="snapshot not found")
+        return {"deleted": True, "snapshot_id": snapshot_id}
 
     return app
