@@ -16,7 +16,8 @@ point it at the main project's venv or data dir.
 | [`logos-component-mapping.md`](logos-component-mapping.md) | Current → target component map |
 | [`logos-reference-apps.md`](logos-reference-apps.md) | Survey of official + vpavlin + xAlisher Basecamp apps (source-level) |
 | [`peer-review-neon-2026-12-10.md`](peer-review-neon-2026-12-10.md) | Accepted peer review (blockers B1–B4, majors M1–M8) |
-| [`PROGRESS-2026-12-11.md`](PROGRESS-2026-12-11.md) | Detailed Phase 0–3 completion summary, commit stack, invariants, and next-session handoff |
+| [`PROGRESS-2026-12-11.md`](PROGRESS-2026-12-11.md) | Detailed Phase 0–4 completion summary, commit stack, invariants, and next-session handoff |
+| [`phase4-gate-review.md`](phase4-gate-review.md) | Evidence-backed 10-point Phase-4 Gate Review & verdict (HOLD Phase 5 QML; ship Logos-native + Browser UI) |
 
 ## Decisions so far
 
@@ -73,7 +74,11 @@ orchestrator and reviewer.
         - `src/sync_store.{hpp,cpp}`: PHI-free disk-persisted `SealedEventStore` (`0700`/`0600` `<sha256(event_id)>.kds1` + `state.bin` v2 with crash-safe persisted `purged_event_ids_` suppression) + 128-bit XOR RBSR range fingerprinting.
         - `src/sync_engine.{hpp,cpp}` + `src/json_min.hpp`: `MessagingTransport`, `InMemoryMessagingBus`, `SyncEngine` with 150 KiB Delivery budget + >96 KiB padded Storage pointer offload + 7 MiB aligned cap, real wire-protocol `KDR1` RBSR (`initiateCatchup` with signed `(session_id, timestamp_ms, seq)`, 60 s skew check, 4096-entry FIFO replay cache, per-signer reply rate limiter), strict duplicate-key JSON rejection, exact pre-reserved plaintext wiping, atomic `rotateActiveEpoch`, and IDs-only hard-delete compaction.
         - `tests/test_sync_core.cpp` + `tests/test_sync_engine.cpp`: **33/33 ctests** passing in both RelWithDebInfo `-Werror` and ASan+UBSan `-fno-sanitize-recover=all` (including 3-real-engine offline-edit/reconnect/convergence, post-rotation `KDP2` joiner, revoked-peer epoch-1 forgery refusal, stale-peer hard-delete suppression, `KDR1` replay/rate-limit, 180 KiB Storage offload, and full wire/Storage/index no-plaintext-egress byte scan).
-- [ ] **Phase 4 (Gate review & Basecamp packaging):** build `kindesk_ui` (`ui_qml` status screen) + `kindesk_ui_backend` + `flake.nix`/`.lgx` + live `storage_module` / `loam_core` adapters, verify on Linux & macOS Basecamp, then run the 10-point Phase-4 Gate before deciding on Phase-5 QML.
+- [x] **Phase 4 (Gate review & Basecamp packaging)** (approved by Claude Opus 5.5):
+      - `HouseholdController` (core-enforced PBKDF2+HKDF session auth, lockout, idle auto-lock, encrypted `keyring_state.kdl1`, never-persisted `HouseholdRootKey`, `KDP2` pairing, epoch rotation, epoch-isolated backup/recovery) and adapter seams (`CallbackStorageAdapter`, `CallbackMessagingTransport`, `SharedDirMessagingTransport`) in `logos/kindesk_core/` (**39/39 ctests** RelWithDebInfo + ASan/UBSan `-Werror`).
+      - Basecamp `kindesk_core`, stateless `kindesk_ui_backend`, `kindesk_ui/Main.qml`, 3-target `flake.nix` (`x86_64-linux`, `aarch64-linux`, `aarch64-darwin`), and `install-linux.sh` in `logos/basecamp/`.
+      - PHI-free `logos` status block in `backend/routers/system.py` + `SettingsModal.tsx`, deterministic `COALESCE(sync_uid, id)` tie-breakers in `backend/agent.py`, `tests/test_logos_phase4.py` (**473 passed, 0 skipped**), and live two-engine `scripts/run_phase4_gate_suite.py` (5/5 PASS).
+      - **Gate verdict ([`phase4-gate-review.md`](phase4-gate-review.md)):** 8/10 PASS, 2 HOLD (Gate #5 Basecamp/Logos stability, Gate #9 DICOM WL/WW latency + Print Brief PDF gap) → **HOLD Phase 5 QML; ship Logos-native KinDesk with the Browser UI**.
 
 ## Open decisions (owner)
 

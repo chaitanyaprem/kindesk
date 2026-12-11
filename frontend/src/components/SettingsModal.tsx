@@ -246,6 +246,36 @@ export function SettingsModal({ onClose, onDataChanged }: Props) {
           </div>
         </section>
 
+        {/* ------------------------------------------ Logos Sync Engine */}
+        {status?.logos?.logos_mode && (
+          <section className="mt-6">
+            <SectionTitle>Logos Sync Engine</SectionTitle>
+            <div className="mt-2 rounded-xl border border-line p-3.5 text-sm">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="kd-badge kd-badge-ok">Logos mode</span>
+                {status.logos.uds_enabled && (
+                  <span className="kd-badge kd-badge-ok">UDS control</span>
+                )}
+              </div>
+              <div className="mt-2.5 grid grid-cols-2 gap-2 text-xs text-ink2">
+                <p>
+                  Events: <strong>{status.logos.sync_events_count}</strong>{' '}
+                  <span className="font-mono">(seq {status.logos.latest_sync_seq})</span>
+                </p>
+                <p>
+                  Deferred: <strong>{status.logos.deferred_events_count}</strong>
+                </p>
+                <p>
+                  Tombstones: <strong>{status.logos.tombstones_count}</strong>
+                </p>
+                <p>
+                  Blobs: <strong>{status.logos.blob_refs_count}</strong>
+                </p>
+              </div>
+            </div>
+          </section>
+        )}
+
         {/* ------------------------------------------ Sample Demo Family */}
         <section className="mt-6">
           <SectionTitle>Sample Demo Family</SectionTitle>

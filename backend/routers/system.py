@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, Request
@@ -20,6 +21,21 @@ def _mode_str(path: Path) -> str | None:
         return None
 
 
+def _safe_count(conn, sql: str) -> int:
+    """Run a COUNT/MAX query, returning ``0`` when a legacy vault lacks the table.
+
+    ``init_db`` creates every Logos table, so this only ever guards a vault opened
+    before the schema landed. The query text is a module constant — never input.
+    """
+    try:
+        row = conn.execute(sql).fetchone()
+    except sqlite3.Error:
+        return 0
+    if row is None or row[0] is None:
+        return 0
+    return int(row[0])
+
+
 @router.get("/api/health")
 def health() -> dict:
     return {"status": "ok"}
@@ -35,6 +51,14 @@ async def system_status(request: Request) -> dict:
     try:
         member_count = conn.execute("SELECT COUNT(*) FROM members").fetchone()[0]
         document_count = conn.execute("SELECT COUNT(*) FROM documents").fetchone()[0]
+        # PHI-free Logos sync counters — counts and a sequence number only.
+        sync_events_count = _safe_count(conn, "SELECT COUNT(*) FROM sync_events")
+        latest_sync_seq = _safe_count(conn, "SELECT COALESCE(MAX(seq), 0) FROM sync_events")
+        deferred_events_count = _safe_count(
+            conn, "SELECT COUNT(*) FROM sync_deferred_events"
+        )
+        tombstones_count = _safe_count(conn, "SELECT COUNT(*) FROM sync_tombstones")
+        blob_refs_count = _safe_count(conn, "SELECT COUNT(*) FROM blob_refs")
     finally:
         conn.close()
 
@@ -77,6 +101,16 @@ async def system_status(request: Request) -> dict:
             "authenticated": is_authenticated(request, settings),
         },
         "llm": llm,
+        # Never includes uds_path, control_token, auth_passphrase or any PHI.
+        "logos": {
+            "logos_mode": bool(settings.logos_mode),
+            "uds_enabled": bool(settings.uds_path),
+            "sync_events_count": sync_events_count,
+            "latest_sync_seq": latest_sync_seq,
+            "deferred_events_count": deferred_events_count,
+            "tombstones_count": tombstones_count,
+            "blob_refs_count": blob_refs_count,
+        },
     }
 
 
