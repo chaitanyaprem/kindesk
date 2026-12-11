@@ -253,6 +253,9 @@ public:
     const EpochKey* find(std::uint32_t epoch) const;
     /// The highest epoch held, or 0 when the keyring is empty.
     std::uint32_t latestEpoch() const;
+    /// Every epoch this device holds, ascending. Lets a caller enumerate the
+    /// keyring (for a full-keyring joiner invite) without copying key material.
+    std::vector<std::uint32_t> epochs() const;
     std::size_t size() const { return keys_.size(); }
     /// Wipes and drops every key.
     void clear();

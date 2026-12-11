@@ -102,6 +102,32 @@ public:
     /// characters; anything else is refused before a request is built.
     bool deleteSnapshot(const std::string& snapshot_id, std::string& error_out) const;
 
+    /// Host/internal helper: pulls one page of the engine's event log
+    /// (`GET /sync/events?after_seq=&limit=`) and returns the raw JSON.
+    ///
+    /// Like `requestSnapshotJson()`, `mu_` is held only long enough to copy the
+    /// socket path and the control token, so `stop()` and `isRunning()` are
+    /// never blocked by a long catch-up round trip. Deliberately absent from
+    /// the universal Logos interface: the document is vault metadata.
+    bool pullSyncEventsJson(std::int64_t after_seq, int limit, std::string& json_out,
+                            std::string& error_out) const;
+
+    /// Host/internal helper: pulls one page of *event ids only*
+    /// (`GET /sync/event-ids?after_seq=&limit=`). Lock-free, like
+    /// `pullSyncEventsJson()`, and small enough that a compaction pass can page
+    /// the whole log without ever approaching the response cap.
+    bool pullSyncEventIdsJson(std::int64_t after_seq, int limit, std::string& json_out,
+                              std::string& error_out) const;
+
+    /// Host/internal helper: hands sealed events to the engine to fold
+    /// (`POST /sync/apply`) and returns its raw JSON response.
+    bool applySyncEventsJson(const std::string& body_json, std::string& response_out,
+                             std::string& error_out) const;
+
+    /// Host/internal helper: asks the engine to emit the genesis snapshot
+    /// (`POST /sync/genesis`) — one event per pre-existing row.
+    bool triggerSyncGenesis(std::string& response_out, std::string& error_out) const;
+
     /// `uds_path`, or `<data_dir>/run/control.sock` when unset.
     std::string resolvedUdsPath() const;
 

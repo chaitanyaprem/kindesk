@@ -41,6 +41,16 @@ from ..ingestion import (
     _MIME_EXT,
 )
 from ..normalizer import compute_visual_bar, get_entry, normalize_biomarker, parse_indian_date
+from ..sync_fold import (
+    collect_descendant_sync_uids,
+    emit_local_hard_delete,
+    emit_local_link_upsert,
+    emit_local_patch,
+    is_demo_entity,
+    is_safe_local_id,
+    is_valid_file_uuid,
+    resolve_vault_member_relpath,
+)
 
 router = APIRouter(tags=["documents"], dependencies=[Depends(require_auth)])
 
@@ -86,6 +96,21 @@ def _job_for(conn, doc_id: str) -> dict | None:
         (doc_id,),
     ).fetchone()
     return dict(row) if row else None
+
+
+def _page_has_image(data_dir, member_id: str, relpath: object) -> bool:
+    """True only for a page image that resolves inside this member's directory.
+
+    The stored relpath is never trusted: an absolute path, a traversal, or a
+    symlink pointing outside the vault all answer ``False`` (B1 / B5).
+    """
+    if not relpath:
+        return False
+    try:
+        path = resolve_vault_member_relpath(Path(data_dir), member_id, relpath)
+    except ValueError:
+        return False
+    return path.is_file()
 
 
 # --- P5 clinical episodes / scenarios --------------------------------------
@@ -406,11 +431,23 @@ async def upload_document(
         try:
             if wanted_scenarios:
                 _attach_to_owned_scenarios(conn, member_id, new_doc_id, wanted_scenarios)
+                for scenario_id in wanted_scenarios:
+                    owned = conn.execute(
+                        "SELECT 1 FROM scenarios WHERE id = ? AND member_id = ?",
+                        (scenario_id, member_id),
+                    ).fetchone()
+                    if owned is not None:
+                        emit_local_link_upsert(
+                            conn, "scenario_documents", scenario_id, new_doc_id
+                        )
             for condition_id in wanted_conditions:
                 conn.execute(
                     "INSERT OR IGNORE INTO condition_documents"
                     " (condition_id, document_id) VALUES (?, ?)",
                     (condition_id, new_doc_id),
+                )
+                emit_local_link_upsert(
+                    conn, "condition_documents", condition_id, new_doc_id
                 )
             conn.commit()
         finally:
@@ -596,8 +633,9 @@ def document_detail(member_id: str, doc_id: str, request: Request):
             {
                 "page_num": p["page_num"],
                 "image_relpath": p["image_relpath"],
-                "has_image": bool(p["image_relpath"])
-                and (Path(request.app.state.settings.data_dir) / p["image_relpath"]).is_file(),
+                "has_image": _page_has_image(
+                    request.app.state.settings.data_dir, member_id, p["image_relpath"]
+                ),
                 "text_length": len(p["extracted_text"] or ""),
             }
             for p in pages
@@ -698,6 +736,8 @@ def patch_document(member_id: str, doc_id: str, body: DocumentPatch, request: Re
             )
             # title / notes feed the full-text index — keep the mirror in step.
             sync_document_fts(conn, doc_id)
+            conn.commit()
+            emit_local_patch(conn, "documents", doc_id, updates)
             conn.commit()
 
         row = conn.execute(
@@ -828,32 +868,63 @@ def delete_document(member_id: str, doc_id: str, request: Request):
     try:
         _require_member(conn, member_id)
         document = _require_document(conn, member_id, doc_id)
+        # Capture the sync uids BEFORE the cascade drops the child rows.
+        doc_uid, descendants = collect_descendant_sync_uids(conn, "documents", doc_id)
+        is_demo = is_demo_entity(conn, "documents", document)
+        # M13: the row delete, the FTS clear and the log purge are ONE transaction.
+        conn.execute("PRAGMA secure_delete = ON;")
         # FK cascade removes document_pages, biomarkers, ingestion_jobs; the FTS
         # mirror has no FK, so it is cleared explicitly in the same transaction.
         delete_document_fts(conn, doc_id)
         conn.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
+        emit_local_hard_delete(
+            conn, "documents", doc_uid, descendants, is_demo=is_demo, commit=False
+        )
         conn.commit()
     finally:
         conn.close()
 
-    member_dir = (Path(settings.data_dir) / "files" / member_id).resolve()
     removed = 0
-    patterns = [f"{document['file_uuid']}.*", f"{doc_id}_p*"]
-    for pattern in patterns:
-        for path in member_dir.glob(pattern):
-            if path.is_file():
-                path.unlink(missing_ok=True)
-                removed += 1
-    dicom_study_dir = (member_dir / "dicom" / doc_id).resolve()
+    # B5: never glob with an unvalidated pattern or an unvalidated directory.
+    if is_safe_local_id(member_id) and is_safe_local_id(doc_id):
+        files_root = (Path(settings.data_dir) / "files").resolve()
+        member_dir = (files_root / member_id).resolve()
+        try:
+            member_dir.relative_to(files_root)
+        except ValueError:
+            member_dir = None
+        if member_dir is not None and member_dir.is_dir():
+            patterns = []
+            if is_valid_file_uuid(document["file_uuid"]):
+                patterns.append(f"{document['file_uuid']}.*")
+            patterns.append(f"{doc_id}_p*")
+            for pattern in patterns:
+                for path in member_dir.glob(pattern):
+                    try:
+                        resolved = path.resolve()
+                        resolved.relative_to(member_dir)
+                    except (ValueError, OSError):
+                        continue
+                    if resolved.is_file():
+                        resolved.unlink(missing_ok=True)
+                        removed += 1
+            dicom_study_dir = (member_dir / "dicom" / doc_id).resolve()
+            try:
+                dicom_study_dir.relative_to(member_dir)
+                if dicom_study_dir.is_dir():
+                    for p in dicom_study_dir.rglob("*"):
+                        if p.is_file():
+                            removed += 1
+                    shutil.rmtree(dicom_study_dir, ignore_errors=True)
+            except (ValueError, OSError):
+                pass
+
+    # Checkpoint only AFTER the purge has committed and the files are gone.
+    checkpoint = _db(request)
     try:
-        dicom_study_dir.relative_to(member_dir)
-        if dicom_study_dir.is_dir():
-            for p in dicom_study_dir.rglob("*"):
-                if p.is_file():
-                    removed += 1
-            shutil.rmtree(dicom_study_dir, ignore_errors=True)
-    except (ValueError, OSError):
-        pass
+        checkpoint.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+    finally:
+        checkpoint.close()
     return {"deleted": True, "id": doc_id, "files_removed": removed}
 
 
@@ -944,7 +1015,14 @@ def document_page(member_id: str, doc_id: str, page_num: int, request: Request):
         conn.close()
     if row is None or not row["image_relpath"]:
         raise HTTPException(status_code=404, detail="page not found")
-    path = Path(settings.data_dir) / row["image_relpath"]
+    # B1: the stored relpath is never trusted — resolve it strictly inside this
+    # member's vault directory (symlinks and traversal both 404).
+    try:
+        path = resolve_vault_member_relpath(
+            Path(settings.data_dir), member_id, row["image_relpath"]
+        )
+    except ValueError:
+        raise HTTPException(status_code=404, detail="page not found") from None
     if not path.is_file():
         raise HTTPException(status_code=404, detail="page image missing")
     return Response(content=path.read_bytes(), media_type="image/png")
@@ -1072,6 +1150,8 @@ def patch_biomarker(
             f"UPDATE biomarkers SET {set_clause} WHERE id = ? AND member_id = ?",
             (*updates.values(), biomarker_id, member_id),
         )
+        conn.commit()
+        emit_local_patch(conn, "biomarkers", biomarker_id, updates)
         conn.commit()
         updated = dict(
             conn.execute(

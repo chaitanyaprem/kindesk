@@ -5,6 +5,7 @@ import hashlib
 import json
 import re
 import sqlite3
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -13,6 +14,7 @@ from .vault import delete_member_files, harden_db_files
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS members (
+    sync_uid            TEXT,
     id                  TEXT PRIMARY KEY,
     name                TEXT NOT NULL,
     former_names_json   TEXT NOT NULL DEFAULT '[]',
@@ -31,6 +33,7 @@ CREATE TABLE IF NOT EXISTS members (
 );
 
 CREATE TABLE IF NOT EXISTS documents (
+    sync_uid            TEXT,
     id                      TEXT PRIMARY KEY,
     member_id               TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
     kind                    TEXT,
@@ -59,6 +62,7 @@ CREATE TABLE IF NOT EXISTS documents (
 );
 
 CREATE TABLE IF NOT EXISTS document_pages (
+    sync_uid            TEXT,
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     document_id     TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
     page_num        INTEGER NOT NULL,
@@ -67,6 +71,7 @@ CREATE TABLE IF NOT EXISTS document_pages (
 );
 
 CREATE TABLE IF NOT EXISTS biomarkers (
+    sync_uid            TEXT,
     id                  INTEGER PRIMARY KEY AUTOINCREMENT,
     document_id         TEXT REFERENCES documents(id) ON DELETE CASCADE,
     member_id           TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
@@ -119,6 +124,7 @@ CREATE TABLE IF NOT EXISTS chat_messages (
 );
 
 CREATE TABLE IF NOT EXISTS medications (
+    sync_uid            TEXT,
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     member_id       TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
     document_id     TEXT REFERENCES documents(id) ON DELETE SET NULL,
@@ -139,6 +145,7 @@ CREATE TABLE IF NOT EXISTS medications (
 );
 
 CREATE TABLE IF NOT EXISTS allergies (
+    sync_uid            TEXT,
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     member_id       TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
     document_id     TEXT REFERENCES documents(id) ON DELETE SET NULL,
@@ -153,6 +160,7 @@ CREATE TABLE IF NOT EXISTS allergies (
 );
 
 CREATE TABLE IF NOT EXISTS conditions (
+    sync_uid            TEXT,
     id                      INTEGER PRIMARY KEY AUTOINCREMENT,
     member_id               TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
     document_id             TEXT REFERENCES documents(id) ON DELETE SET NULL,
@@ -170,6 +178,7 @@ CREATE TABLE IF NOT EXISTS conditions (
 );
 
 CREATE TABLE IF NOT EXISTS vitals (
+    sync_uid            TEXT,
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     member_id       TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
     document_id     TEXT REFERENCES documents(id) ON DELETE SET NULL,
@@ -184,6 +193,7 @@ CREATE TABLE IF NOT EXISTS vitals (
 );
 
 CREATE TABLE IF NOT EXISTS immunizations (
+    sync_uid            TEXT,
     id               INTEGER PRIMARY KEY AUTOINCREMENT,
     member_id        TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
     document_id      TEXT REFERENCES documents(id) ON DELETE SET NULL,
@@ -204,6 +214,7 @@ CREATE TABLE IF NOT EXISTS immunizations (
 );
 
 CREATE TABLE IF NOT EXISTS scenarios (
+    sync_uid            TEXT,
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     member_id   TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
     condition_id INTEGER REFERENCES conditions(id) ON DELETE SET NULL,
@@ -230,6 +241,7 @@ CREATE TABLE IF NOT EXISTS condition_documents (
 );
 
 CREATE TABLE IF NOT EXISTS dicom_studies (
+    sync_uid            TEXT,
     document_id         TEXT PRIMARY KEY REFERENCES documents(id) ON DELETE CASCADE,
     member_id           TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
     study_uid           TEXT NOT NULL,
@@ -247,6 +259,7 @@ CREATE TABLE IF NOT EXISTS dicom_studies (
 );
 
 CREATE TABLE IF NOT EXISTS dicom_series (
+    sync_uid            TEXT,
     id                  TEXT PRIMARY KEY,
     document_id         TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
     member_id           TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
@@ -268,6 +281,7 @@ CREATE TABLE IF NOT EXISTS dicom_series (
 );
 
 CREATE TABLE IF NOT EXISTS dicom_instances (
+    sync_uid            TEXT,
     id                  TEXT PRIMARY KEY,
     series_id           TEXT NOT NULL REFERENCES dicom_series(id) ON DELETE CASCADE,
     document_id         TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
@@ -335,7 +349,115 @@ CREATE INDEX IF NOT EXISTS idx_dicom_series_document_id ON dicom_series(document
 CREATE INDEX IF NOT EXISTS idx_dicom_series_member_id ON dicom_series(member_id);
 CREATE INDEX IF NOT EXISTS idx_dicom_instances_series_id ON dicom_instances(series_id);
 CREATE INDEX IF NOT EXISTS idx_dicom_instances_document_id ON dicom_instances(document_id);
+
+-- Logos phase 2a: immutable sync_uid (UUIDv7) on every synced entity table.
+-- The unique indexes below reference a column a pre-phase-2 vault does not have,
+-- so init_db() widens legacy tables with ALTER TABLE *before* this script runs.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_members_sync_uid ON members(sync_uid);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_documents_sync_uid ON documents(sync_uid);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_document_pages_sync_uid ON document_pages(sync_uid);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_biomarkers_sync_uid ON biomarkers(sync_uid);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_medications_sync_uid ON medications(sync_uid);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_allergies_sync_uid ON allergies(sync_uid);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_conditions_sync_uid ON conditions(sync_uid);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_vitals_sync_uid ON vitals(sync_uid);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_immunizations_sync_uid ON immunizations(sync_uid);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_scenarios_sync_uid ON scenarios(sync_uid);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_dicom_studies_sync_uid ON dicom_studies(sync_uid);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_dicom_series_sync_uid ON dicom_series(sync_uid);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_dicom_instances_sync_uid ON dicom_instances(sync_uid);
+
+CREATE TABLE IF NOT EXISTS sync_meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sync_events (
+    seq            INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id       TEXT NOT NULL UNIQUE,
+    hlc            TEXT NOT NULL,
+    kind           TEXT NOT NULL,
+    origin_device  TEXT NOT NULL,
+    payload        TEXT NOT NULL,
+    created_at     TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sync_events_hlc ON sync_events(hlc, event_id);
+
+CREATE TABLE IF NOT EXISTS sync_field_clocks (
+    entity_table    TEXT NOT NULL,
+    entity_sync_uid TEXT NOT NULL,
+    field_name      TEXT NOT NULL,
+    hlc             TEXT NOT NULL,
+    event_id        TEXT NOT NULL,
+    PRIMARY KEY (entity_table, entity_sync_uid, field_name)
+);
+
+CREATE TABLE IF NOT EXISTS sync_tombstones (
+    entity_table    TEXT NOT NULL,
+    entity_sync_uid TEXT NOT NULL,
+    hlc             TEXT NOT NULL,
+    event_id        TEXT NOT NULL,
+    hard_deleted    INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (entity_table, entity_sync_uid)
+);
+
+CREATE TABLE IF NOT EXISTS sync_deferred_events (
+    event_id       TEXT PRIMARY KEY,
+    hlc            TEXT NOT NULL,
+    kind           TEXT NOT NULL,
+    origin_device  TEXT NOT NULL,
+    payload        TEXT NOT NULL,
+    created_at     TEXT NOT NULL,
+    reason         TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sync_deferred_hlc ON sync_deferred_events(hlc, event_id);
+
+CREATE TABLE IF NOT EXISTS sync_extraction_runs (
+    document_sync_uid  TEXT NOT NULL,
+    extraction_run_id  TEXT NOT NULL,
+    hlc                TEXT NOT NULL,
+    is_reextract       INTEGER NOT NULL DEFAULT 0,
+    is_winner          INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (document_sync_uid, extraction_run_id)
+);
+
+CREATE TABLE IF NOT EXISTS sync_extraction_rows (
+    document_sync_uid  TEXT NOT NULL,
+    extraction_run_id  TEXT NOT NULL,
+    entity_table       TEXT NOT NULL,
+    entity_sync_uid    TEXT NOT NULL,
+    PRIMARY KEY (document_sync_uid, extraction_run_id, entity_table, entity_sync_uid)
+);
+
+CREATE TABLE IF NOT EXISTS blob_refs (
+    blob_id      TEXT PRIMARY KEY,
+    storage_cid  TEXT,
+    relpath      TEXT,
+    size         INTEGER NOT NULL DEFAULT 0,
+    chunk_count  INTEGER NOT NULL DEFAULT 0,
+    created_at   TEXT NOT NULL,
+    updated_at   TEXT NOT NULL
+);
 """
+
+# The 13 entity tables that carry a sync_uid and take part in the event log.
+# ``ingestion_jobs`` / ``chat_messages`` stay local-only; the two join tables
+# have no surrogate id of their own and are synced as link events.
+SYNCED_ENTITY_TABLES = (
+    "members",
+    "documents",
+    "document_pages",
+    "biomarkers",
+    "medications",
+    "allergies",
+    "conditions",
+    "vitals",
+    "immunizations",
+    "scenarios",
+    "dicom_studies",
+    "dicom_series",
+    "dicom_instances",
+)
 
 # Closed vocabularies shared by the clinical router and the ingestion worker.
 ALLERGY_SEVERITIES = ("mild", "moderate", "severe", "unknown")
@@ -444,6 +566,14 @@ def init_db(db_path: Path) -> None:
                 " REFERENCES conditions(id) ON DELETE SET NULL;"
             )
             conn.commit()
+        # Logos phase 2a: every synced table gets an immutable sync_uid (UUIDv7)
+        # with a UNIQUE index. The index references a column a pre-phase-2 vault
+        # does not have, so the widening MUST happen before the schema script.
+        for table in SYNCED_ENTITY_TABLES:
+            columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+            if columns and "sync_uid" not in columns:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN sync_uid TEXT;")
+                conn.commit()
         conn.executescript(_SCHEMA)
         # Idempotent, non-destructive migration for databases created before
         # the biomarkers.method (assay method) column existed.
@@ -452,6 +582,12 @@ def init_db(db_path: Path) -> None:
             conn.execute("ALTER TABLE biomarkers ADD COLUMN method TEXT;")
         conn.commit()
         _migrate_legacy_clinical_lists(conn)
+        # Logos phase 2a: every existing row gets a UUIDv7 sync_uid and every
+        # vault a persistent device id. Both are idempotent and run on each boot.
+        from .sync_fold import backfill_sync_uids, ensure_device_id
+
+        backfill_sync_uids(conn)
+        ensure_device_id(conn)
         # Heal legacy/non-ISO report_date values and fill missing dates from
         # DICOM study_date / biomarker observed_on evidence.
         _backfill_document_dates(conn)
@@ -1168,20 +1304,49 @@ def update_member(
     return get_member(conn, member_id)
 
 
-def delete_member_with_cleanup(db_path: Path, data_dir: Path, member_id: str) -> bool:
-    """Cascade-delete member rows (FK ON), truncate the WAL, then remove member files."""
+def delete_member_with_cleanup(
+    db_path: Path,
+    data_dir: Path,
+    member_id: str,
+    *,
+    capture: Callable[[sqlite3.Connection], None] | None = None,
+    before_delete: Callable[[sqlite3.Connection], None] | None = None,
+) -> bool:
+    """Cascade-delete member rows (FK ON), then remove member files.
+
+    ``before_delete`` runs inside the SAME transaction, immediately BEFORE the
+    row delete: the caller uses it to read the sync uids the FK cascade is about
+    to remove, so there is no window in which a concurrent writer can change
+    what the purge covers. ``capture`` then runs after the delete in that same
+    transaction (M13) to emit the PHI-free ``hard_delete`` event and purge the
+    sync log, so a purge failure rolls the whole delete back instead of leaving
+    deleted PHI behind. ``secure_delete`` is forced on, and the WAL is
+    checkpointed only AFTER the purge has committed and the files are gone.
+    """
     conn = get_connection(db_path)
+    deleted = False
     try:
+        conn.execute("PRAGMA secure_delete = ON;")
+        if before_delete is not None:
+            before_delete(conn)
         # FTS mirror has no FK, so it must be cleaned explicitly — a deleted
         # member must leave zero searchable rows behind.
         delete_member_documents_fts(conn, member_id)
         cur = conn.execute("DELETE FROM members WHERE id = ?", (member_id,))
-        conn.commit()
         deleted = cur.rowcount > 0
-        if deleted:
-            conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+        if deleted and capture is not None:
+            capture(conn)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         conn.close()
     if deleted:
         delete_member_files(data_dir, member_id)
+        checkpoint = get_connection(db_path)
+        try:
+            checkpoint.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+        finally:
+            checkpoint.close()
     return deleted

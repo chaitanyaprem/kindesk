@@ -41,6 +41,9 @@ constexpr int kShutdownProbeTimeoutMs = 2000;
 // The timeout comes from `UdsControlClient::kSnapshotTimeoutMs` so both sides
 // agree on one value.
 constexpr std::size_t kSnapshotMaxResponseBytes = 16u << 20;  // 16 MiB
+// A catch-up page of sealed events is large; the cap comes from
+// `UdsControlClient::kSyncMaxResponseBytes` so both sides agree on one value.
+constexpr std::size_t kSyncMaxResponseBytes = 16u << 20;  // 16 MiB
 constexpr int kReapPollIntervalMs = 25;
 constexpr int kPrivateSocketGraceMs = 3000;
 constexpr const char* kPlaceholderPassphrase = "change-me-household-passphrase";
@@ -1232,6 +1235,148 @@ bool EngineSupervisor::deleteSnapshot(const std::string& snapshot_id,
                     std::to_string(response.status_code);
         return false;
     }
+    return true;
+}
+
+
+bool EngineSupervisor::pullSyncEventsJson(std::int64_t after_seq, int limit,
+                                          std::string& json_out, std::string& error_out) const {
+    json_out.clear();
+    error_out.clear();
+    // `mu_` is held only long enough to read the state the round trip needs, so
+    // `stop()` and `isRunning()` are never blocked by a slow catch-up.
+    std::string uds_path;
+    std::string token;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!isRunningLocked()) {
+            error_out = "engine is not running";
+            return false;
+        }
+        uds_path = resolvedUdsPathLocked();
+        token = control_token_;
+    }
+    const ScopedTokenWipe token_wipe(token);
+    UdsControlClient client(uds_path, token);
+    client.setTimeoutMs(UdsControlClient::kSyncTimeoutMs);
+    client.setMaxResponseBytes(kSyncMaxResponseBytes);
+    HttpResponse response = client.pullSyncEvents(after_seq, limit);
+    if (!response.error.empty()) {
+        error_out = "control sync pull failed: " + response.error;
+        wipeString(response.body);
+        return false;
+    }
+    if (response.status_code != 200) {
+        error_out = "control sync pull returned HTTP " + std::to_string(response.status_code);
+        wipeString(response.body);
+        return false;
+    }
+    json_out = std::move(response.body);
+    return true;
+}
+
+bool EngineSupervisor::pullSyncEventIdsJson(std::int64_t after_seq, int limit,
+                                            std::string& json_out,
+                                            std::string& error_out) const {
+    json_out.clear();
+    error_out.clear();
+    std::string uds_path;
+    std::string token;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!isRunningLocked()) {
+            error_out = "engine is not running";
+            return false;
+        }
+        uds_path = resolvedUdsPathLocked();
+        token = control_token_;
+    }
+    const ScopedTokenWipe token_wipe(token);
+    UdsControlClient client(uds_path, token);
+    client.setTimeoutMs(UdsControlClient::kSyncTimeoutMs);
+    client.setMaxResponseBytes(kSyncMaxResponseBytes);
+    HttpResponse response = client.pullSyncEventIds(after_seq, limit);
+    if (!response.error.empty()) {
+        error_out = "control sync event-id pull failed: " + response.error;
+        wipeString(response.body);
+        return false;
+    }
+    if (response.status_code != 200) {
+        error_out =
+            "control sync event-id pull returned HTTP " + std::to_string(response.status_code);
+        wipeString(response.body);
+        return false;
+    }
+    json_out = std::move(response.body);
+    return true;
+}
+
+bool EngineSupervisor::applySyncEventsJson(const std::string& body_json,
+                                           std::string& response_out,
+                                           std::string& error_out) const {
+    response_out.clear();
+    error_out.clear();
+    std::string uds_path;
+    std::string token;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!isRunningLocked()) {
+            error_out = "engine is not running";
+            return false;
+        }
+        uds_path = resolvedUdsPathLocked();
+        token = control_token_;
+    }
+    const ScopedTokenWipe token_wipe(token);
+    UdsControlClient client(uds_path, token);
+    client.setTimeoutMs(UdsControlClient::kSyncTimeoutMs);
+    client.setMaxResponseBytes(kSyncMaxResponseBytes);
+    HttpResponse response = client.applySyncEvents(body_json);
+    if (!response.error.empty()) {
+        error_out = "control sync apply failed: " + response.error;
+        wipeString(response.body);
+        return false;
+    }
+    if (response.status_code != 200) {
+        error_out = "control sync apply returned HTTP " + std::to_string(response.status_code);
+        wipeString(response.body);
+        return false;
+    }
+    response_out = std::move(response.body);
+    return true;
+}
+
+bool EngineSupervisor::triggerSyncGenesis(std::string& response_out,
+                                          std::string& error_out) const {
+    response_out.clear();
+    error_out.clear();
+    std::string uds_path;
+    std::string token;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!isRunningLocked()) {
+            error_out = "engine is not running";
+            return false;
+        }
+        uds_path = resolvedUdsPathLocked();
+        token = control_token_;
+    }
+    const ScopedTokenWipe token_wipe(token);
+    UdsControlClient client(uds_path, token);
+    client.setTimeoutMs(UdsControlClient::kSyncGenesisTimeoutMs);
+    client.setMaxResponseBytes(kSyncMaxResponseBytes);
+    HttpResponse response = client.triggerSyncGenesis();
+    if (!response.error.empty()) {
+        error_out = "control sync genesis failed: " + response.error;
+        wipeString(response.body);
+        return false;
+    }
+    if (response.status_code != 200) {
+        error_out = "control sync genesis returned HTTP " + std::to_string(response.status_code);
+        wipeString(response.body);
+        return false;
+    }
+    response_out = std::move(response.body);
     return true;
 }
 

@@ -839,6 +839,15 @@ std::uint32_t EpochKeyring::latestEpoch() const {
     return keys_.empty() ? 0 : keys_.rbegin()->first;
 }
 
+std::vector<std::uint32_t> EpochKeyring::epochs() const {
+    std::vector<std::uint32_t> out;
+    out.reserve(keys_.size());
+    for (const auto& entry : keys_) {
+        out.push_back(entry.first);
+    }
+    return out;
+}
+
 void EpochKeyring::clear() { keys_.clear(); }
 
 bool deriveTopicIdHex(const HouseholdRootKey& root, std::string& hex_out,
