@@ -104,6 +104,10 @@ bool randomBytes(std::uint8_t* out, std::size_t len, std::string* error_out);
 /// Lowercase hex rendering.
 std::string toHex(std::span<const std::uint8_t> data);
 
+/// Strict hex decode: accepts upper- and lowercase hex digits, requires an even
+/// length, and fails closed (leaving `out` empty) on any other character.
+bool fromHex(std::string_view hex, std::vector<std::uint8_t>& out);
+
 /// One-shot SHA-256.
 std::array<std::uint8_t, 32> sha256(std::span<const std::uint8_t> data);
 std::string sha256Hex(std::span<const std::uint8_t> data);
@@ -264,6 +268,34 @@ private:
     std::map<std::uint32_t, EpochKey> keys_;
 };
 
+// ------------------------------------------------ local passphrase auth ----
+
+/// Default PBKDF2-HMAC-SHA256 iteration count for the local passphrase KDF.
+constexpr std::uint32_t kDefaultPassphraseKdfIterations = 210000;
+/// Floor below which the local passphrase KDF is refused.
+constexpr std::uint32_t kMinPassphraseKdfIterations = 10000;
+/// Ceiling above which the local passphrase KDF is refused. An auth file (or a
+/// host configuration) can carry an arbitrary iteration count, so the count is
+/// capped: a hostile value can never turn one unlock into an unbounded CPU burn.
+constexpr std::uint32_t kMaxPassphraseKdfIterations = 10'000'000;
+
+/// Derives a local state wrap SubKey and a 32-byte auth verifier from
+/// `passphrase` and a 16+ byte random `salt` via PBKDF2-HMAC-SHA256 + HKDF-SHA256
+/// domain separation (`"kindesk:v1:local-state-wrap"` and
+/// `"kindesk:v1:local-auth-verifier"`).
+///
+/// Refuses an empty passphrase, a salt shorter than 16 bytes, or fewer than
+/// `kMinPassphraseKdfIterations` iterations. The intermediate PBKDF2 output is
+/// wiped on every exit path; on failure both outputs are wiped.
+///
+/// `wrap_key_out.epoch` is 1 and `wrap_key_out.key_id` is the first 8 bytes of
+/// `SHA-256("kindesk:v1:key-id:local-state-wrap:" || be32(1) || key)`, so the
+/// derived SubKey can be handed straight to `sealEnvelope` / `unsealEnvelope`.
+bool deriveLocalAuthAndWrapKeys(std::string_view passphrase,
+                                std::span<const std::uint8_t> salt, std::uint32_t iterations,
+                                SubKey& wrap_key_out, std::array<std::uint8_t, 32>& verifier_out,
+                                std::string* error_out);
+
 /// Opaque 64-hex-character messaging topic id (invariant 2: never derived from
 /// a name, a date or a title).
 bool deriveTopicIdHex(const HouseholdRootKey& root, std::string& hex_out,
@@ -282,6 +314,11 @@ enum class EnvelopeKind : std::uint8_t {
     /// A random `EpochKey` sealed for offline recovery under the
     /// `HouseholdRootKey`.
     EpochKeyRecovery = 4,
+    /// The local device state (device seeds, epoch keyring, trusted roster,
+    /// recovery-wrap CIDs) sealed under the passphrase-derived local wrap
+    /// SubKey. Never leaves the device: it is never uploaded to Storage and
+    /// never published to Messaging.
+    LocalKeyringState = 5,
 };
 
 struct EnvelopeHeader {

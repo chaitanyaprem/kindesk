@@ -37,6 +37,8 @@ add_library(kindesk_core_lib STATIC
   src/sync_engine.cpp
   src/storage_adapter.cpp
   src/backup_manager.cpp
+  src/logos_adapters.cpp
+  src/household_controller.cpp
   src/kindesk_core_module.cpp)
 target_include_directories(kindesk_core_lib PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(kindesk_core_lib PUBLIC Threads::Threads OpenSSL::Crypto)
@@ -166,5 +168,42 @@ if(KINDESK_ENABLE_E2E_TESTS)
            COMMAND test_sync_engine
                    test_apply_skipped_event_with_unrelated_deferred_orphan_does_not_store)
   set_tests_properties(test_apply_skipped_event_with_unrelated_deferred_orphan_does_not_store
+                       PROPERTIES TIMEOUT 600)
+endif()
+
+add_executable(test_phase4_gate tests/test_phase4_gate.cpp)
+target_link_libraries(test_phase4_gate PRIVATE kindesk_core_lib kindesk_strict_warnings)
+target_compile_definitions(test_phase4_gate PRIVATE
+  KINDESK_PYTHON_BIN="${KINDESK_PYTHON_BIN}"
+  KINDESK_REPO_ROOT="${KINDESK_REPO_ROOT}")
+
+add_test(NAME test_household_core_auth_lockout_and_encrypted_state
+         COMMAND test_phase4_gate test_household_core_auth_lockout_and_encrypted_state)
+set_tests_properties(test_household_core_auth_lockout_and_encrypted_state PROPERTIES TIMEOUT 120)
+
+add_test(NAME test_callback_adapters_fail_closed_on_tamper_and_oversize
+         COMMAND test_phase4_gate test_callback_adapters_fail_closed_on_tamper_and_oversize)
+set_tests_properties(test_callback_adapters_fail_closed_on_tamper_and_oversize
+                     PROPERTIES TIMEOUT 120)
+
+add_test(NAME test_rln_budget_100_events_benchmark
+         COMMAND test_phase4_gate test_rln_budget_100_events_benchmark)
+set_tests_properties(test_rln_budget_100_events_benchmark PROPERTIES TIMEOUT 180)
+
+add_test(NAME test_bad_invite_on_joined_device_preserves_state_and_unlock
+         COMMAND test_phase4_gate test_bad_invite_on_joined_device_preserves_state_and_unlock)
+set_tests_properties(test_bad_invite_on_joined_device_preserves_state_and_unlock
+                     PROPERTIES TIMEOUT 120)
+
+add_test(NAME test_idle_expiry_clears_keys_on_status_and_allows_reunlock
+         COMMAND test_phase4_gate test_idle_expiry_clears_keys_on_status_and_allows_reunlock)
+set_tests_properties(test_idle_expiry_clears_keys_on_status_and_allows_reunlock
+                     PROPERTIES TIMEOUT 120)
+
+if(KINDESK_ENABLE_E2E_TESTS)
+  add_test(NAME test_household_kdp2_pairing_rotation_and_recovery_restore_e2e
+           COMMAND test_phase4_gate
+                   test_household_kdp2_pairing_rotation_and_recovery_restore_e2e)
+  set_tests_properties(test_household_kdp2_pairing_rotation_and_recovery_restore_e2e
                        PROPERTIES TIMEOUT 600)
 endif()

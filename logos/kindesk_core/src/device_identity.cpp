@@ -553,6 +553,97 @@ bool DeviceIdentity::generate(DeviceIdentity& out, std::string* error_out) {
     return true;
 }
 
+bool DeviceIdentity::fromPrivateSeeds(std::span<const std::uint8_t> ed25519_seed,
+                                      std::span<const std::uint8_t> x25519_seed,
+                                      DeviceIdentity& out, std::string* error_out) {
+    // Any failure leaves `out` fully wiped: no caller can observe a half-adopted
+    // identity (a private seed without its public half, or the reverse).
+    const auto wipe_out = [&out]() {
+        out.ed25519_priv_.wipe();
+        out.x25519_priv_.wipe();
+        out.ed25519_pub_.fill(0);
+        out.x25519_pub_.fill(0);
+    };
+    wipe_out();
+
+    if (ed25519_seed.size() != kEd25519PrivateKeyBytes ||
+        x25519_seed.size() != kEd25519PrivateKeyBytes) {
+        return failWith(error_out, "device private seeds must be exactly 32 bytes");
+    }
+    static const std::array<std::uint8_t, kEd25519PrivateKeyBytes> kZeroSeed{};
+    const bool ed_zero =
+        CRYPTO_memcmp(ed25519_seed.data(), kZeroSeed.data(), kZeroSeed.size()) == 0;
+    const bool x_zero =
+        CRYPTO_memcmp(x25519_seed.data(), kZeroSeed.data(), kZeroSeed.size()) == 0;
+    if (ed_zero || x_zero) {
+        return failWith(error_out, "device private seeds must not be all zero");
+    }
+
+    const auto derive_public = [](int key_type, std::span<const std::uint8_t> seed,
+                                  std::array<std::uint8_t, 32>& public_out) -> bool {
+        PkeyPtr pkey(
+            EVP_PKEY_new_raw_private_key(key_type, nullptr, seed.data(), seed.size()),
+            &EVP_PKEY_free);
+        if (pkey == nullptr) {
+            return false;
+        }
+        std::size_t public_len = public_out.size();
+        return EVP_PKEY_get_raw_public_key(pkey.get(), public_out.data(), &public_len) == 1 &&
+               public_len == public_out.size();
+    };
+
+    std::array<std::uint8_t, 32> ed25519_pub{};
+    std::array<std::uint8_t, 32> x25519_pub{};
+    if (!derive_public(EVP_PKEY_ED25519, ed25519_seed, ed25519_pub) ||
+        !derive_public(EVP_PKEY_X25519, x25519_seed, x25519_pub)) {
+        wipe_out();
+        return failWith(error_out, "failed to derive a device public key from the seeds");
+    }
+
+    const bool ed_assigned = out.ed25519_priv_.assign(ed25519_seed);
+    const bool x_assigned = out.x25519_priv_.assign(x25519_seed);
+    if (!ed_assigned || !x_assigned) {
+        wipe_out();
+        return failWith(error_out, "device private seeds must be exactly 32 bytes");
+    }
+    out.ed25519_pub_ = ed25519_pub;
+    out.x25519_pub_ = x25519_pub;
+    return true;
+}
+
+bool DeviceIdentity::exportPrivateSeeds(SecretKey32& ed25519_seed_out,
+                                        SecretKey32& x25519_seed_out) const {
+    ed25519_seed_out.wipe();
+    x25519_seed_out.wipe();
+    static const std::array<std::uint8_t, 32> kZeroPublic{};
+    const bool ed_uninitialized =
+        CRYPTO_memcmp(ed25519_pub_.data(), kZeroPublic.data(), kZeroPublic.size()) == 0;
+    const bool x_uninitialized =
+        CRYPTO_memcmp(x25519_pub_.data(), kZeroPublic.data(), kZeroPublic.size()) == 0;
+    if (ed_uninitialized || x_uninitialized) {
+        ed25519_seed_out.wipe();
+        x25519_seed_out.wipe();
+        return false;
+    }
+    const bool ed_copied = ed25519_seed_out.assign(
+        std::span<const std::uint8_t>(ed25519_priv_.view().data(), SecretKey32::kSize));
+    const bool x_copied = x25519_seed_out.assign(
+        std::span<const std::uint8_t>(x25519_priv_.view().data(), SecretKey32::kSize));
+    if (!ed_copied || !x_copied) {
+        ed25519_seed_out.wipe();
+        x25519_seed_out.wipe();
+        return false;
+    }
+    return true;
+}
+
+void DeviceIdentity::clear() {
+    ed25519_priv_.wipe();
+    x25519_priv_.wipe();
+    ed25519_pub_.fill(0);
+    x25519_pub_.fill(0);
+}
+
 std::string DeviceIdentity::deviceIdHex() const {
     return deviceIdForPublicKey(ed25519_pub_);
 }
@@ -900,17 +991,22 @@ bool unsealKeyringInvite(const DeviceIdentity& recipient,
                          std::span<const std::uint8_t> invite, EpochKeyring& keyring_out,
                          std::string& topic_id_hex_out, TrustedPeerSet& roster_out,
                          std::string* error_out) {
-    topic_id_hex_out.clear();
     // A `KDP2` frame carries the whole household roster, so a device that
     // already has one must never adopt one from a sender it does not currently
     // trust: a revoked (or simply unknown) device could otherwise re-admit
     // itself, widen its own frozen allowlist with a forged digest and inject
     // sybil peers. A brand-new joiner (`roster_out` empty) has nothing to
     // protect and pins the inviter's key out of band (the QR code).
+    //
+    // `topic_id_hex_out` is deliberately NOT cleared before this gate: a
+    // refused call must leave the caller's topic id strictly untouched.
     if (roster_out.size() > 0 &&
         !roster_out.isCurrentlyActive(expected_sender_ed25519_pub)) {
         return failWith(error_out, "refusing keyring invite from a revoked or unknown sender");
     }
+    // `topic_id_hex_out` stays untouched until the final commit below: every
+    // parse and validation failure must leave the caller's topic id, keyring
+    // and roster exactly as they were.
     SecretBytes plaintext;
     std::uint32_t unused_epoch = 0;
     if (!openInviteFrame(recipient, expected_sender_ed25519_pub, kKeyringInviteShape, invite,
