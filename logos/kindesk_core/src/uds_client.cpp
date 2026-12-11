@@ -9,6 +9,7 @@
 #include <thread>
 #include <utility>
 
+#include <fcntl.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -531,13 +532,56 @@ bool connectWithDeadline(int fd, const sockaddr_un& addr, Clock::time_point dead
     }
 }
 
+/// `MSG_NOSIGNAL` is Linux-only. On Apple the socket is marked `SO_NOSIGPIPE`
+/// and `send()` is called with `flags = 0`, which is the same contract: a
+/// peer reset must not raise SIGPIPE in the Logos host.
+int sendFlagsForPlatform() {
+#if defined(__APPLE__)
+    return 0;
+#elif defined(MSG_NOSIGNAL)
+    return MSG_NOSIGNAL;
+#else
+    return 0;
+#endif
+}
+
+/// Non-blocking, close-on-exec `AF_UNIX` stream socket.
+///
+/// `SOCK_NONBLOCK` and `SOCK_CLOEXEC` are not visible to Apple Clang when the
+/// C++ standard library sets a strict feature-test macro, so Darwin uses
+/// `fcntl` after `socket()`.
+int openNonblockingUnixSocket(std::string* error_out) {
+#if defined(__APPLE__)
+    const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) {
+        *error_out = errnoText("socket(AF_UNIX)");
+        return -1;
+    }
+    if (::fcntl(fd, F_SETFD, FD_CLOEXEC) != 0) {
+        *error_out = errnoText("fcntl(FD_CLOEXEC)");
+        ::close(fd);
+        return -1;
+    }
+    const int status = ::fcntl(fd, F_GETFL);
+    if (status < 0 || ::fcntl(fd, F_SETFL, status | O_NONBLOCK) != 0) {
+        *error_out = errnoText("fcntl(O_NONBLOCK)");
+        ::close(fd);
+        return -1;
+    }
+    return fd;
+#else
+    const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        *error_out = errnoText("socket(AF_UNIX)");
+        return -1;
+    }
+    return fd;
+#endif
+}
+
 bool sendAllWithDeadline(int fd, const std::string& text, Clock::time_point deadline,
                          std::string* error_out) {
-#ifdef MSG_NOSIGNAL
-    const int send_flags = MSG_NOSIGNAL;
-#else
-    const int send_flags = 0;
-#endif
+    const int send_flags = sendFlagsForPlatform();
     std::size_t sent = 0;
     while (sent < text.size()) {
         const ssize_t n = ::send(fd, text.data() + sent, text.size() - sent, send_flags);
@@ -707,13 +751,20 @@ HttpResponse UdsControlClient::requestWith(const char* method, const std::string
     // can never stretch the exchange beyond timeout_ms.
     const Clock::time_point deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
 
-    const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    const int fd = openNonblockingUnixSocket(&response.error);
     if (fd < 0) {
-        response.error = errnoText("socket(AF_UNIX)");
         return response;
     }
     FdGuard guard(fd);
-#ifdef SO_NOSIGPIPE
+#if defined(__APPLE__)
+    // Apple has no MSG_NOSIGNAL. SO_NOSIGPIPE on the socket is what keeps
+    // send(..., flags=0) from killing the host with SIGPIPE.
+    const int one = 1;
+    if (::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)) != 0) {
+        response.error = errnoText("setsockopt(SO_NOSIGPIPE)");
+        return response;
+    }
+#elif defined(SO_NOSIGPIPE)
     const int one = 1;
     ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
