@@ -56,8 +56,9 @@ orchestrator and reviewer.
 - [x] **T2 docs v4:** folded the peer review (B1–B4, M1–M8, A–N) into the three docs. Reconciled phase
       numbers (0–6), QML scope (conditional full port), intents (none with PHI), backups (online backup +
       dedup chunked blobs), key custody (`kindesk_core` seals/opens at the UDS boundary), and `kindesk_cli` (dropped).
-- [ ] **T3 phase-0 spike** (after v4 is reviewed): `backend/launcher.py` (TCP 127.0.0.1 + UDS control app),
-      TrustedHostMiddleware + `Cache-Control: no-store`, then the C++ `kindesk_core` launcher module.
+- [x] **T3 phase-0 spike** (approved by Claude Opus 5.5):
+      - **T3a (Python launcher & hardening):** `backend/launcher.py` (dual-server TCP `127.0.0.1` + self-bound `0600` UDS control socket, vault `flock`, live-socket check, hardened parent-dir validation, `PR_SET_PDEATHSIG` + `getppid()` poll, bounded graceful shutdown + SSE wakeup), `backend/control.py` (`/control/health`, `/control/login-handoff` 15s TTL, `/control/shutdown`), `backend/auth.py` (`Cache-Control: no-store`, `SameOriginMutationMiddleware`, `HandoffTokenStore`), `backend/main.py` (`TrustedHostMiddleware`, fail-closed Logos checks, `/control*` 404 on TCP), `backend/config.py` (case-insensitive `.env` suppression), `tests/test_logos_phase0.py` (53 tests).
+      - **T3b (C++20 `kindesk_core`):** `logos/kindesk_core/` (`metadata.json`, `CMakeLists.txt` with `-Werror` + `-fPIC`, `EngineSupervisor`, `UdsControlClient`, `KinDeskCoreModule` + `LogosSdkAdapter`, 10 ctests including real-engine E2E, ASan/UBSan/TSan clean).
 
 ## Open decisions (owner)
 

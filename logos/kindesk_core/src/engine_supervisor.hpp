@@ -1,0 +1,133 @@
+// Phase-0 supervisor for the KinDesk Python engine (Linux/POSIX).
+//
+// The supervisor owns the engine process lifecycle and the private control
+// socket. It never reads or writes vault contents, never exposes a PHI-bearing
+// call, and never logs the passphrase, the control token, or a handoff URL.
+//
+// Threading: every mutable member is guarded by `mu_`, and each public method
+// takes it for its whole duration (the probe/shutdown round trips included), so
+// the module is safe to drive from several host threads even though
+// `metadata.json` declares `"concurrency": "single"`.
+//
+// Lifetime: `start()` MUST be called from a long-lived supervisor thread. On
+// Linux the child sets `prctl(PR_SET_PDEATHSIG, SIGTERM)`, which tracks the
+// *forking thread* — an engine started from a short-lived thread is killed the
+// moment that thread exits.
+#pragma once
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <mutex>
+#include <string>
+#include <utility>
+
+#include <sys/types.h>
+
+namespace kindesk {
+
+struct EngineConfig {
+    /// Absolute path to the interpreter that runs `-m backend.launcher`.
+    std::string python_executable;
+    /// Controlled working directory for the child (the KinDesk repo root).
+    std::string working_dir;
+    /// Vault root. Created (and forced) to mode 0700.
+    std::string data_dir;
+    /// Control socket path. Empty means `<data_dir>/run/control.sock`.
+    std::string uds_path;
+    std::uint16_t port = 8770;
+    /// Handed to the child through its environment only — never argv, never logged.
+    std::string auth_passphrase;
+    int startup_timeout_ms = 15000;
+    int shutdown_timeout_ms = 15000;
+};
+
+class EngineSupervisor {
+public:
+    /// Mirrors `backend.config.MIN_PASSPHRASE_LENGTH`.
+    static constexpr std::size_t kMinPassphraseLength = 8;
+    /// 32 CSPRNG bytes rendered as 64 lowercase hex characters.
+    static constexpr std::size_t kControlTokenBytes = 32;
+    /// Shortest accepted handoff token; `secrets.token_urlsafe(32)` yields 43.
+    static constexpr std::size_t kMinHandoffTokenLength = 16;
+
+    EngineSupervisor() = default;
+    explicit EngineSupervisor(EngineConfig config) : config_(std::move(config)) {}
+    ~EngineSupervisor();
+
+    EngineSupervisor(const EngineSupervisor&) = delete;
+    EngineSupervisor& operator=(const EngineSupervisor&) = delete;
+
+    /// Replaces the configuration. Refuses while an engine is running.
+    ///
+    /// Install-time, host-only operation: it is deliberately absent from the
+    /// universal Logos interface (see kindesk_core_module.hpp).
+    bool configure(const EngineConfig& config, std::string& error_out);
+    /// Snapshot of the current configuration.
+    EngineConfig config() const;
+
+    /// Spawns the engine and blocks until its control plane answers HTTP 200
+    /// with a body confirming `logos_mode` and the configured port.
+    ///
+    /// Must be called from a long-lived supervisor thread (see the file header).
+    bool start(std::string& error_out);
+
+    /// Graceful shutdown over UDS, then SIGTERM, then SIGKILL. Idempotent.
+    bool stop();
+
+    /// Reaps an exited child without blocking. A crash wipes the control token,
+    /// releases the single-instance lock, and records the exit status.
+    bool isRunning() const;
+    pid_t pid() const;
+
+    /// PHI-free, secret-free status document.
+    std::string statusJson() const;
+
+    /// Mints a one-time browser handoff URL over the control socket.
+    bool requestLoginHandoffUrl(std::string& url_out, std::string& error_out) const;
+
+    /// `uds_path`, or `<data_dir>/run/control.sock` when unset.
+    std::string resolvedUdsPath() const;
+
+    /// Pure validator for a handoff URL: only
+    /// `http://127.0.0.1:<port>/api/auth/handoff?token=<[A-Za-z0-9_-]{16,}>`
+    /// is accepted, so a compromised engine can never redirect the browser (and
+    /// its single-use token) off-box, to another port, or to another path.
+    static bool validateHandoffUrl(const std::string& url, std::uint16_t port);
+
+private:
+    // Every `*Locked` helper requires `mu_` to be held by the caller; none of
+    // them re-locks, so the public entry points can never deadlock on each other.
+    bool startLocked(std::string& error_out);
+    bool stopLocked();
+    bool isRunningLocked() const;
+    void finishStopLocked();
+    void unlinkSocketIfPresentLocked() const;
+    void releaseLockLocked() const;
+    void recordExitStatusLocked(int status) const;
+    void signalEngineLocked(int signal_number) const;
+    bool acquireLockLocked(std::string& error_out);
+    bool validateLocked(std::string& error_out) const;
+    bool reapUntilLocked(std::chrono::steady_clock::time_point deadline);
+    bool waitForPrivateSocketLocked(const std::string& path, int grace_ms, dev_t* dev_out,
+                                    ino_t* ino_out) const;
+    std::string resolvedUdsPathLocked() const;
+
+    EngineConfig config_;
+
+    mutable std::mutex mu_;
+    // `mutable` because a crash detected by the const `isRunning()` probe must
+    // still drop the secret; every access is guarded by `mu_`.
+    mutable std::string control_token_;  // in-memory only, never logged or persisted
+    mutable pid_t pid_ = -1;
+    mutable pid_t pgid_ = -1;
+    mutable bool owns_socket_ = false;
+    mutable dev_t socket_dev_ = 0;
+    mutable ino_t socket_ino_ = 0;
+    mutable int lock_fd_ = -1;
+    mutable bool last_exit_known_ = false;
+    mutable int last_exit_code_ = 0;
+    mutable int last_exit_signal_ = 0;
+};
+
+}  // namespace kindesk
