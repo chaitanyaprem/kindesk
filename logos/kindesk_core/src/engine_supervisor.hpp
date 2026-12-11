@@ -4,10 +4,13 @@
 // socket. It never reads or writes vault contents, never exposes a PHI-bearing
 // call, and never logs the passphrase, the control token, or a handoff URL.
 //
-// Threading: every mutable member is guarded by `mu_`, and each public method
-// takes it for its whole duration (the probe/shutdown round trips included), so
-// the module is safe to drive from several host threads even though
-// `metadata.json` declares `"concurrency": "single"`.
+// Threading: every mutable member is guarded by `mu_`. Public methods take it
+// for their whole duration (the probe/shutdown round trips included), except
+// `requestSnapshotJson()` and `deleteSnapshot()`, which hold it only long enough
+// to copy the socket path and the control token out — so `stop()` and
+// `isRunning()` are never blocked by a slow snapshot round trip. The module is
+// safe to drive from several host threads even though `metadata.json` declares
+// `"concurrency": "single"`.
 //
 // Lifetime: `start()` MUST be called from a long-lived supervisor thread. On
 // Linux the child sets `prctl(PR_SET_PDEATHSIG, SIGTERM)`, which tracks the
@@ -85,6 +88,19 @@ public:
 
     /// Mints a one-time browser handoff URL over the control socket.
     bool requestLoginHandoffUrl(std::string& url_out, std::string& error_out) const;
+
+    /// Host/internal helper: stages an online snapshot of the live vault and
+    /// returns the engine's raw snapshot JSON (snapshot id, database digest and
+    /// the vault-file manifest).
+    ///
+    /// Deliberately absent from the universal Logos interface: the document is
+    /// vault metadata, so it stays inside the core. The control token never
+    /// leaves this class.
+    bool requestSnapshotJson(std::string& json_out, std::string& error_out) const;
+
+    /// Deletes a staged snapshot. `snapshot_id` must be 32 lowercase hex
+    /// characters; anything else is refused before a request is built.
+    bool deleteSnapshot(const std::string& snapshot_id, std::string& error_out) const;
 
     /// `uds_path`, or `<data_dir>/run/control.sock` when unset.
     std::string resolvedUdsPath() const;

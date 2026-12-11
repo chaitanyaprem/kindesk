@@ -22,6 +22,7 @@ set(KINDESK_PYTHON_BIN "${KINDESK_REPO_ROOT}/.venv/bin/python" CACHE FILEPATH
     "Python interpreter used by the E2E supervisor test")
 
 find_package(Threads REQUIRED)
+find_package(OpenSSL REQUIRED)
 
 add_library(kindesk_strict_warnings INTERFACE)
 target_compile_options(kindesk_strict_warnings INTERFACE
@@ -30,9 +31,12 @@ target_compile_options(kindesk_strict_warnings INTERFACE
 add_library(kindesk_core_lib STATIC
   src/uds_client.cpp
   src/engine_supervisor.cpp
+  src/crypto.cpp
+  src/storage_adapter.cpp
+  src/backup_manager.cpp
   src/kindesk_core_module.cpp)
 target_include_directories(kindesk_core_lib PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
-target_link_libraries(kindesk_core_lib PUBLIC Threads::Threads)
+target_link_libraries(kindesk_core_lib PUBLIC Threads::Threads OpenSSL::Crypto)
 target_link_libraries(kindesk_core_lib PRIVATE kindesk_strict_warnings)
 # The static library is linked into Logos host shared objects.
 set_target_properties(kindesk_core_lib PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -83,4 +87,30 @@ if(KINDESK_ENABLE_E2E_TESTS)
   add_test(NAME test_real_engine_lifecycle_e2e
            COMMAND test_supervisor test_real_engine_lifecycle_e2e)
   set_tests_properties(test_real_engine_lifecycle_e2e PROPERTIES TIMEOUT 300)
+endif()
+
+add_executable(test_backup_restore tests/test_backup_restore.cpp)
+target_link_libraries(test_backup_restore PRIVATE kindesk_core_lib kindesk_strict_warnings)
+target_compile_definitions(test_backup_restore PRIVATE
+  KINDESK_PYTHON_BIN="${KINDESK_PYTHON_BIN}"
+  KINDESK_REPO_ROOT="${KINDESK_REPO_ROOT}")
+
+set(KINDESK_BACKUP_TESTS
+  test_crypto_key_hierarchy_and_recovery_phrase
+  test_aead_envelope_padding_and_tamper
+  test_backup_dedup_and_epoch_rotation
+  test_no_plaintext_egress_byte_scan
+  test_restore_is_atomic_when_a_chunk_is_corrupt
+  test_epoch_key_isolation_and_recovery
+  test_json_parser_rejects_malformed_documents)
+
+foreach(test_name IN LISTS KINDESK_BACKUP_TESTS)
+  add_test(NAME ${test_name} COMMAND test_backup_restore ${test_name})
+  set_tests_properties(${test_name} PROPERTIES TIMEOUT 180)
+endforeach()
+
+if(KINDESK_ENABLE_E2E_TESTS)
+  add_test(NAME test_real_engine_backup_wipe_restore_e2e
+           COMMAND test_backup_restore test_real_engine_backup_wipe_restore_e2e)
+  set_tests_properties(test_real_engine_backup_wipe_restore_e2e PROPERTIES TIMEOUT 600)
 endif()
