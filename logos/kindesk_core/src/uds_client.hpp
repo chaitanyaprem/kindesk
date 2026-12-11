@@ -13,6 +13,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 
 namespace kindesk {
@@ -45,6 +46,18 @@ public:
     static constexpr int kSnapshotTimeoutMs = 60000;
     static constexpr std::size_t kSnapshotMaxResponseBytes = 16u << 20;  // 16 MiB
 
+    /// A catch-up pulls a whole page of sealed events and an apply folds them
+    /// on the engine side, so both need far more headroom than a status probe.
+    static constexpr int kSyncTimeoutMs = 30000;
+    static constexpr std::size_t kSyncMaxResponseBytes = 16u << 20;  // 16 MiB
+    /// Genesis emits one event per existing row, so it is the slowest exchange
+    /// in the control plane.
+    static constexpr int kSyncGenesisTimeoutMs = 60000;
+    /// Mirrors the engine's own page bounds for `GET /sync/events`.
+    static constexpr int kSyncMaxPageLimit = 1000;
+    /// Mirrors the engine's own page bounds for `GET /sync/event-ids`.
+    static constexpr int kSyncMaxEventIdsLimit = 10000;
+
     UdsControlClient(std::string socket_path, std::string bearer_token);
     /// Wipes the in-memory bearer token.
     ~UdsControlClient();
@@ -66,6 +79,27 @@ public:
     HttpResponse post(const std::string& path);
     HttpResponse del(const std::string& path);
 
+    /// `POST <path>` with a JSON request body. The body is sent under the same
+    /// single `steady_clock` deadline as every other exchange, and the request
+    /// buffer (which carries the bearer token) is wiped on every exit path.
+    HttpResponse postJson(const std::string& path, const std::string& json_body);
+
+    /// `GET /sync/events?after_seq=<n>&limit=<m>`.
+    ///
+    /// `after_seq` and `limit` are validated before a request is built, so an
+    /// out-of-range cursor never reaches the engine.
+    HttpResponse pullSyncEvents(std::int64_t after_seq, int limit = 500);
+    /// `GET /sync/event-ids?after_seq=<n>&limit=<m>`.
+    ///
+    /// IDs only: a compaction pass needs nothing but the live event ids, and a
+    /// page of ids is orders of magnitude smaller than a page of payloads — so
+    /// it can never approach the 16 MiB response cap.
+    HttpResponse pullSyncEventIds(std::int64_t after_seq, int limit = 5000);
+    /// `POST /sync/apply` with a JSON body of sealed events to fold.
+    HttpResponse applySyncEvents(const std::string& json_body);
+    /// `POST /sync/genesis` — emits one event per pre-existing row.
+    HttpResponse triggerSyncGenesis();
+
     HttpResponse health();               // GET  /control/health
     HttpResponse requestLoginHandoff();  // POST /control/login-handoff
     HttpResponse shutdown();             // POST /control/shutdown
@@ -81,6 +115,9 @@ private:
     HttpResponse request(const char* method, const std::string& path);
     HttpResponse requestWith(const char* method, const std::string& path, int timeout_ms,
                              std::size_t max_response_bytes);
+    HttpResponse requestWithBody(const char* method, const std::string& path,
+                                 const std::string& body, bool json_content_type, int timeout_ms,
+                                 std::size_t max_response_bytes);
 
     std::string socket_path_;
     std::string bearer_token_;  // in-memory only, never logged or persisted

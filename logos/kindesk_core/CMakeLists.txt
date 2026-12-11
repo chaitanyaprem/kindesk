@@ -32,6 +32,9 @@ add_library(kindesk_core_lib STATIC
   src/uds_client.cpp
   src/engine_supervisor.cpp
   src/crypto.cpp
+  src/device_identity.cpp
+  src/sync_store.cpp
+  src/sync_engine.cpp
   src/storage_adapter.cpp
   src/backup_manager.cpp
   src/kindesk_core_module.cpp)
@@ -113,4 +116,55 @@ if(KINDESK_ENABLE_E2E_TESTS)
   add_test(NAME test_real_engine_backup_wipe_restore_e2e
            COMMAND test_backup_restore test_real_engine_backup_wipe_restore_e2e)
   set_tests_properties(test_real_engine_backup_wipe_restore_e2e PROPERTIES TIMEOUT 600)
+endif()
+
+add_executable(test_sync_core tests/test_sync_core.cpp)
+target_link_libraries(test_sync_core PRIVATE kindesk_core_lib kindesk_strict_warnings)
+
+set(KINDESK_SYNC_CORE_TESTS
+  test_device_identity_pairing_and_epoch_rotation
+  test_rbsr_reconciliation_and_rln_budget
+  test_json_duplicate_key_rejected
+  test_frozen_allowlist_rejects_forged_frames_from_revoked_peer
+  test_revoked_sender_keyring_invite_is_refused)
+
+foreach(test_name IN LISTS KINDESK_SYNC_CORE_TESTS)
+  add_test(NAME ${test_name} COMMAND test_sync_core ${test_name})
+  set_tests_properties(${test_name} PROPERTIES TIMEOUT 120)
+endforeach()
+
+add_executable(test_sync_engine tests/test_sync_engine.cpp)
+target_link_libraries(test_sync_engine PRIVATE kindesk_core_lib kindesk_strict_warnings)
+target_compile_definitions(test_sync_engine PRIVATE
+  KINDESK_PYTHON_BIN="${KINDESK_PYTHON_BIN}"
+  KINDESK_REPO_ROOT="${KINDESK_REPO_ROOT}")
+
+set(KINDESK_SYNC_ENGINE_TESTS
+  test_oversize_event_offloads_to_storage_under_150kb_budget
+  test_no_plaintext_egress_across_wire_storage_and_index
+  test_wire_rbsr_catchup_respects_150kb_and_zero_plaintext
+  test_post_rotation_joiner_catches_up_on_historical_and_new_epochs
+  test_revoked_peer_cannot_forge_new_epoch1_events_after_removal
+  test_kdr1_replay_cache_and_rate_limit_block_amplification
+  test_rotate_active_epoch_is_atomic_for_unknown_revokee)
+
+foreach(test_name IN LISTS KINDESK_SYNC_ENGINE_TESTS)
+  add_test(NAME ${test_name} COMMAND test_sync_engine ${test_name})
+  set_tests_properties(${test_name} PROPERTIES TIMEOUT 180)
+endforeach()
+
+if(KINDESK_ENABLE_E2E_TESTS)
+  add_test(NAME test_three_real_engines_offline_edit_reconnect_and_converge_e2e
+           COMMAND test_sync_engine test_three_real_engines_offline_edit_reconnect_and_converge_e2e)
+  set_tests_properties(test_three_real_engines_offline_edit_reconnect_and_converge_e2e
+                       PROPERTIES TIMEOUT 600)
+  add_test(NAME test_hard_delete_compaction_prevents_stale_peer_resurrection
+           COMMAND test_sync_engine test_hard_delete_compaction_prevents_stale_peer_resurrection)
+  set_tests_properties(test_hard_delete_compaction_prevents_stale_peer_resurrection
+                       PROPERTIES TIMEOUT 600)
+  add_test(NAME test_apply_skipped_event_with_unrelated_deferred_orphan_does_not_store
+           COMMAND test_sync_engine
+                   test_apply_skipped_event_with_unrelated_deferred_orphan_does_not_store)
+  set_tests_properties(test_apply_skipped_event_with_unrelated_deferred_orphan_does_not_store
+                       PROPERTIES TIMEOUT 600)
 endif()

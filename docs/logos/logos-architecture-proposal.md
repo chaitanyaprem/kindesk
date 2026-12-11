@@ -57,6 +57,10 @@ The full current → target table is in [`logos-component-mapping.md`](logos-com
 `kindesk_cli` is dropped — `logosctl` drives `kindesk_core` headless. `ai_gateway_core` and `chat_module`
 stay **out of v1**.
 
+Phase 3 implements the `loam-sync`-compatible RBSR + HLC protocol natively in C++20
+(`src/sync_store.{hpp,cpp}`, `src/sync_engine.{hpp,cpp}`) over a clean `MessagingTransport` seam ready for
+`loam_core` / `delivery_module`.
+
 ## 3. Data model
 
 ### 3.1 Global entity IDs (before phase 2)
@@ -244,6 +248,9 @@ Ingestion jobs, PDF passwords (RAM-only), LLM settings, UI prefs, drafts, and ma
   catches up from any family peer that is online.
 - Pairing: QR / invite link hands the household key to a new device, sealed to its key. Removing a device
   rotates the epoch (§4).
+- Phase 3 implements the `loam-sync`-compatible RBSR + HLC protocol natively in C++20
+  (`src/sync_store.{hpp,cpp}`, `src/sync_engine.{hpp,cpp}`) over a clean `MessagingTransport` seam ready for
+  `loam_core` / `delivery_module`.
 
 ## 8. Phases and the QML gate
 
