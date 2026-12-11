@@ -4,6 +4,7 @@
 #include <cerrno>
 #include <chrono>
 #include <climits>
+#include <cstdint>
 #include <cstring>
 #include <string>
 #include <thread>
@@ -678,6 +679,68 @@ HttpResponse UdsControlClient::request(const char* method, const std::string& pa
 
 HttpResponse UdsControlClient::requestWith(const char* method, const std::string& path,
                                            int timeout_ms, std::size_t max_response_bytes) {
+    return requestWithBody(method, path, std::string(), false, timeout_ms, max_response_bytes);
+}
+
+HttpResponse UdsControlClient::postJson(const std::string& path, const std::string& json_body) {
+    return requestWithBody("POST", path, json_body, true, timeout_ms_, max_response_bytes_);
+}
+
+HttpResponse UdsControlClient::pullSyncEvents(std::int64_t after_seq, int limit) {
+    HttpResponse response;
+    // Validated before the request is built, so an out-of-range cursor or page
+    // size never reaches the engine at all.
+    if (after_seq < 0) {
+        response.error = "sync cursor must not be negative";
+        return response;
+    }
+    if (limit < 1 || limit > kSyncMaxPageLimit) {
+        response.error = "sync page limit must be between 1 and " +
+                         std::to_string(kSyncMaxPageLimit);
+        return response;
+    }
+    // `max_bytes` is sent explicitly rather than relying on the engine default,
+    // so the page budget this client relies on is pinned in the request itself.
+    const std::string path = "/sync/events?after_seq=" + std::to_string(after_seq) +
+                             "&limit=" + std::to_string(limit) + "&max_bytes=8388608";
+    return requestWithBody("GET", path, std::string(), false,
+                           std::max(timeout_ms_, kSyncTimeoutMs),
+                           std::max(max_response_bytes_, kSyncMaxResponseBytes));
+}
+
+HttpResponse UdsControlClient::pullSyncEventIds(std::int64_t after_seq, int limit) {
+    HttpResponse response;
+    if (after_seq < 0) {
+        response.error = "sync cursor must not be negative";
+        return response;
+    }
+    if (limit < 1 || limit > kSyncMaxEventIdsLimit) {
+        response.error = "sync event-id page limit must be between 1 and " +
+                         std::to_string(kSyncMaxEventIdsLimit);
+        return response;
+    }
+    const std::string path = "/sync/event-ids?after_seq=" + std::to_string(after_seq) +
+                             "&limit=" + std::to_string(limit);
+    return requestWithBody("GET", path, std::string(), false,
+                           std::max(timeout_ms_, kSyncTimeoutMs),
+                           std::max(max_response_bytes_, kSyncMaxResponseBytes));
+}
+
+HttpResponse UdsControlClient::applySyncEvents(const std::string& json_body) {
+    return requestWithBody("POST", "/sync/apply", json_body, true,
+                           std::max(timeout_ms_, kSyncTimeoutMs),
+                           std::max(max_response_bytes_, kSyncMaxResponseBytes));
+}
+
+HttpResponse UdsControlClient::triggerSyncGenesis() {
+    return requestWithBody("POST", "/sync/genesis", std::string(), false,
+                           std::max(timeout_ms_, kSyncGenesisTimeoutMs),
+                           std::max(max_response_bytes_, kSyncMaxResponseBytes));
+}
+
+HttpResponse UdsControlClient::requestWithBody(const char* method, const std::string& path,
+                                               const std::string& body, bool json_content_type,
+                                               int timeout_ms, std::size_t max_response_bytes) {
     HttpResponse response;
 
     std::string error;
@@ -728,9 +791,10 @@ HttpResponse UdsControlClient::requestWith(const char* method, const std::string
         return response;
     }
 
-    const bool has_body = std::strcmp(method, "POST") == 0 || std::strcmp(method, "DELETE") == 0;
+    const bool has_body = !body.empty() || std::strcmp(method, "POST") == 0 ||
+                          std::strcmp(method, "DELETE") == 0;
     std::string request_text;
-    request_text.reserve(160 + path.size() + bearer_token_.size());
+    request_text.reserve(192 + path.size() + bearer_token_.size() + body.size());
     request_text += method;
     request_text += ' ';
     request_text += path;
@@ -738,9 +802,13 @@ HttpResponse UdsControlClient::requestWith(const char* method, const std::string
     request_text += bearer_token_;
     request_text += "\r\nConnection: close\r\n";
     if (has_body) {
-        request_text += "Content-Length: 0\r\n";
+        if (json_content_type) {
+            request_text += "Content-Type: application/json\r\n";
+        }
+        request_text += "Content-Length: " + std::to_string(body.size()) + "\r\n";
     }
     request_text += "\r\n";
+    request_text += body;
 
     const bool sent_ok = sendAllWithDeadline(fd, request_text, deadline, &response.error);
     wipeString(request_text);  // the request line carries the bearer token
