@@ -21,8 +21,13 @@ logos_module(
         vendor/kindesk_core/uds_client.cpp
         vendor/kindesk_core/engine_supervisor.cpp
         vendor/kindesk_core/crypto.cpp
+        vendor/kindesk_core/device_identity.cpp
         vendor/kindesk_core/storage_adapter.cpp
         vendor/kindesk_core/backup_manager.cpp
+        vendor/kindesk_core/sync_store.cpp
+        vendor/kindesk_core/sync_engine.cpp
+        vendor/kindesk_core/logos_adapters.cpp
+        vendor/kindesk_core/household_controller.cpp
         vendor/kindesk_core/kindesk_core_module.cpp
     FIND_PACKAGES
         OpenSSL

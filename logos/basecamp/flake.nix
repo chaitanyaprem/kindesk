@@ -1,5 +1,5 @@
 {
-  description = "KinDesk Phase 0 and Phase 1 modules for Logos Basecamp";
+  description = "KinDesk Phase 0-4 modules for Logos Basecamp";
 
   inputs = {
     logos-module-builder.url = "github:logos-co/logos-module-builder/9d3b7cc1f5a283d056e21c077bafb49f1b00e24f";
@@ -21,6 +21,8 @@
           mkdir -p vendor/kindesk_core
           cp -R ${kindesk-core-src}/src/. vendor/kindesk_core/
           test -f vendor/kindesk_core/kindesk_core_module.hpp
+          test -f vendor/kindesk_core/household_controller.hpp
+          test -f vendor/kindesk_core/sync_engine.hpp
           grep -q hostEngine vendor/kindesk_core/kindesk_core_module.hpp
         '';
       };
@@ -40,9 +42,9 @@
         };
       };
     in {
-      packages = lib.genAttrs [ "aarch64-darwin" ] (system: {
-        # Portable slices are variant darwin-arm64 and rewrite Qt/OpenSSL
-        # to @rpath / @loader_path. The .lgx attr is darwin-arm64-dev and
+      packages = lib.genAttrs [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ] (system: {
+        # Portable slices are variant <system> and rewrite Qt/OpenSSL
+        # to @rpath / @loader_path. The .lgx attr is <system>-dev and
         # the installed Basecamp build does not load it.
         kindesk_core = core.packages.${system}."lgx-portable";
         kindesk_ui_backend = backend.packages.${system}."lgx-portable";
