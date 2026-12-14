@@ -1,0 +1,90 @@
+# Build the KinDesk Logos Basecamp packages (kindesk_core, kindesk_ui_backend,
+# kindesk_ui) for every platform Basecamp ships for, so nobody has to install
+# Nix to try KinDesk.
+#
+# - A push to a logos/** branch that touches the modules builds all three
+#   platforms and uploads them as workflow artifacts.
+# - A kindesk-basecamp-v* tag also publishes them as a GitHub release with a
+#   SHA256SUMS file. logos/basecamp/install.sh installs from it:
+#     KINDESK_RELEASE=kindesk-basecamp-v0.2.0 logos/basecamp/install.sh
+name: Basecamp packages
+
+on:
+  push:
+    branches: ["logos/**"]
+    tags: ["kindesk-basecamp-v*"]
+    paths:
+      - "logos/basecamp/**"
+      - "logos/kindesk_core/**"
+      - ".github/workflows/basecamp-packages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build (${{ matrix.system }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-latest, system: x86_64-linux }
+          - { runner: ubuntu-24.04-arm, system: aarch64-linux }
+          - { runner: macos-14, system: aarch64-darwin }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            extra-substituters = https://cache.nix.logos.co/public
+            extra-trusted-public-keys = public:Z1wyVBEx8PHbXujYB52Mysv9Rd8rWIhyQ3bQyef9yy4=
+      - name: Build packages
+        shell: bash
+        working-directory: logos/basecamp
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          for module in kindesk_core kindesk_ui_backend kindesk_ui; do
+            echo "::group::$module"
+            nix build --print-build-logs --out-link "res-$module" ".#packages.${{ matrix.system }}.$module"
+            version="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$module/metadata.json")"
+            lgx="$(find -L "res-$module" -name '*.lgx' -print -quit)"
+            cp "$lgx" "$GITHUB_WORKSPACE/dist/$module-$version-${{ matrix.system }}.lgx"
+            echo "::endgroup::"
+          done
+          ls -la "$GITHUB_WORKSPACE/dist"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kindesk-basecamp-${{ matrix.system }}
+          path: dist/*.lgx
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/kindesk-basecamp-v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: kindesk-basecamp-*
+          path: dist
+          merge-multiple: true
+      - name: Publish release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum *.lgx > SHA256SUMS
+          cat SHA256SUMS
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --prerelease \
+            --title "KinDesk Basecamp packages $TAG" \
+            --notes "KinDesk modules for Logos Basecamp (macOS Apple Silicon, Linux x86_64, Linux arm64). Install with: KINDESK_RELEASE=$TAG logos/basecamp/install.sh" \
+            *.lgx SHA256SUMS
