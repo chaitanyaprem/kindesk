@@ -43,11 +43,13 @@ else
 fi
 MODULES="${KINDESK_MODULES_DIR:-$DATA/modules}"
 PLUGINS="${KINDESK_PLUGINS_DIR:-$DATA/plugins}"
-if [[ ! -d "$MODULES" || ! -d "$PLUGINS" ]]; then
+if [[ -z "${KINDESK_MODULES_DIR:-}${KINDESK_PLUGINS_DIR:-}" && ! -d "$DATA" ]]; then
   echo "Basecamp data directory not found at $DATA." >&2
   echo "Open Logos Basecamp once and quit it, or set KINDESK_MODULES_DIR and KINDESK_PLUGINS_DIR." >&2
   exit 1
 fi
+# A fresh Basecamp creates these only when it installs its first package.
+mkdir -p "$MODULES" "$PLUGINS"
 
 OUT="$(mktemp -d /tmp/kd-basecamp-lgx-XXXXXX)"
 trap 'rm -rf "$OUT"' EXIT
