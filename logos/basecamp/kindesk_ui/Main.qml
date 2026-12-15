@@ -96,12 +96,16 @@ Item {
     }
 
     function applyAuth(obj) {
+        var wasUnlocked = root.unlocked
         root.initialized = obj.initialized === true
         root.joined = obj.joined === true
         root.unlocked = obj.unlocked === true
         root.lockedOut = obj.locked_out === true
         root.failedAttempts = obj.failed_attempts === undefined ? 0 : obj.failed_attempts
-        if (!root.unlocked) {
+        // Drop secrets only when a session ends. This runs on every 2 s poll,
+        // and while the view is locked the passphrase field holds what the
+        // user is typing to unlock it.
+        if (!root.unlocked && (wasUnlocked || root.sessionToken.length > 0)) {
             root.dropSession()
         }
     }
