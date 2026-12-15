@@ -489,7 +489,7 @@ bool readChunkList(const JsonValue& object, std::string_view key,
     }
     out->clear();
     for (const JsonValue& item : value->items) {
-        if (item.type != JsonValue::Type::String || !isValidCid(item.text)) {
+        if (item.type != JsonValue::Type::String || !isValidStorageLocator(item.text)) {
             return false;
         }
         out->push_back(item.text);
@@ -652,7 +652,7 @@ std::string BackupManager::dedupKey(std::uint32_t epoch, const std::string& sha2
 bool BackupManager::loadDedupFromManifest(const std::string& manifest_cid,
                                           std::string& error_out) {
     error_out.clear();
-    if (!isValidCid(manifest_cid)) {
+    if (!isValidStorageLocator(manifest_cid)) {
         return fail(error_out, "malformed manifest CID");
     }
     std::vector<std::uint8_t> blob;
@@ -956,7 +956,7 @@ bool BackupManager::restoreBackupToDir(const std::string& manifest_cid,
     error_out.clear();
     result_out = RestoreResult();
 
-    if (!isValidCid(manifest_cid)) {
+    if (!isValidStorageLocator(manifest_cid)) {
         return fail(error_out, "malformed manifest CID");
     }
     if (!isAbsolutePath(target_data_dir) || hasDotDotComponent(target_data_dir) ||

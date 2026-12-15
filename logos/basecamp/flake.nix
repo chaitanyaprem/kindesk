@@ -2,7 +2,15 @@
   description = "KinDesk Phase 0-4 modules for Logos Basecamp";
 
   inputs = {
-    logos-module-builder.url = "github:logos-co/logos-module-builder/9d3b7cc1f5a283d056e21c077bafb49f1b00e24f";
+    logos-module-builder.url = "github:logos-co/logos-module-builder/0.4.0";
+    delivery_module_src = {
+      url = "github:logos-co/logos-delivery-module/v0.4.2";
+      flake = false;
+    };
+    storage_module_src = {
+      url = "github:logos-co/logos-storage-module/v3.1.1";
+      flake = false;
+    };
     kindesk-core-src = {
       url = "path:../kindesk_core";
       flake = false;

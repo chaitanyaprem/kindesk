@@ -8,9 +8,10 @@
 #                            them against its SHA256SUMS
 #   otherwise                build them here with Nix
 #
-# lgx_install.py unpacks them, so lgpm is not needed. It also writes
-# host-paths.txt into kindesk_core, which is how the core finds this checkout
-# and its venv to start the engine.
+# lgx_install.py unpacks them, so lgpm is not needed. It also writes a private
+# host-paths.txt outside the hashed module directory (under the user config
+# dir), which is how the core finds this checkout and its venv to start the
+# engine without modifying any installed .lgx file.
 set -euo pipefail
 
 cd "$(dirname "$0")"

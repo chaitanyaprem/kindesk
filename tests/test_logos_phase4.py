@@ -9,6 +9,12 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import platform
+import stat
+import subprocess
+import sys
+import tarfile
 import time
 import uuid
 import zipfile
@@ -835,3 +841,140 @@ def test_gate1_gate2_full_browser_features_and_two_vault_convergence(
     finally:
         browser_a.__exit__(None, None, None)
         browser_b.__exit__(None, None, None)
+
+
+def test_lgx_install_writes_external_host_paths_without_mutating_manifest(tmp_path: Path) -> None:
+    system = platform.system()
+    machine = platform.machine().lower()
+    if system == "Linux" and machine in ("x86_64", "amd64"):
+        variant = "linux-x86_64"
+    elif system == "Linux" and machine in ("aarch64", "arm64"):
+        variant = "linux-arm64"
+    elif system == "Darwin" and machine in ("arm64", "aarch64"):
+        variant = "darwin-arm64"
+    else:
+        raise AssertionError(f"unsupported test platform: {system} {machine}")
+
+    manifest_bytes = json.dumps(
+        {
+            "name": "kindesk_core",
+            "version": "0.3.0",
+            "type": "core",
+            "interface": "universal",
+            "hashes": {"variants": "synthetic-tree-hash"},
+        },
+        indent=2,
+        sort_keys=True,
+    ).encode()
+    lgx = tmp_path / f"kindesk_core-0.3.0-{variant}.lgx"
+    with tarfile.open(lgx, "w:gz") as tar:
+        for name, data in (
+            ("manifest.json", manifest_bytes),
+            (f"variants/{variant}/kindesk_core_plugin.so", b"synthetic-plugin-bytes"),
+        ):
+            info = tarfile.TarInfo(name=name)
+            info.size = len(data)
+            info.mode = 0o644
+            info.mtime = 0
+            tar.addfile(info, io.BytesIO(data))
+
+    modules_dir = tmp_path / "modules"
+    plugins_dir = tmp_path / "plugins"
+    python_path = tmp_path / "venv" / "bin" / "python"
+    repo_root = tmp_path / "repo"
+    host_paths = tmp_path / "config" / "kindesk" / "host-paths.txt"
+    installer = Path(__file__).resolve().parents[1] / "logos" / "basecamp" / "lgx_install.py"
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(installer),
+            "--modules-dir",
+            str(modules_dir),
+            "--plugins-dir",
+            str(plugins_dir),
+            "--python",
+            str(python_path),
+            "--repo-root",
+            str(repo_root),
+            "--host-paths-file",
+            str(host_paths),
+            str(lgx),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+    core_dir = modules_dir / "kindesk_core"
+    assert (core_dir / "manifest.json").read_bytes() == manifest_bytes
+    assert not (core_dir / "host-paths.txt").exists()
+    assert host_paths.is_file()
+    assert stat.S_IMODE(os.stat(host_paths).st_mode) == 0o600
+    assert stat.S_IMODE(os.stat(host_paths.parent).st_mode) == 0o700
+    assert host_paths.read_text() == f"python={python_path}\nrepo_root={repo_root}\n"
+
+
+def test_lgx_install_refuses_home_as_host_paths_parent(tmp_path: Path) -> None:
+    system = platform.system()
+    machine = platform.machine().lower()
+    if system == "Linux" and machine in ("x86_64", "amd64"):
+        variant = "linux-x86_64"
+    elif system == "Linux" and machine in ("aarch64", "arm64"):
+        variant = "linux-arm64"
+    elif system == "Darwin" and machine in ("arm64", "aarch64"):
+        variant = "darwin-arm64"
+    else:
+        raise AssertionError(f"unsupported test platform: {system} {machine}")
+
+    manifest_bytes = json.dumps(
+        {
+            "name": "kindesk_core",
+            "version": "0.3.0",
+            "type": "core",
+            "interface": "universal",
+            "hashes": {"variants": "synthetic-tree-hash"},
+        },
+        indent=2,
+        sort_keys=True,
+    ).encode()
+    lgx = tmp_path / f"kindesk_core-0.3.0-{variant}.lgx"
+    with tarfile.open(lgx, "w:gz") as tar:
+        for name, data in (
+            ("manifest.json", manifest_bytes),
+            (f"variants/{variant}/kindesk_core_plugin.so", b"synthetic-plugin-bytes"),
+        ):
+            info = tarfile.TarInfo(name=name)
+            info.size = len(data)
+            info.mode = 0o644
+            info.mtime = 0
+            tar.addfile(info, io.BytesIO(data))
+
+    home = Path.home()
+    home_mode_before = stat.S_IMODE(os.stat(home).st_mode)
+    forbidden_host_paths = home / f"kindesk-host-paths-{uuid.uuid4().hex}.txt"
+    installer = Path(__file__).resolve().parents[1] / "logos" / "basecamp" / "lgx_install.py"
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(installer),
+            "--modules-dir",
+            str(tmp_path / "modules"),
+            "--plugins-dir",
+            str(tmp_path / "plugins"),
+            "--python",
+            str(tmp_path / "venv" / "bin" / "python"),
+            "--repo-root",
+            str(tmp_path / "repo"),
+            "--host-paths-file",
+            str(forbidden_host_paths),
+            str(lgx),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode != 0
+    assert "refusing" in result.stderr
+    assert not forbidden_host_paths.exists()
+    assert stat.S_IMODE(os.stat(home).st_mode) == home_mode_before

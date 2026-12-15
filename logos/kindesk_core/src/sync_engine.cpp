@@ -618,6 +618,10 @@ void SyncEngine::attachSubscription() {
         }
         if (std::memcmp(magic.data(), "KDR1", 4) == 0) {
             self->handleIncomingRbsrFrame(wire, &stats, error);
+            return;
+        }
+        if (std::memcmp(magic.data(), "KDK1", 4) == 0) {
+            self->handleIncomingKeyUpdateFrame(wire, &stats, error);
         }
         // Anything else on this topic is not ours; it is dropped silently
         // rather than mistaken for a frame we failed to verify.
@@ -692,7 +696,7 @@ bool SyncEngine::sealAndSignEventJson(const std::string& event_id, const std::st
             chunk_cids.push_back(std::move(cid));
         }
 
-        inner_json.reserve(256 + chunk_cids.size() * 48);
+        inner_json.reserve(256 + chunk_cids.size() * 220);
         inner_json += "{\"__kds_blob_pointer__\":true,\"event_id\":\"";
         appendJsonEscaped(inner_json, event_id);
         inner_json += "\",\"hlc\":\"";
@@ -831,7 +835,7 @@ bool SyncEngine::openVerifiedFrame(const SignedSealedEvent& signed_out,
     assembled.reserve(pointer_size);
     for (std::size_t index = 0; index < chunk_cids->items.size(); ++index) {
         const JsonValue& item = chunk_cids->items[index];
-        if (item.type != JsonValue::Type::String || !isValidCid(item.text)) {
+        if (item.type != JsonValue::Type::String || !isValidStorageLocator(item.text)) {
             wipeBytes(assembled.data(), assembled.size());
             return failWith(error_out, "blob pointer names an invalid chunk CID");
         }
@@ -1046,6 +1050,24 @@ bool SyncEngine::handleIncomingWireFrame(std::span<const std::uint8_t> wire, Syn
             ++stats_out->rejected;
         }
         return false;
+    }
+    // A valid signed frame at an epoch at or above the target of a stored
+    // outbound `KDK1` proves the peer adopted the rotation, so the persisted
+    // catch-up frame can be retired.
+    {
+        const std::string sender_device_id =
+            sha256Hex(std::span<const std::uint8_t>(signed_ev.signer_ed25519_pub.data(),
+                                                     signed_ev.signer_ed25519_pub.size()))
+                .substr(0, 16);
+        if (const std::vector<std::uint8_t>* stored_kdk =
+                store_.findKeyUpdate(sender_device_id)) {
+            KeyUpdateFrame parsed;
+            std::string parse_error;
+            if (parseKeyUpdateFrameWire(*stored_kdk, parsed, &parse_error) &&
+                signed_ev.epoch >= parsed.target_epoch) {
+                store_.removeKeyUpdate(sender_device_id, nullptr);
+            }
+        }
     }
     if (stats_out != nullptr) {
         ++stats_out->received;
@@ -1371,6 +1393,209 @@ bool SyncEngine::rotateActiveEpoch(EpochKey new_key,
     return true;
 }
 
+// --------------------------------------------------------- KDK1 key updates --
+
+void SyncEngine::setKeyUpdateCallback(KeyUpdateCallback cb) {
+    key_update_callback_ = std::move(cb);
+}
+
+bool SyncEngine::adoptActiveEpoch(std::uint32_t epoch, std::string& error_out) {
+    if (epoch <= active_epoch_) {
+        return failWith(error_out, "an adopted epoch must move strictly forward");
+    }
+    if (keyring_.find(epoch) == nullptr) {
+        return failWith(error_out, "this device does not hold the adopted epoch key");
+    }
+    active_epoch_ = epoch;
+    return true;
+}
+
+bool SyncEngine::handleIncomingKeyUpdateFrame(std::span<const std::uint8_t> wire,
+                                              SyncStats* stats_out, std::string& error_out) {
+    if (!configured_) {
+        return failWith(error_out, "sync engine topic id must be 64 lowercase hex characters");
+    }
+    KeyUpdateFrame frame;
+    if (!decodeAndVerifyKeyUpdateFrame(topic_id_hex_, authority_pub_, trusted_peers_, wire, frame,
+                                       &error_out)) {
+        if (stats_out != nullptr) {
+            ++stats_out->rejected;
+        }
+        return false;
+    }
+    if (frame.recipient_device_id != identity_.deviceIdHex() ||
+        frame.sender_ed25519_pub == identity_.ed25519PublicKey()) {
+        return true;
+    }
+    // A rotation update that does not advance the active epoch is stale, not
+    // hostile: skip it quietly instead of recording rejection noise.
+    if (frame.target_epoch <= active_epoch_) {
+        if (stats_out != nullptr) {
+            ++stats_out->skipped;
+        }
+        return true;
+    }
+    const std::array<std::uint8_t, 32> digest = sha256(wire);
+    if (kdk_replay_seen_.find(digest) != kdk_replay_seen_.end()) {
+        if (stats_out != nullptr) {
+            ++stats_out->skipped;
+        }
+        return true;
+    }
+    if (frame.kdp2_invite.empty() && !frame.kdp2_blob_cid.empty()) {
+        std::vector<std::uint8_t> fetched;
+        std::string fetch_error;
+        if (!storage_.getBlob(frame.kdp2_blob_cid, fetched, fetch_error)) {
+            error_out = "failed to fetch offloaded KDP2 blob: " + fetch_error;
+            if (stats_out != nullptr) {
+                ++stats_out->rejected;
+            }
+            return false;
+        }
+        if (fetched.empty() || fetched.size() > kMaxKeyringInviteBytes ||
+            fetched.size() < 4 || std::memcmp(fetched.data(), "KDP2", 4) != 0) {
+            error_out = "offloaded KDP2 blob is invalid";
+            if (stats_out != nullptr) {
+                ++stats_out->rejected;
+            }
+            return false;
+        }
+        frame.kdp2_invite = std::move(fetched);
+    }
+    if (key_update_callback_) {
+        if (!key_update_callback_(frame, error_out)) {
+            if (stats_out != nullptr) {
+                ++stats_out->rejected;
+            }
+            return false;
+        }
+    }
+    kdk_replay_seen_.insert(digest);
+    kdk_replay_order_.push_back(digest);
+    constexpr std::size_t kMaxKdkReplayCache = 256;
+    while (kdk_replay_order_.size() > kMaxKdkReplayCache) {
+        kdk_replay_seen_.erase(kdk_replay_order_.front());
+        kdk_replay_order_.pop_front();
+    }
+    if (stats_out != nullptr) {
+        ++stats_out->received;
+        ++stats_out->applied;
+    }
+    return true;
+}
+
+bool SyncEngine::distributeEpochKeyUpdates(const SecretKey32& authority_seed,
+                                           const std::string& recovery_wrap_cid,
+                                           std::span<const std::uint8_t> recovery_wrap_bytes,
+                                           std::size_t& peers_pushed_out,
+                                           std::size_t& peers_pending_out,
+                                           std::size_t& peers_failed_out,
+                                           std::string& error_out) {
+    error_out.clear();
+    peers_pushed_out = 0;
+    peers_pending_out = 0;
+    peers_failed_out = 0;
+    std::array<std::uint8_t, 32> authority_pub{};
+    std::string derive_error;
+    if (!deriveEd25519PublicKeyFromSeed(authority_seed.view(), authority_pub,
+                                        &derive_error)) {
+        last_error_ = "failed to derive the household authority public key: " + derive_error;
+        error_out = last_error_;
+        for (const DeviceIdentity::PublicPeer& peer : trusted_peers_.list()) {
+            if (peer.ed25519_pub != identity_.ed25519PublicKey() && peer.revoked_at_epoch == 0) {
+                ++peers_failed_out;
+            }
+        }
+        return false;
+    }
+    bool fatal_error = false;
+    for (const DeviceIdentity::PublicPeer& peer : trusted_peers_.list()) {
+        if (peer.ed25519_pub == identity_.ed25519PublicKey()) {
+            continue;
+        }
+        if (peer.revoked_at_epoch != 0) {
+            std::string remove_error;
+            if (!store_.removeKeyUpdate(peer.device_id_hex, &remove_error) &&
+                last_error_.empty()) {
+                last_error_ = remove_error;
+            }
+            continue;
+        }
+        std::vector<std::uint8_t> kdp2;
+        std::string seal_error;
+        if (!sealKeyringInvite(identity_, peer.x25519_pub, keyring_, topic_id_hex_,
+                               trusted_peers_, kdp2, &seal_error, &authority_pub)) {
+            last_error_ =
+                "failed to seal epoch key update for " + peer.device_id_hex + ": " + seal_error;
+            error_out = last_error_;
+            fatal_error = true;
+            ++peers_failed_out;
+            continue;
+        }
+        std::vector<std::uint8_t> wire;
+        std::string encode_error;
+        const std::uint64_t timestamp_ms = nowMs();
+        if (!encodeKeyUpdateFrame(identity_, authority_seed.view(), topic_id_hex_,
+                                  peer.device_id_hex, active_epoch_, timestamp_ms,
+                                  recovery_wrap_cid, recovery_wrap_bytes,
+                                  /*kdp2_blob_cid=*/"", kdp2, wire, &encode_error)) {
+            if (encode_error.find("exceeds the maximum frame size") == std::string::npos) {
+                last_error_ = "failed to encode epoch key update for " + peer.device_id_hex +
+                              ": " + encode_error;
+                error_out = last_error_;
+                fatal_error = true;
+                ++peers_failed_out;
+                continue;
+            }
+            // The already-sealed KDP2 invite is too large for the inline KDK1
+            // frame (a very large revocation roster): offload it to Storage and
+            // carry its content-addressed locator instead.
+            std::string kdp2_cid;
+            std::string offload_error;
+            if (!storage_.putBlob(std::span<const std::uint8_t>(kdp2.data(), kdp2.size()),
+                                  kdp2_cid, offload_error) ||
+                !isValidStorageLocator(kdp2_cid)) {
+                last_error_ = "failed to offload epoch key update for " +
+                              peer.device_id_hex + ": " +
+                              (offload_error.empty() ? std::string("malformed storage locator")
+                                                     : offload_error);
+                error_out = last_error_;
+                fatal_error = true;
+                ++peers_failed_out;
+                continue;
+            }
+            encode_error.clear();
+            if (!encodeKeyUpdateFrame(identity_, authority_seed.view(), topic_id_hex_,
+                                      peer.device_id_hex, active_epoch_, timestamp_ms,
+                                      recovery_wrap_cid, recovery_wrap_bytes, kdp2_cid,
+                                      /*kdp2_invite=*/{}, wire, &encode_error)) {
+                last_error_ = "failed to encode offloaded epoch key update for " +
+                              peer.device_id_hex + ": " + encode_error;
+                error_out = last_error_;
+                fatal_error = true;
+                ++peers_failed_out;
+                continue;
+            }
+        }
+        std::string put_error;
+        if (!store_.putKeyUpdate(peer.device_id_hex, wire, &put_error)) {
+            last_error_ = "failed to persist epoch key update for " + peer.device_id_hex + ": " +
+                          put_error;
+            error_out = last_error_;
+            fatal_error = true;
+            ++peers_failed_out;
+            continue;
+        }
+        std::string publish_error;
+        if (transport_.publish(topic_id_hex_, wire, publish_error)) {
+            ++peers_pushed_out;
+        } else {
+            ++peers_pending_out;
+        }
+    }
+    return !fatal_error;
+}
+
 // ------------------------------------------------------- KDR1 reconciliation --
 
 bool SyncEngine::chargeRbsrReplyBudget(const std::array<std::uint8_t, 32>& signer) {
@@ -1444,6 +1669,25 @@ bool SyncEngine::onRbsrRangeReq(const RbsrMessage& message, std::string& error_o
     const RbsrKey* lower = message.has_lower ? &message.lower : nullptr;
     const RbsrKey* upper = message.has_upper ? &message.upper : nullptr;
     const RbsrRangeSummary local = store_.summarizeRange(lower, upper);
+
+    // Offline reconnect catch-up: a root RangeReq from a peer we hold a
+    // persisted epoch update for gets that update first. Only the unbounded
+    // root request triggers it, so bisection sub-ranges cost nothing extra.
+    if (!message.has_lower && !message.has_upper) {
+        const std::string sender_device_id =
+            sha256Hex(std::span<const std::uint8_t>(message.sender_ed25519_pub.data(),
+                                                     message.sender_ed25519_pub.size()))
+                .substr(0, 16);
+        const std::vector<std::uint8_t>* kdk_wire = store_.findKeyUpdate(sender_device_id);
+        if (kdk_wire != nullptr &&
+            trusted_peers_.isCurrentlyActive(message.sender_ed25519_pub) &&
+            chargeRbsrReplyBudget(message.sender_ed25519_pub)) {
+            std::string publish_error;
+            if (!transport_.publish(topic_id_hex_, *kdk_wire, publish_error)) {
+                last_error_ = publish_error;
+            }
+        }
+    }
 
     // An identical range costs exactly one fingerprint comparison and zero
     // replies — which is the whole point of RBSR.

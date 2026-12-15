@@ -107,6 +107,19 @@ public:
     std::uint32_t minAllowedEpoch() const { return min_allowed_epoch_; }
     bool setMinAllowedEpoch(std::uint32_t epoch, std::string* error_out);
 
+    /// Persisted outbound `KDK1` key-update frames, one per recipient device.
+    ///
+    /// Each frame is sealed ciphertext addressed to a single device and stored
+    /// in `<dir_path_>/kdk_<recipient_device_id>.kdk1` (0600, atomic). Keeping
+    /// it across restarts is what lets an offline peer receive an epoch
+    /// rotation when it reconnects.
+    bool putKeyUpdate(const std::string& recipient_device_id,
+                      std::span<const std::uint8_t> wire, std::string* error_out);
+    /// Pointer into the store; invalidated by `putKeyUpdate()` / `removeKeyUpdate()`.
+    const std::vector<std::uint8_t>* findKeyUpdate(const std::string& recipient_device_id) const;
+    bool removeKeyUpdate(const std::string& recipient_device_id, std::string* error_out);
+    std::size_t keyUpdateCount() const { return key_updates_.size(); }
+
     /// Invariant 10: drops every event whose id is not in `live_ids`, together
     /// with its sealed file. Never decrypts. Returns the number removed.
     ///
@@ -145,10 +158,12 @@ private:
     EntryMap::const_iterator rangeBegin(const RbsrKey* lower) const;
     EntryMap::const_iterator rangeEnd(const RbsrKey* upper) const;
     std::string framePathFor(const std::string& event_id) const;
+    std::string keyUpdatePathFor(const std::string& recipient_device_id) const;
     bool persistFrame(const SignedSealedEvent& ev, std::string* error_out);
     bool persistState(std::string* error_out) const;
     bool loadState(std::string* error_out);
     bool loadFrames(std::string* error_out);
+    bool loadKeyUpdates(std::string* error_out);
 
     EntryMap by_key_;
     std::unordered_map<std::string, RbsrKey> key_by_event_id_;
@@ -158,6 +173,7 @@ private:
     std::unordered_set<std::string> purged_event_ids_;
     std::int64_t last_pulled_seq_ = 0;
     std::uint32_t min_allowed_epoch_ = 1;
+    std::map<std::string, std::vector<std::uint8_t>> key_updates_;
     std::string dir_path_;
 };
 

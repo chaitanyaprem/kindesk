@@ -22,10 +22,14 @@
 //    closed, so a gateway that returns substituted bytes cannot inject content.
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <set>
 #include <span>
 #include <string>
@@ -53,10 +57,17 @@ public:
                                      std::vector<std::uint8_t>& bytes_out,
                                      std::string& error_out)>;
     using HasFn = std::function<bool(const std::string& cid)>;
+    using PutWithRemoteCidFn = std::function<bool(const std::string& local_cid,
+                                                  std::span<const std::uint8_t> sealed_bytes,
+                                                  std::string& remote_cid_out,
+                                                  std::string& error_out)>;
+    using VerifyFn = std::function<bool(const std::string& cid)>;
 
     /// Every callback must be non-empty; a missing callback fails closed at
     /// call time rather than throwing.
-    CallbackStorageAdapter(PutFn put_fn, GetFn get_fn, HasFn has_fn);
+    CallbackStorageAdapter(PutFn put_fn, GetFn get_fn, HasFn has_fn, VerifyFn verify_fn = {});
+    CallbackStorageAdapter(PutWithRemoteCidFn put_fn, GetFn get_fn, HasFn has_fn,
+                           VerifyFn verify_fn = {});
 
     bool putBlob(std::span<const std::uint8_t> sealed_bytes, std::string& cid_out,
                  std::string& error_out) override;
@@ -69,8 +80,10 @@ public:
 
 private:
     PutFn put_fn_;
+    PutWithRemoteCidFn put_with_remote_fn_;
     GetFn get_fn_;
     HasFn has_fn_;
+    VerifyFn verify_fn_;
 };
 
 // ------------------------------------------------------ messaging seam -----
@@ -155,7 +168,7 @@ public:
     /// Returns the number of frames handed to a callback; returns 0 when
     /// offline. A frame that cannot be read safely is skipped and reported
     /// through `*error_out` without aborting the scan.
-    std::size_t pollIncoming(std::string* error_out = nullptr);
+    std::size_t pollIncoming(std::string* error_out = nullptr) override;
 
     void setOnline(bool online);
     bool isOnline() const;
@@ -176,6 +189,182 @@ private:
     std::map<std::string, MessagingTransport::MessageCallback> subscriptions_;
     /// Topic -> filenames already delivered (or published by this instance).
     std::map<std::string, std::set<std::string>> seen_;
+};
+
+// ------------------------------------------- live Logos bridge seams ------
+
+/// Fixed prefix / suffix of a Delivery content topic carrying one KinDesk
+/// household topic: `"/kindesk/1/<64 lowercase hex>/proto"`.
+constexpr const char* kDeliveryTopicPrefix = "/kindesk/1/";
+constexpr const char* kDeliveryTopicSuffix = "/proto";
+
+/// Formats a valid 64-lowercase-hex topic id into its Delivery content topic,
+/// or returns an empty string when `topic_hex` is invalid.
+std::string formatDeliveryContentTopic(const std::string& topic_hex);
+
+/// Strictly parses `"/kindesk/1/<64 lowercase hex>/proto"`. Fails closed
+/// (clearing `topic_hex_out`) on anything else.
+bool parseDeliveryContentTopic(const std::string& content_topic, std::string& topic_hex_out);
+
+enum class DeliveryTransportMode { Auto, DeliveryOnly, SpoolOnly };
+enum class StorageBridgeMode { Auto, LogosOnly, LocalOnly };
+
+/// PHI-free operational counters for the Delivery bridge.
+struct DeliveryBridgeStatus {
+    std::string effective_mode;  // "delivery", "shared_dir_fallback", or "offline"
+    bool delivery_available = false;
+    std::size_t queued_inbound = 0;
+    std::uint64_t rx_frames = 0;
+    std::uint64_t tx_frames = 0;
+    std::uint64_t dedup_dropped = 0;
+    std::uint64_t overflow_dropped = 0;
+};
+
+/// PHI-free operational counters for the Storage bridge.
+struct StorageBridgeStatus {
+    std::string effective_mode;  // "logos_storage" or "local_only"
+    bool storage_available = false;
+    std::uint64_t uploads_ok = 0;
+    std::uint64_t uploads_fallback = 0;
+    std::uint64_t downloads_ok = 0;
+};
+
+/// `MessagingTransport` that publishes/subscribes on the live Logos Delivery
+/// module and falls back to the shared-directory spool when configured.
+///
+/// A Delivery `messageReceived` callback runs on a foreign thread. It MUST NOT
+/// invoke the sync engine directly: `onIncomingDeliveryMessage` only validates,
+/// de-duplicates and enqueues raw opaque bytes under `inbox_mu_`. The host
+/// drains the queue on its serialized controller thread through
+/// `drainIncoming()`.
+class LogosDeliveryTransportBridge : public MessagingTransport {
+public:
+    using DeliverySendFn = std::function<bool(const std::string& content_topic,
+                                              std::span<const std::uint8_t> payload,
+                                              std::string& error_out)>;
+    using DeliverySubscribeFn = std::function<bool(const std::string& content_topic,
+                                                   std::string& error_out)>;
+    using DeliveryAvailableFn = std::function<bool()>;
+
+    static constexpr std::size_t kMaxQueuedInboundFrames = 512;
+    static constexpr std::size_t kMaxQueuedInboundBytes = 8u << 20;
+    static constexpr std::size_t kMaxDedupEntries = 4096;
+
+    LogosDeliveryTransportBridge(DeliverySendFn send_fn,
+                                 DeliverySubscribeFn subscribe_fn,
+                                 DeliveryAvailableFn is_available_fn,
+                                 std::unique_ptr<SharedDirMessagingTransport> fallback_spool,
+                                 DeliveryTransportMode mode = DeliveryTransportMode::Auto);
+    ~LogosDeliveryTransportBridge() override = default;
+
+    LogosDeliveryTransportBridge(const LogosDeliveryTransportBridge&) = delete;
+    LogosDeliveryTransportBridge& operator=(const LogosDeliveryTransportBridge&) = delete;
+
+    /// Safe to call from any foreign thread. Acquires only `inbox_mu_` and
+    /// never invokes a sync callback.
+    void onIncomingDeliveryMessage(const std::string& message_hash,
+                                   const std::string& content_topic,
+                                   std::span<const std::uint8_t> payload);
+
+    bool publish(const std::string& topic_hex, std::span<const std::uint8_t> wire_bytes,
+                 std::string& error_out) override;
+    void subscribe(const std::string& topic_hex, MessageCallback cb) override;
+
+    /// Delivers queued inbound frames and polls the fallback spool. Call only
+    /// on the serialized controller thread.
+    std::size_t drainIncoming(std::string* error_out = nullptr);
+    std::size_t pollIncoming(std::string* error_out = nullptr) override {
+        return drainIncoming(error_out);
+    }
+
+    DeliveryBridgeStatus status() const;
+    bool isDeliveryAvailable() const;
+
+    /// Marks the Delivery module as restarted so every subscribed topic is
+    /// re-subscribed before the next publish or drain. Lock-free and safe to
+    /// call from any thread.
+    void markDeliveryResubscribeNeeded() {
+        delivery_resubscribe_needed_.store(true, std::memory_order_release);
+    }
+
+private:
+    struct InboundFrame {
+        std::string topic_hex;
+        std::vector<std::uint8_t> payload;
+    };
+
+    bool ensureDeliverySubscribedFor(const std::string& topic_hex);
+    void consumeDeliveryResubscribeNeeded();
+    void ensureDeliverySubscribedBestEffort();
+
+    DeliverySendFn send_fn_;
+    DeliverySubscribeFn subscribe_fn_;
+    DeliveryAvailableFn is_available_fn_;
+    std::unique_ptr<SharedDirMessagingTransport> fallback_spool_;
+    DeliveryTransportMode mode_;
+
+    mutable std::mutex inbox_mu_;
+    std::deque<InboundFrame> inbox_;
+    std::size_t queued_bytes_ = 0;
+    std::deque<std::string> dedup_order_;
+    std::set<std::string> dedup_seen_;
+
+    mutable std::mutex subs_mu_;
+    std::map<std::string, MessageCallback> subscriptions_;
+    std::set<std::string> delivery_subscribed_topics_;
+    std::atomic<bool> delivery_resubscribe_needed_{false};
+
+    std::atomic<std::uint64_t> rx_frames_{0};
+    std::atomic<std::uint64_t> tx_frames_{0};
+    std::atomic<std::uint64_t> dedup_dropped_{0};
+    std::atomic<std::uint64_t> overflow_dropped_{0};
+};
+
+/// `StorageAdapter` that writes sealed ciphertext to a local cache and, when
+/// the live Logos Storage module is available, uploads/downloads the same
+/// content-addressed blob through it.
+class LogosStorageBridge {
+public:
+    using StorageUploadFileFn = std::function<bool(const std::string& file_path,
+                                                   std::string& remote_cid_out,
+                                                   std::string& error_out)>;
+    using StorageDownloadFileFn = std::function<bool(const std::string& remote_cid,
+                                                     const std::string& dest_file_path,
+                                                     std::string& error_out)>;
+    using StorageAvailableFn = std::function<bool()>;
+
+    LogosStorageBridge(std::string local_cache_dir, StorageUploadFileFn upload_fn,
+                       StorageDownloadFileFn download_fn,
+                       StorageAvailableFn is_available_fn,
+                       StorageBridgeMode mode = StorageBridgeMode::Auto);
+    ~LogosStorageBridge() = default;
+
+    LogosStorageBridge(const LogosStorageBridge&) = delete;
+    LogosStorageBridge& operator=(const LogosStorageBridge&) = delete;
+
+    StorageAdapter& adapter() { return adapter_; }
+    LocalDirStorageAdapter& localCache() { return local_cache_; }
+    StorageBridgeStatus status() const;
+    bool isStorageAvailable() const;
+
+private:
+    bool putBlobImpl(const std::string& local_cid, std::span<const std::uint8_t> sealed_bytes,
+                     std::string& remote_cid_out, std::string& error_out);
+    bool getBlobImpl(const std::string& locator, std::vector<std::uint8_t>& bytes_out,
+                     std::string& error_out);
+    bool hasBlobImpl(const std::string& locator) const;
+    bool verifyBlobImpl(const std::string& cid) const;
+
+    LocalDirStorageAdapter local_cache_;
+    CallbackStorageAdapter adapter_;
+    StorageUploadFileFn upload_fn_;
+    StorageDownloadFileFn download_fn_;
+    StorageAvailableFn is_available_fn_;
+    StorageBridgeMode mode_;
+
+    std::atomic<std::uint64_t> uploads_ok_{0};
+    std::atomic<std::uint64_t> uploads_fallback_{0};
+    std::atomic<std::uint64_t> downloads_ok_{0};
 };
 
 }  // namespace kindesk

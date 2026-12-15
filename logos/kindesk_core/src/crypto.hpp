@@ -296,6 +296,17 @@ bool deriveLocalAuthAndWrapKeys(std::string_view passphrase,
                                 SubKey& wrap_key_out, std::array<std::uint8_t, 32>& verifier_out,
                                 std::string* error_out);
 
+/// Derives the deterministic 32-byte Ed25519 seed for the household's offline
+/// rotation-authority keypair from `HouseholdRootKey`:
+///   HKDF-SHA256(salt = "kindesk-v1-authority", ikm = root,
+///               info = "kindesk:v1:household-authority-ed25519")
+///
+/// The private seed is NEVER persisted; it exists transiently only inside
+/// `initializeHousehold()` (to record the public key) and `rotateEpoch()` (to
+/// sign the rotation attestation).
+bool deriveHouseholdAuthoritySeed(const HouseholdRootKey& root, SecretKey32& seed_out,
+                                  std::string* error_out);
+
 /// Opaque 64-hex-character messaging topic id (invariant 2: never derived from
 /// a name, a date or a title).
 bool deriveTopicIdHex(const HouseholdRootKey& root, std::string& hex_out,

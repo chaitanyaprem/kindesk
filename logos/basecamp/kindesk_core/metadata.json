@@ -1,6 +1,6 @@
 {
   "name": "kindesk_core",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "type": "core",
   "interface": "universal",
   "category": "general",
@@ -8,6 +8,21 @@
   "author": "KinDesk",
   "main": "kindesk_core_plugin",
   "dependencies": [],
+  "optional_dependencies": ["delivery_module", "storage_module"],
+  "dependency_overrides": {
+    "delivery_module": {
+      "input": "delivery_module_src",
+      "file": "src/delivery_module_plugin.h",
+      "impl_class": "DeliveryModuleImpl"
+    },
+    "storage_module": {
+      "input": "storage_module_src",
+      "file": "src/storage_module_plugin.h",
+      "impl_class": "StorageModuleImpl"
+    }
+  },
+  "concurrency": "multi",
+  "max_workers": 4,
   "codegen": {
     "impl_class": "KinDeskCoreImpl",
     "impl_header": "src/kindesk_core_impl.h"

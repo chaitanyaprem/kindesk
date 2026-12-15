@@ -12,6 +12,7 @@
 #include <openssl/params.h>
 
 #include "secret_wipe.hpp"
+#include "storage_adapter.hpp"
 
 namespace kindesk {
 namespace {
@@ -25,6 +26,8 @@ constexpr char kFrameSignatureDomain[] = "KDS1-SIG";
 constexpr char kFrameDigestDomain[] = "KDS1-FRAME";
 constexpr char kInviteSignatureDomain[] = "KDP1-SIG";
 constexpr char kKeyringInviteSignatureDomain[] = "KDP2-SIG";
+constexpr char kKeyUpdateSignatureDomain[] = "KDK1-SIG";
+constexpr char kKeyUpdateAuthorityDomain[] = "KDK1-AUTH";
 constexpr std::size_t kNonceBytes = 12;
 constexpr std::size_t kTagBytes = 16;
 constexpr std::size_t kAesKeyBytes = 32;
@@ -36,9 +39,11 @@ constexpr std::size_t kDeviceIdBytes = 8;
 constexpr char kInviteMagic[4] = {'K', 'D', 'P', '1'};
 constexpr char kKeyringInviteMagic[4] = {'K', 'D', 'P', '2'};
 constexpr char kFrameMagic[4] = {'K', 'D', 'S', '1'};
+constexpr char kKeyUpdateMagic[4] = {'K', 'D', 'K', '1'};
 /// The 16-hex-character device id every `PublicPeer` carries.
 constexpr std::size_t kDeviceIdHexBytes = 16;
 constexpr std::uint8_t kWireVersion = 0x01;
+constexpr std::uint8_t kWireVersionV2 = 0x02;
 
 bool failWith(std::string* error_out, const char* message) {
     if (error_out != nullptr) {
@@ -71,6 +76,12 @@ void appendBe32(std::vector<std::uint8_t>& out, std::uint32_t value) {
     out.push_back(static_cast<std::uint8_t>(value & 0xff));
 }
 
+void appendBe64(std::vector<std::uint8_t>& out, std::uint64_t value) {
+    for (int shift = 56; shift >= 0; shift -= 8) {
+        out.push_back(static_cast<std::uint8_t>((value >> shift) & 0xff));
+    }
+}
+
 std::uint16_t readBe16(std::span<const std::uint8_t> data, std::size_t offset) {
     return static_cast<std::uint16_t>((static_cast<std::uint16_t>(data[offset]) << 8) |
                                       static_cast<std::uint16_t>(data[offset + 1]));
@@ -83,10 +94,27 @@ std::uint32_t readBe32(std::span<const std::uint8_t> data, std::size_t offset) {
            static_cast<std::uint32_t>(data[offset + 3]);
 }
 
+std::uint64_t readBe64(std::span<const std::uint8_t> data, std::size_t offset) {
+    std::uint64_t value = 0;
+    for (std::size_t i = 0; i < 8; ++i) {
+        value = (value << 8) | static_cast<std::uint64_t>(data[offset + i]);
+    }
+    return value;
+}
+
 /// True only for exactly 64 lowercase hex characters — the opaque topic id
 /// shape `deriveTopicIdHex()` produces.
 bool isTopicIdHex(const std::string& value) {
     if (value.size() != kTopicIdHexBytes) {
+        return false;
+    }
+    return std::all_of(value.begin(), value.end(), [](char c) {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+    });
+}
+
+bool isLowerHexFixed(const std::string& value, std::size_t expected_size) {
+    if (value.size() != expected_size) {
         return false;
     }
     return std::all_of(value.begin(), value.end(), [](char c) {
@@ -334,6 +362,7 @@ struct InviteShape {
     std::string_view signature_domain;
     std::string_view hkdf_info_prefix;
     bool has_epoch;
+    std::uint8_t max_version;
 };
 
 const InviteShape kEpochInviteShape{
@@ -341,14 +370,16 @@ const InviteShape kEpochInviteShape{
                                   sizeof(kInviteMagic)),
     std::string_view(kInviteSignatureDomain, sizeof(kInviteSignatureDomain) - 1),
     std::string_view(kInviteHkdfInfoPrefix, sizeof(kInviteHkdfInfoPrefix) - 1),
-    true};
+    true,
+    kWireVersion};
 
 const InviteShape kKeyringInviteShape{
     std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(kKeyringInviteMagic),
                                   sizeof(kKeyringInviteMagic)),
     std::string_view(kKeyringInviteSignatureDomain, sizeof(kKeyringInviteSignatureDomain) - 1),
     std::string_view(kKeyringInviteHkdfInfoPrefix, sizeof(kKeyringInviteHkdfInfoPrefix) - 1),
-    false};
+    false,
+    kWireVersionV2};
 
 constexpr std::size_t invitePrefixBytes(const InviteShape& shape) {
     return 4 + 1 + (shape.has_epoch ? 4u : 0u) + 32 + 32 + kNonceBytes + 4;
@@ -359,8 +390,12 @@ bool sealInviteFrame(const DeviceIdentity& sender,
                      const std::array<std::uint8_t, 32>& recipient_x25519_pub,
                      const InviteShape& shape, std::uint32_t epoch,
                      std::span<const std::uint8_t> plaintext,
-                     std::vector<std::uint8_t>& invite_out, std::string* error_out) {
+                     std::vector<std::uint8_t>& invite_out, std::string* error_out,
+                     std::uint8_t wire_version = kWireVersion) {
     invite_out.clear();
+    if (wire_version == 0 || wire_version > shape.max_version) {
+        return failWith(error_out, "unsupported pairing invite version");
+    }
     if (shape.has_epoch && epoch == 0) {
         return failWith(error_out, "epoch 0 is never a real epoch");
     }
@@ -399,7 +434,7 @@ bool sealInviteFrame(const DeviceIdentity& sender,
     frame.reserve(invitePrefixBytes(shape) + plaintext.size() + kTagBytes +
                   kInviteSignatureBytes);
     appendBytes(frame, shape.magic);
-    frame.push_back(kWireVersion);
+    frame.push_back(wire_version);
     if (shape.has_epoch) {
         appendBe32(frame, epoch);
     }
@@ -437,9 +472,12 @@ bool openInviteFrame(const DeviceIdentity& recipient,
                      const std::array<std::uint8_t, 32>& expected_sender_ed25519_pub,
                      const InviteShape& shape, std::span<const std::uint8_t> invite,
                      std::uint32_t& epoch_out, SecretBytes& plaintext_out,
-                     std::string* error_out) {
+                     std::string* error_out, std::uint8_t* version_out = nullptr) {
     plaintext_out.clear();
     epoch_out = 0;
+    if (version_out != nullptr) {
+        *version_out = 0;
+    }
     const std::size_t prefix_bytes = invitePrefixBytes(shape);
     if (invite.size() < prefix_bytes + kTagBytes + kInviteSignatureBytes) {
         return failWith(error_out, "pairing invite is too short");
@@ -450,8 +488,12 @@ bool openInviteFrame(const DeviceIdentity& recipient,
     if (std::memcmp(invite.data(), shape.magic.data(), shape.magic.size()) != 0) {
         return failWith(error_out, "pairing invite has the wrong magic");
     }
-    if (invite[shape.magic.size()] != kWireVersion) {
+    const std::uint8_t wire_version = invite[shape.magic.size()];
+    if (wire_version == 0 || wire_version > shape.max_version) {
         return failWith(error_out, "unsupported pairing invite version");
+    }
+    if (version_out != nullptr) {
+        *version_out = wire_version;
     }
 
     std::size_t offset = shape.magic.size() + 1;
@@ -527,6 +569,62 @@ bool openInviteFrame(const DeviceIdentity& recipient,
 }
 
 }  // namespace
+
+// --------------------------------------------------- raw Ed25519 seed helpers --
+
+bool deriveEd25519PublicKeyFromSeed(std::span<const std::uint8_t> seed32,
+                                    std::array<std::uint8_t, 32>& pub_out,
+                                    std::string* error_out) {
+    pub_out.fill(0);
+    if (seed32.size() != kEd25519PrivateKeyBytes) {
+        return failWith(error_out, "Ed25519 seed must be exactly 32 bytes");
+    }
+    PkeyPtr pkey(EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, nullptr, seed32.data(),
+                                              seed32.size()),
+                 &EVP_PKEY_free);
+    if (pkey == nullptr) {
+        return failWith(error_out, "EVP_PKEY_new_raw_private_key(ED25519) failed");
+    }
+    std::size_t public_len = pub_out.size();
+    if (EVP_PKEY_get_raw_public_key(pkey.get(), pub_out.data(), &public_len) != 1 ||
+        public_len != pub_out.size()) {
+        pub_out.fill(0);
+        return failWith(error_out, "EVP_PKEY_get_raw_public_key(ED25519) failed");
+    }
+    return true;
+}
+
+bool signEd25519WithSeed(std::span<const std::uint8_t> seed32,
+                         std::span<const std::uint8_t> message,
+                         std::array<std::uint8_t, 64>& sig_out, std::string* error_out) {
+    sig_out.fill(0);
+    if (seed32.size() != kEd25519PrivateKeyBytes) {
+        return failWith(error_out, "Ed25519 seed must be exactly 32 bytes");
+    }
+    if (message.size() > static_cast<std::size_t>(INT_MAX)) {
+        return failWith(error_out, "message is too large to sign");
+    }
+    PkeyPtr pkey(EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, nullptr, seed32.data(),
+                                              seed32.size()),
+                 &EVP_PKEY_free);
+    if (pkey == nullptr) {
+        return failWith(error_out, "EVP_PKEY_new_raw_private_key(ED25519) failed");
+    }
+    MdCtxPtr ctx(EVP_MD_CTX_new(), &EVP_MD_CTX_free);
+    if (ctx == nullptr) {
+        return failWith(error_out, "EVP_MD_CTX_new failed");
+    }
+    if (EVP_DigestSignInit(ctx.get(), nullptr, nullptr, nullptr, pkey.get()) != 1) {
+        return failWith(error_out, "EVP_DigestSignInit(ED25519) failed");
+    }
+    std::size_t sig_len = sig_out.size();
+    if (EVP_DigestSign(ctx.get(), sig_out.data(), &sig_len, message.data(), message.size()) != 1 ||
+        sig_len != sig_out.size()) {
+        sig_out.fill(0);
+        return failWith(error_out, "EVP_DigestSign(ED25519) failed");
+    }
+    return true;
+}
 
 // ------------------------------------------------------------ DeviceIdentity --
 
@@ -903,11 +1001,16 @@ bool sealKeyringInvite(const DeviceIdentity& sender,
                        const std::array<std::uint8_t, 32>& recipient_x25519_pub,
                        const EpochKeyring& keyring, const std::string& topic_id_hex,
                        const TrustedPeerSet& roster, std::vector<std::uint8_t>& invite_out,
-                       std::string* error_out) {
+                       std::string* error_out,
+                       const std::array<std::uint8_t, 32>* authority_ed25519_pub) {
     invite_out.clear();
     if (!isTopicIdHex(topic_id_hex)) {
         return failWith(error_out, "topic id must be 64 lowercase hex characters");
     }
+    const bool carries_authority =
+        authority_ed25519_pub != nullptr &&
+        !std::all_of(authority_ed25519_pub->begin(), authority_ed25519_pub->end(),
+                     [](std::uint8_t byte) { return byte == 0; });
     const std::vector<std::uint32_t> epochs = keyring.epochs();
     std::vector<DeviceIdentity::PublicPeer> peers = roster.list();
     if (epochs.empty() || epochs.size() > kMaxInviteEpochKeys) {
@@ -927,7 +1030,8 @@ bool sealKeyringInvite(const DeviceIdentity& sender,
     }
 
     const std::size_t payload_bytes = kTopicIdHexBytes + 2 + epochs.size() * kKeyringEpochEntryBytes +
-                                      4 + peers.size() * kKeyringPeerEntryBytes;
+                                      4 + peers.size() * kKeyringPeerEntryBytes +
+                                      (carries_authority ? 32 : 0);
     std::size_t digest_bytes = 0;
     for (const DeviceIdentity::PublicPeer& peer : peers) {
         if (peer.frozen_frame_digests.size() > kMaxFrozenFrameDigests) {
@@ -975,8 +1079,13 @@ bool sealKeyringInvite(const DeviceIdentity& sender,
             cursor += digest.size();
         }
     }
+    if (carries_authority) {
+        std::memcpy(cursor, authority_ed25519_pub->data(), authority_ed25519_pub->size());
+        cursor += authority_ed25519_pub->size();
+    }
     if (!sealInviteFrame(sender, recipient_x25519_pub, kKeyringInviteShape, 0, plaintext.view(),
-                         invite_out, error_out)) {
+                         invite_out, error_out,
+                         carries_authority ? kWireVersionV2 : kWireVersion)) {
         return false;
     }
     if (invite_out.size() > kMaxKeyringInviteBytes) {
@@ -990,7 +1099,8 @@ bool unsealKeyringInvite(const DeviceIdentity& recipient,
                          const std::array<std::uint8_t, 32>& expected_sender_ed25519_pub,
                          std::span<const std::uint8_t> invite, EpochKeyring& keyring_out,
                          std::string& topic_id_hex_out, TrustedPeerSet& roster_out,
-                         std::string* error_out) {
+                         std::string* error_out,
+                         std::array<std::uint8_t, 32>* authority_ed25519_pub_out) {
     // A `KDP2` frame carries the whole household roster, so a device that
     // already has one must never adopt one from a sender it does not currently
     // trust: a revoked (or simply unknown) device could otherwise re-admit
@@ -1009,8 +1119,9 @@ bool unsealKeyringInvite(const DeviceIdentity& recipient,
     // and roster exactly as they were.
     SecretBytes plaintext;
     std::uint32_t unused_epoch = 0;
+    std::uint8_t wire_version = 0;
     if (!openInviteFrame(recipient, expected_sender_ed25519_pub, kKeyringInviteShape, invite,
-                         unused_epoch, plaintext, error_out)) {
+                         unused_epoch, plaintext, error_out, &wire_version)) {
         return false;
     }
     const std::span<const std::uint8_t> body = plaintext.view();
@@ -1103,6 +1214,35 @@ bool unsealKeyringInvite(const DeviceIdentity& recipient,
         }
         parsed_peers.push_back(std::move(peer));
     }
+    std::array<std::uint8_t, 32> parsed_authority{};
+    if (wire_version == kWireVersionV2) {
+        if (body.size() - offset != 32) {
+            wipeString(topic);
+            return failWith(error_out,
+                            body.size() - offset < 32
+                                ? "keyring invite v2 authority key is truncated"
+                                : "keyring invite payload has trailing bytes");
+        }
+        std::copy_n(body.data() + offset, parsed_authority.size(), parsed_authority.begin());
+        offset += parsed_authority.size();
+        if (std::all_of(parsed_authority.begin(), parsed_authority.end(),
+                        [](std::uint8_t byte) { return byte == 0; })) {
+            wipeString(topic);
+            return failWith(error_out, "keyring invite v2 carries an all-zero authority key");
+        }
+        if (authority_ed25519_pub_out != nullptr) {
+            const bool already_set =
+                !std::all_of(authority_ed25519_pub_out->begin(), authority_ed25519_pub_out->end(),
+                             [](std::uint8_t byte) { return byte == 0; });
+            if (already_set &&
+                CRYPTO_memcmp(authority_ed25519_pub_out->data(), parsed_authority.data(),
+                              parsed_authority.size()) != 0) {
+                wipeString(topic);
+                return failWith(error_out,
+                                "keyring invite authority key contradicts the local key");
+            }
+        }
+    }
     if (offset != body.size()) {
         wipeString(topic);
         return failWith(error_out, "keyring invite payload has trailing bytes");
@@ -1152,6 +1292,311 @@ bool unsealKeyringInvite(const DeviceIdentity& recipient,
     }
 
     topic_id_hex_out = std::move(topic);
+    if (authority_ed25519_pub_out != nullptr) {
+        if (wire_version == kWireVersionV2) {
+            *authority_ed25519_pub_out = parsed_authority;
+        } else {
+            authority_ed25519_pub_out->fill(0);
+        }
+    }
+    return true;
+}
+
+// ------------------------------------------------------------- KDK1 frames --
+
+namespace {
+
+constexpr std::size_t kKeyUpdateFixedPrefixBytes =
+    4 + 1 + 4 + kDeviceIdHexBytes + 32 + 8;
+constexpr std::size_t kKeyUpdateMaxCidBytes = 256;
+
+bool recoveryWrapMatchesCid(const std::string& cid, std::span<const std::uint8_t> wrap_bytes) {
+    std::string local_cid;
+    std::string remote_cid;
+    if (!splitStorageLocator(cid, local_cid, remote_cid)) {
+        return false;
+    }
+    return std::string(kCidPrefix) + sha256Hex(wrap_bytes) == local_cid;
+}
+
+}  // namespace
+
+bool parseKeyUpdateFrameWire(std::span<const std::uint8_t> wire, KeyUpdateFrame& out,
+                             std::string* error_out) {
+    out = KeyUpdateFrame{};
+    if (wire.size() < kKeyUpdateFixedPrefixBytes + 2 + 2 + 2 + 4 + 2 * kSignatureBytes) {
+        return failWith(error_out, "key update frame is too short");
+    }
+    if (wire.size() > kMaxKeyUpdateFrameBytes) {
+        return failWith(error_out, "key update frame exceeds the maximum frame size");
+    }
+    if (std::memcmp(wire.data(), kKeyUpdateMagic, sizeof(kKeyUpdateMagic)) != 0) {
+        return failWith(error_out, "key update frame has the wrong magic");
+    }
+    if (wire[sizeof(kKeyUpdateMagic)] != kWireVersionV2) {
+        return failWith(error_out, "unsupported key update frame version");
+    }
+
+    std::size_t offset = sizeof(kKeyUpdateMagic) + 1;
+    out.target_epoch = readBe32(wire, offset);
+    offset += 4;
+    if (out.target_epoch == 0) {
+        return failWith(error_out, "key update frame carries epoch 0");
+    }
+
+    out.recipient_device_id.assign(reinterpret_cast<const char*>(wire.data() + offset),
+                                   kDeviceIdHexBytes);
+    offset += kDeviceIdHexBytes;
+    if (!isLowerHexFixed(out.recipient_device_id, kDeviceIdHexBytes)) {
+        return failWith(error_out, "key update frame carries a malformed recipient device id");
+    }
+
+    std::copy_n(wire.data() + offset, out.sender_ed25519_pub.size(),
+                out.sender_ed25519_pub.begin());
+    offset += out.sender_ed25519_pub.size();
+
+    out.timestamp_ms = readBe64(wire, offset);
+    offset += 8;
+
+    if (wire.size() - offset < 2) {
+        return failWith(error_out, "key update frame recovery wrap CID length is truncated");
+    }
+    const std::size_t wrap_cid_len = readBe16(wire, offset);
+    offset += 2;
+    if (wrap_cid_len == 0 || wrap_cid_len > kKeyUpdateMaxCidBytes) {
+        return failWith(error_out, "key update frame recovery wrap CID is malformed");
+    }
+    if (wire.size() - offset < wrap_cid_len) {
+        return failWith(error_out, "key update frame recovery wrap CID is truncated");
+    }
+    out.recovery_wrap_cid.assign(reinterpret_cast<const char*>(wire.data() + offset),
+                                 wrap_cid_len);
+    offset += wrap_cid_len;
+    if (!isValidStorageLocator(out.recovery_wrap_cid)) {
+        return failWith(error_out, "key update frame carries a malformed recovery wrap CID");
+    }
+
+    if (wire.size() - offset < 2) {
+        return failWith(error_out, "key update frame recovery wrap length is truncated");
+    }
+    const std::size_t wrap_bytes_len = readBe16(wire, offset);
+    offset += 2;
+    if (wrap_bytes_len == 0 || wrap_bytes_len > kMaxRecoveryWrapInlineBytes) {
+        return failWith(error_out, "key update frame recovery wrap bytes are unusable");
+    }
+    if (wire.size() - offset < wrap_bytes_len) {
+        return failWith(error_out, "key update frame recovery wrap bytes are truncated");
+    }
+    out.recovery_wrap_bytes.assign(wire.data() + offset, wire.data() + offset + wrap_bytes_len);
+    offset += wrap_bytes_len;
+    if (!recoveryWrapMatchesCid(out.recovery_wrap_cid, out.recovery_wrap_bytes)) {
+        return failWith(error_out, "key update frame recovery wrap does not match its CID");
+    }
+
+    if (wire.size() - offset < 2) {
+        return failWith(error_out, "key update frame KDP2 blob CID length is truncated");
+    }
+    const std::size_t kdp2_cid_len = readBe16(wire, offset);
+    offset += 2;
+    if (kdp2_cid_len > kKeyUpdateMaxCidBytes) {
+        return failWith(error_out, "key update frame KDP2 blob CID is too long");
+    }
+    if (wire.size() - offset < kdp2_cid_len) {
+        return failWith(error_out, "key update frame KDP2 blob CID is truncated");
+    }
+    out.kdp2_blob_cid.assign(reinterpret_cast<const char*>(wire.data() + offset), kdp2_cid_len);
+    offset += kdp2_cid_len;
+    if (!out.kdp2_blob_cid.empty() && !isValidStorageLocator(out.kdp2_blob_cid)) {
+        return failWith(error_out, "key update frame carries a malformed KDP2 blob CID");
+    }
+
+    if (wire.size() - offset < 4) {
+        return failWith(error_out, "key update frame KDP2 length is truncated");
+    }
+    const std::uint32_t kdp2_len = readBe32(wire, offset);
+    offset += 4;
+    if (kdp2_len > kMaxKeyringInviteBytes) {
+        return failWith(error_out, "key update frame declares an unusable KDP2 length");
+    }
+    if (wire.size() - offset < kdp2_len) {
+        return failWith(error_out, "key update frame KDP2 invite is truncated");
+    }
+    const std::size_t after_kdp2 = offset + kdp2_len;
+    const std::size_t trailing = wire.size() - after_kdp2;
+    if (trailing != 2 * kSignatureBytes) {
+        return failWith(error_out,
+                        trailing < 2 * kSignatureBytes
+                            ? "key update frame signatures are truncated"
+                            : "key update frame has trailing bytes");
+    }
+    if (kdp2_len > 0) {
+        if (kdp2_len < sizeof(kKeyringInviteMagic) ||
+            std::memcmp(wire.data() + offset, kKeyringInviteMagic,
+                        sizeof(kKeyringInviteMagic)) != 0) {
+            return failWith(error_out, "key update frame does not carry a KDP2 invite");
+        }
+        out.kdp2_invite.assign(wire.data() + offset, wire.data() + after_kdp2);
+    }
+    const bool has_blob_cid = !out.kdp2_blob_cid.empty();
+    const bool has_inline_invite = !out.kdp2_invite.empty();
+    if (has_blob_cid == has_inline_invite) {
+        return failWith(
+            error_out,
+            "key update frame must carry exactly one of KDP2 blob CID or inline invite");
+    }
+    std::copy_n(wire.data() + after_kdp2, out.authority_signature.size(),
+                out.authority_signature.begin());
+    std::copy_n(wire.data() + after_kdp2 + kSignatureBytes, out.signature.size(),
+                out.signature.begin());
+    return true;
+}
+
+bool encodeKeyUpdateFrame(const DeviceIdentity& sender,
+                          std::span<const std::uint8_t> authority_seed32,
+                          const std::string& topic_id_hex,
+                          const std::string& recipient_device_id, std::uint32_t target_epoch,
+                          std::uint64_t timestamp_ms, const std::string& recovery_wrap_cid,
+                          std::span<const std::uint8_t> recovery_wrap_bytes,
+                          const std::string& kdp2_blob_cid,
+                          std::span<const std::uint8_t> kdp2_invite,
+                          std::vector<std::uint8_t>& wire_out, std::string* error_out) {
+    wire_out.clear();
+    if (!isTopicIdHex(topic_id_hex)) {
+        return failWith(error_out, "topic id must be 64 lowercase hex characters");
+    }
+    if (authority_seed32.size() != kEd25519PrivateKeyBytes) {
+        return failWith(error_out, "household authority seed must be exactly 32 bytes");
+    }
+    if (!isLowerHexFixed(recipient_device_id, kDeviceIdHexBytes)) {
+        return failWith(error_out, "recipient device id must be 16 lowercase hex characters");
+    }
+    if (target_epoch == 0) {
+        return failWith(error_out, "key update frame target epoch must be at least 1");
+    }
+    if (recovery_wrap_cid.empty() || recovery_wrap_cid.size() > kKeyUpdateMaxCidBytes) {
+        return failWith(error_out, "key update frame recovery wrap CID is malformed");
+    }
+    if (!isValidStorageLocator(recovery_wrap_cid)) {
+        return failWith(error_out, "key update frame carries a malformed recovery wrap CID");
+    }
+    if (recovery_wrap_bytes.empty() ||
+        recovery_wrap_bytes.size() > kMaxRecoveryWrapInlineBytes) {
+        return failWith(error_out, "key update frame recovery wrap bytes are unusable");
+    }
+    if (!recoveryWrapMatchesCid(recovery_wrap_cid, recovery_wrap_bytes)) {
+        return failWith(error_out, "key update frame recovery wrap does not match its CID");
+    }
+    if (kdp2_blob_cid.size() > kKeyUpdateMaxCidBytes) {
+        return failWith(error_out, "key update frame KDP2 blob CID is too long");
+    }
+    if (!kdp2_blob_cid.empty() && !isValidStorageLocator(kdp2_blob_cid)) {
+        return failWith(error_out, "key update frame carries a malformed KDP2 blob CID");
+    }
+    if (kdp2_invite.size() > kMaxKeyringInviteBytes) {
+        return failWith(error_out, "key update frame needs a bounded KDP2 invite");
+    }
+    const bool has_blob_cid = !kdp2_blob_cid.empty();
+    const bool has_inline_invite = !kdp2_invite.empty();
+    if (has_blob_cid == has_inline_invite) {
+        return failWith(
+            error_out,
+            "key update frame must carry exactly one of KDP2 blob CID or inline invite");
+    }
+    if (has_inline_invite &&
+        (kdp2_invite.size() < sizeof(kKeyringInviteMagic) ||
+         std::memcmp(kdp2_invite.data(), kKeyringInviteMagic,
+                     sizeof(kKeyringInviteMagic)) != 0)) {
+        return failWith(error_out, "key update frame invite does not start with KDP2");
+    }
+    const std::size_t total_bytes = kKeyUpdateFixedPrefixBytes + 2 + recovery_wrap_cid.size() +
+                                    2 + recovery_wrap_bytes.size() + 2 + kdp2_blob_cid.size() +
+                                    4 + kdp2_invite.size() + 2 * kSignatureBytes;
+    if (total_bytes > kMaxKeyUpdateFrameBytes) {
+        return failWith(error_out, "key update frame exceeds the maximum frame size");
+    }
+
+    std::vector<std::uint8_t> frame;
+    frame.reserve(total_bytes);
+    appendBytes(frame, std::span<const std::uint8_t>(
+                           reinterpret_cast<const std::uint8_t*>(kKeyUpdateMagic),
+                           sizeof(kKeyUpdateMagic)));
+    frame.push_back(kWireVersionV2);
+    appendBe32(frame, target_epoch);
+    appendAscii(frame, recipient_device_id);
+    appendBytes(frame, sender.ed25519PublicKey());
+    appendBe64(frame, timestamp_ms);
+    appendBe16(frame, static_cast<std::uint16_t>(recovery_wrap_cid.size()));
+    appendAscii(frame, recovery_wrap_cid);
+    appendBe16(frame, static_cast<std::uint16_t>(recovery_wrap_bytes.size()));
+    appendBytes(frame, recovery_wrap_bytes);
+    appendBe16(frame, static_cast<std::uint16_t>(kdp2_blob_cid.size()));
+    appendAscii(frame, kdp2_blob_cid);
+    appendBe32(frame, static_cast<std::uint32_t>(kdp2_invite.size()));
+    if (!kdp2_invite.empty()) {
+        appendBytes(frame, kdp2_invite);
+    }
+
+    const std::array<std::uint8_t, 32> authority_digest = domainDigest(
+        std::string_view(kKeyUpdateAuthorityDomain, sizeof(kKeyUpdateAuthorityDomain) - 1),
+        topic_id_hex, std::span<const std::uint8_t>(frame.data(), frame.size()));
+    std::array<std::uint8_t, kSignatureBytes> authority_signature{};
+    if (!signEd25519WithSeed(authority_seed32, authority_digest, authority_signature,
+                             error_out)) {
+        return false;
+    }
+    appendBytes(frame, authority_signature);
+
+    const std::array<std::uint8_t, 32> digest = domainDigest(
+        std::string_view(kKeyUpdateSignatureDomain, sizeof(kKeyUpdateSignatureDomain) - 1),
+        topic_id_hex, std::span<const std::uint8_t>(frame.data(), frame.size()));
+    std::array<std::uint8_t, kSignatureBytes> signature{};
+    if (!sender.signEd25519(digest, signature, error_out)) {
+        return false;
+    }
+    appendBytes(frame, signature);
+    wire_out = std::move(frame);
+    return true;
+}
+
+bool decodeAndVerifyKeyUpdateFrame(const std::string& expected_topic_id_hex,
+                                   const std::array<std::uint8_t, 32>& expected_authority_pub,
+                                   const TrustedPeerSet& trusted_peers,
+                                   std::span<const std::uint8_t> wire, KeyUpdateFrame& out,
+                                   std::string* error_out) {
+    out = KeyUpdateFrame{};
+    if (!isTopicIdHex(expected_topic_id_hex)) {
+        return failWith(error_out, "expected topic id must be 64 lowercase hex characters");
+    }
+    if (std::all_of(expected_authority_pub.begin(), expected_authority_pub.end(),
+                    [](std::uint8_t byte) { return byte == 0; })) {
+        return failWith(error_out, "household authority public key is not configured");
+    }
+    if (!parseKeyUpdateFrameWire(wire, out, error_out)) {
+        return false;
+    }
+    if (!recoveryWrapMatchesCid(out.recovery_wrap_cid, out.recovery_wrap_bytes)) {
+        return failWith(error_out, "key update frame recovery wrap does not match its CID");
+    }
+    if (!trusted_peers.isCurrentlyActive(out.sender_ed25519_pub)) {
+        return failWith(error_out, "key update sender is not a currently active trusted peer");
+    }
+    const std::span<const std::uint8_t> signed_prefix(wire.data(),
+                                                      wire.size() - kSignatureBytes);
+    const std::array<std::uint8_t, 32> digest = domainDigest(
+        std::string_view(kKeyUpdateSignatureDomain, sizeof(kKeyUpdateSignatureDomain) - 1),
+        expected_topic_id_hex, signed_prefix);
+    if (!DeviceIdentity::verifyEd25519(out.sender_ed25519_pub, digest, out.signature)) {
+        return failWith(error_out, "key update frame signature does not verify");
+    }
+    const std::span<const std::uint8_t> authority_prefix(
+        wire.data(), wire.size() - 2 * kSignatureBytes);
+    const std::array<std::uint8_t, 32> authority_digest = domainDigest(
+        std::string_view(kKeyUpdateAuthorityDomain, sizeof(kKeyUpdateAuthorityDomain) - 1),
+        expected_topic_id_hex, authority_prefix);
+    if (!DeviceIdentity::verifyEd25519(expected_authority_pub, authority_digest,
+                                       out.authority_signature)) {
+        return failWith(error_out, "key update frame authority signature does not verify");
+    }
     return true;
 }
 

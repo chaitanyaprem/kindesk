@@ -31,6 +31,17 @@
 
 namespace kindesk {
 
+/// Derives the 32-byte Ed25519 public key from a raw 32-byte Ed25519 seed,
+/// using OpenSSL's `EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, ...)`.
+bool deriveEd25519PublicKeyFromSeed(std::span<const std::uint8_t> seed32,
+                                    std::array<std::uint8_t, 32>& pub_out,
+                                    std::string* error_out);
+
+/// Signs `message` with a raw 32-byte Ed25519 seed (pure Ed25519, no prehash).
+bool signEd25519WithSeed(std::span<const std::uint8_t> seed32,
+                         std::span<const std::uint8_t> message,
+                         std::array<std::uint8_t, 64>& sig_out, std::string* error_out);
+
 /// A device's long-lived signing and key-agreement identity.
 ///
 /// Non-copyable and non-movable: the private keys are wiped by the destructor,
@@ -242,7 +253,8 @@ bool sealKeyringInvite(const DeviceIdentity& sender,
                        const std::array<std::uint8_t, 32>& recipient_x25519_pub,
                        const EpochKeyring& keyring, const std::string& topic_id_hex,
                        const TrustedPeerSet& roster, std::vector<std::uint8_t>& invite_out,
-                       std::string* error_out);
+                       std::string* error_out,
+                       const std::array<std::uint8_t, 32>* authority_ed25519_pub = nullptr);
 
 /// Inverse of `sealKeyringInvite()`. Every key and every secret derived while
 /// opening the frame is wiped on every exit path.
@@ -266,7 +278,74 @@ bool unsealKeyringInvite(const DeviceIdentity& recipient,
                          const std::array<std::uint8_t, 32>& expected_sender_ed25519_pub,
                          std::span<const std::uint8_t> invite, EpochKeyring& keyring_out,
                          std::string& topic_id_hex_out, TrustedPeerSet& roster_out,
-                         std::string* error_out);
+                         std::string* error_out,
+                         std::array<std::uint8_t, 32>* authority_ed25519_pub_out = nullptr);
+
+// ------------------------------------------------------------- KDK1 frames --
+
+/// `"KDK1"` + version(2) + target_epoch(4) + recipient_device_id(16) +
+/// sender_ed25519_pub(32) + timestamp_ms(8) + wrap_cid_len(2) +
+/// recovery_wrap_cid + wrap_bytes_len(2) + recovery_wrap_bytes +
+/// kdp2_cid_len(2) + kdp2_blob_cid + kdp2_len(4) + kdp2_invite +
+/// authority_signature(64) + signature(64).
+///
+/// A `KDK1` frame is an over-the-wire encrypted epoch-rotation update: it
+/// carries a `KDP2` keyring invite sealed to exactly one recipient device, so
+/// only that recipient can open it. The recipient device id lets every other
+/// peer drop a non-matching frame in O(1) without doing any ECDH. The
+/// `authority_signature` proves possession of the offline 24-word recovery
+/// phrase, so a compromised active peer cannot forge a rotation or revocation.
+///
+/// A `KDP2` that would push the frame past `kMaxKeyUpdateFrameBytes` (a large
+/// revocation roster) is offloaded to Storage as an already-sealed blob and
+/// referenced by `kdp2_blob_cid`; exactly one of `kdp2_blob_cid` or
+/// `kdp2_invite` is non-empty.
+constexpr std::size_t kMaxKeyUpdateFrameBytes = 140u * 1024u;
+constexpr std::size_t kMaxRecoveryWrapInlineBytes = 4096;
+
+struct KeyUpdateFrame {
+    std::uint32_t target_epoch = 0;
+    std::string recipient_device_id;
+    std::array<std::uint8_t, 32> sender_ed25519_pub{};
+    std::uint64_t timestamp_ms = 0;
+    std::string recovery_wrap_cid;
+    std::vector<std::uint8_t> recovery_wrap_bytes;
+    std::string kdp2_blob_cid;
+    std::vector<std::uint8_t> kdp2_invite;
+    std::array<std::uint8_t, 64> authority_signature{};
+    std::array<std::uint8_t, 64> signature{};
+};
+
+/// Strictly bounds-checked structural parse of a `KDK1` frame. Performs no
+/// trust or signature check — see `decodeAndVerifyKeyUpdateFrame`.
+bool parseKeyUpdateFrameWire(std::span<const std::uint8_t> wire, KeyUpdateFrame& out,
+                             std::string* error_out);
+
+/// Signs `kdp2_invite` (or an offloaded `kdp2_blob_cid`) into a `KDK1` frame
+/// addressed to `recipient_device_id`.
+///
+/// Requires `recovery_wrap_cid` to be a valid storage locator whose local CID
+/// matches `"kdc1_" + sha256Hex(recovery_wrap_bytes)`, exactly one of
+/// `kdp2_blob_cid` / `kdp2_invite` to be non-empty, and a total frame size
+/// within `kMaxKeyUpdateFrameBytes`.
+bool encodeKeyUpdateFrame(const DeviceIdentity& sender,
+                          std::span<const std::uint8_t> authority_seed32,
+                          const std::string& topic_id_hex,
+                          const std::string& recipient_device_id, std::uint32_t target_epoch,
+                          std::uint64_t timestamp_ms, const std::string& recovery_wrap_cid,
+                          std::span<const std::uint8_t> recovery_wrap_bytes,
+                          const std::string& kdp2_blob_cid,
+                          std::span<const std::uint8_t> kdp2_invite,
+                          std::vector<std::uint8_t>& wire_out, std::string* error_out);
+
+/// Parses, trust-checks (currently-active sender only) and verifies a `KDK1`
+/// frame over `expected_topic_id_hex`, including its outer device signature and
+/// its household-authority signature under `expected_authority_pub`.
+bool decodeAndVerifyKeyUpdateFrame(const std::string& expected_topic_id_hex,
+                                   const std::array<std::uint8_t, 32>& expected_authority_pub,
+                                   const TrustedPeerSet& trusted_peers,
+                                   std::span<const std::uint8_t> wire, KeyUpdateFrame& out,
+                                   std::string* error_out);
 
 // --------------------------------------------------------------- KDS1 frames --
 

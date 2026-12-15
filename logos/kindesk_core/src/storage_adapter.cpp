@@ -115,6 +115,64 @@ bool isValidCid(const std::string& cid) {
     return true;
 }
 
+bool isValidRemoteStorageCid(const std::string& remote_cid) {
+    if (remote_cid.empty() || remote_cid.size() > kMaxRemoteStorageCidLength) {
+        return false;
+    }
+    for (const char c : remote_cid) {
+        const bool allowed = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
+                             (c >= 'A' && c <= 'Z') || c == '_' || c == '-';
+        if (!allowed) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool splitStorageLocator(const std::string& locator, std::string& local_cid_out,
+                         std::string& remote_cid_out) {
+    local_cid_out.clear();
+    remote_cid_out.clear();
+    const std::size_t at = locator.find('@');
+    if (at == std::string::npos) {
+        if (!isValidCid(locator)) {
+            return false;
+        }
+        local_cid_out = locator;
+        return true;
+    }
+    if (locator.find('@', at + 1) != std::string::npos) {
+        return false;
+    }
+    const std::string local = locator.substr(0, at);
+    const std::string remote = locator.substr(at + 1);
+    if (!isValidCid(local) || !isValidRemoteStorageCid(remote)) {
+        return false;
+    }
+    local_cid_out = local;
+    remote_cid_out = remote;
+    return true;
+}
+
+bool isValidStorageLocator(const std::string& locator) {
+    std::string local;
+    std::string remote;
+    return splitStorageLocator(locator, local, remote);
+}
+
+std::string formatStorageLocator(const std::string& local_cid, const std::string& remote_cid) {
+    if (!isValidCid(local_cid)) {
+        return std::string();
+    }
+    if (remote_cid.empty()) {
+        return local_cid;
+    }
+    if (!isValidRemoteStorageCid(remote_cid)) {
+        return std::string();
+    }
+    return local_cid + "@" + remote_cid;
+}
+
 LocalDirStorageAdapter::LocalDirStorageAdapter(std::string root_dir)
     : root_dir_(std::move(root_dir)) {
     std::string ignored;
@@ -127,6 +185,13 @@ std::string LocalDirStorageAdapter::shardDir(const std::string& cid) const {
 
 std::string LocalDirStorageAdapter::blobPath(const std::string& cid) const {
     return shardDir(cid) + "/" + cid;
+}
+
+std::string LocalDirStorageAdapter::blobPathForCid(const std::string& cid) const {
+    if (!isValidCid(cid)) {
+        return std::string();
+    }
+    return blobPath(cid);
 }
 
 bool LocalDirStorageAdapter::putBlob(std::span<const std::uint8_t> sealed_bytes,
@@ -188,10 +253,12 @@ bool LocalDirStorageAdapter::getBlob(const std::string& cid,
                                      std::string& error_out) {
     bytes_out.clear();
     error_out.clear();
-    if (!isValidCid(cid)) {
+    std::string local_cid;
+    std::string remote_cid;
+    if (!splitStorageLocator(cid, local_cid, remote_cid)) {
         return fail(error_out, "malformed CID");
     }
-    const std::string path = blobPath(cid);
+    const std::string path = blobPath(local_cid);
     const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) {
         return fail(error_out, errnoText("open " + path));
@@ -223,7 +290,7 @@ bool LocalDirStorageAdapter::getBlob(const std::string& cid,
     ::close(fd);
 
     // Fail closed: the bytes must hash back to the CID that was requested.
-    if (std::string(kCidPrefix) + sha256Hex(bytes) != cid) {
+    if (std::string(kCidPrefix) + sha256Hex(bytes) != local_cid) {
         bytes.clear();
         return fail(error_out, "blob content does not match its CID: " + cid);
     }
@@ -232,21 +299,25 @@ bool LocalDirStorageAdapter::getBlob(const std::string& cid,
 }
 
 bool LocalDirStorageAdapter::hasBlob(const std::string& cid) const {
-    if (!isValidCid(cid)) {
+    std::string local_cid;
+    std::string remote_cid;
+    if (!splitStorageLocator(cid, local_cid, remote_cid)) {
         return false;
     }
     struct stat st {};
-    if (::lstat(blobPath(cid).c_str(), &st) != 0) {
+    if (::lstat(blobPath(local_cid).c_str(), &st) != 0) {
         return false;
     }
     return S_ISREG(st.st_mode);
 }
 
 bool LocalDirStorageAdapter::verifyBlob(const std::string& cid) const {
-    if (!isValidCid(cid)) {
+    std::string local_cid;
+    std::string remote_cid;
+    if (!splitStorageLocator(cid, local_cid, remote_cid)) {
         return false;
     }
-    const std::string path = blobPath(cid);
+    const std::string path = blobPath(local_cid);
     const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) {
         return false;
@@ -283,7 +354,7 @@ bool LocalDirStorageAdapter::verifyBlob(const std::string& cid) const {
     if (!hasher.finalHex(digest)) {
         return false;
     }
-    return std::string(kCidPrefix) + digest == cid;
+    return std::string(kCidPrefix) + digest == local_cid;
 }
 
 std::vector<std::string> LocalDirStorageAdapter::listAllCids() const {
@@ -317,7 +388,7 @@ std::vector<std::string> LocalDirStorageAdapter::listAllCids() const {
 bool LocalDirStorageAdapter::saveLatestManifestCid(const std::string& cid,
                                                    std::string& error_out) const {
     error_out.clear();
-    if (!isValidCid(cid)) {
+    if (!isValidStorageLocator(cid)) {
         return fail(error_out, "malformed manifest CID");
     }
     const std::string path = root_dir_ + "/" + kLatestManifestName;
@@ -354,7 +425,7 @@ bool LocalDirStorageAdapter::loadLatestManifestCid(std::string& cid_out,
     if (fd < 0) {
         return fail(error_out, errnoText("open " + path));
     }
-    char buffer[kCidLength + 2];
+    char buffer[kCidLength + 1 + kMaxRemoteStorageCidLength + 4];
     const ssize_t n = ::read(fd, buffer, sizeof(buffer));
     ::close(fd);
     if (n <= 0) {
@@ -364,7 +435,7 @@ bool LocalDirStorageAdapter::loadLatestManifestCid(std::string& cid_out,
     while (!raw.empty() && (raw.back() == '\n' || raw.back() == '\r')) {
         raw.pop_back();
     }
-    if (!isValidCid(raw)) {
+    if (!isValidStorageLocator(raw)) {
         return fail(error_out, "latest manifest pointer does not hold a valid CID");
     }
     cid_out = raw;

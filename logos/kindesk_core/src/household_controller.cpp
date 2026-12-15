@@ -43,7 +43,8 @@
 namespace kindesk {
 namespace {
 
-constexpr std::uint8_t kStatePayloadVersion = 1;
+constexpr std::uint8_t kStatePayloadVersion = 2;
+constexpr std::uint8_t kStatePayloadVersionV1 = 1;
 constexpr std::size_t kStatePadQuantum = 16u * 1024u;  // 16 KiB
 constexpr std::size_t kMaxStateFileBytes = 32u << 20;  // sanity cap on a read
 constexpr std::size_t kAuthSaltBytes = 32;
@@ -365,6 +366,22 @@ bool fileExists(const std::string& path) {
     return ::lstat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
 }
 
+bool cloneKeyringSnapshot(const EpochKeyring& source, EpochKeyring& out) {
+    for (const std::uint32_t epoch : source.epochs()) {
+        const EpochKey* held = source.find(epoch);
+        if (held == nullptr) {
+            continue;
+        }
+        EpochKey copy;
+        copy.epoch = held->epoch;
+        copy.secret = held->secret.clone();
+        if (!out.addEpochKey(std::move(copy))) {
+            return false;
+        }
+    }
+    return true;
+}
+
 std::string boolJson(bool value) { return value ? "true" : "false"; }
 
 }  // namespace
@@ -566,6 +583,9 @@ bool HouseholdController::sealStateLocked(std::string& error_out) const {
     if (topic_id_hex_.size() == kMaxStateTopicBytes) {
         expected_size += kMaxStateTopicBytes;
     }
+    if (joined_) {
+        expected_size += authority_pub_.size();
+    }
     expected_size += 4 + 4 + keyring_.size() * (4 + SecretKey32::kSize);
     const std::vector<DeviceIdentity::PublicPeer> roster = trusted_peers_.list();
     expected_size += 4;
@@ -600,6 +620,9 @@ bool HouseholdController::sealStateLocked(std::string& error_out) const {
         }
     } else {
         bytes.insert(bytes.end(), topic_id_hex_.begin(), topic_id_hex_.end());
+    }
+    if (joined_) {
+        bytes.insert(bytes.end(), authority_pub_.begin(), authority_pub_.end());
     }
 
     appendBe32(bytes, active_epoch_);
@@ -691,7 +714,8 @@ bool HouseholdController::openStateLocked(const SubKey& wrap_key, std::string& e
     ByteReader reader(plaintext.view());
     std::uint8_t version = 0;
     std::uint8_t joined = 0;
-    if (!reader.u8(version) || version != kStatePayloadVersion) {
+    if (!reader.u8(version) ||
+        (version != kStatePayloadVersion && version != kStatePayloadVersionV1)) {
         return setError(error_out, "local state has an unsupported version");
     }
     if (!reader.u8(joined) || joined > 1) {
@@ -706,12 +730,21 @@ bool HouseholdController::openStateLocked(const SubKey& wrap_key, std::string& e
     }
 
     std::string topic;
+    std::array<std::uint8_t, 32> parsed_authority{};
     if (joined == 1) {
         std::span<const std::uint8_t> topic_bytes;
         if (!reader.bytes(kMaxStateTopicBytes, topic_bytes)) {
             return setError(error_out, "local state is truncated at the topic id");
         }
         topic.assign(reinterpret_cast<const char*>(topic_bytes.data()), topic_bytes.size());
+        if (version == kStatePayloadVersion) {
+            std::span<const std::uint8_t> authority_bytes;
+            if (!reader.bytes(parsed_authority.size(), authority_bytes)) {
+                return setError(error_out, "local state is truncated at the authority key");
+            }
+            std::memcpy(parsed_authority.data(), authority_bytes.data(),
+                        parsed_authority.size());
+        }
     }
 
     std::uint32_t active_epoch = 0;
@@ -850,6 +883,7 @@ bool HouseholdController::openStateLocked(const SubKey& wrap_key, std::string& e
     keyring_ = std::move(keyring);
     trusted_peers_ = std::move(roster);
     topic_id_hex_ = std::move(topic);
+    authority_pub_ = parsed_authority;
     recovery_wrap_cids_ = std::move(parsed_cids);
     latest_backup_manifest_cid_ = std::move(manifest_cid);
     joined_ = (joined == 1);
@@ -872,6 +906,12 @@ bool HouseholdController::mintSessionLocked(std::string& session_token_out,
         return setError(error_out, "minted session token has an unusable length");
     }
     last_activity_ms_ = nowMsLocked();
+    {
+        std::lock_guard<std::mutex> token_guard(token_mu_);
+        fast_session_token_ = session_token_;
+        fast_last_activity_ms_ = last_activity_ms_;
+        ++fast_session_gen_;
+    }
     session_token_out = session_token_;
     return true;
 }
@@ -910,7 +950,53 @@ bool HouseholdController::validateSessionLocked(const std::string& session_token
     if (refresh_activity) {
         last_activity_ms_ = now;
     }
+    {
+        std::lock_guard<std::mutex> token_guard(token_mu_);
+        if (!fast_session_token_.empty()) {
+            fast_last_activity_ms_ = last_activity_ms_;
+        }
+    }
     return true;
+}
+
+bool HouseholdController::verifySessionTokenFast(const std::string& session_token,
+                                                 std::uint64_t* gen_out) const {
+    if (gen_out != nullptr) {
+        *gen_out = 0;
+    }
+    std::lock_guard<std::mutex> token_guard(token_mu_);
+    if (fast_session_token_.empty()) {
+        return false;
+    }
+    if (!constantTimeEquals(session_token, fast_session_token_)) {
+        return false;
+    }
+    if (gen_out != nullptr) {
+        *gen_out = fast_session_gen_;
+    }
+    return true;
+}
+
+std::uint64_t HouseholdController::currentSessionGenerationFast() const {
+    std::lock_guard<std::mutex> token_guard(token_mu_);
+    return fast_session_gen_;
+}
+
+std::uint64_t HouseholdController::remainingSessionIdleMsFast() const {
+    std::lock_guard<std::mutex> token_guard(token_mu_);
+    if (fast_session_token_.empty()) {
+        return 0;
+    }
+    const std::uint64_t timeout = config_.session_idle_timeout_ms;
+    const std::uint64_t now = nowMsLocked();
+    if (now <= fast_last_activity_ms_) {
+        return timeout;
+    }
+    const std::uint64_t elapsed = now - fast_last_activity_ms_;
+    if (elapsed >= timeout) {
+        return 0;
+    }
+    return timeout - elapsed;
 }
 
 bool HouseholdController::openStoreAndEngineLocked(std::string& error_out) {
@@ -952,6 +1038,11 @@ bool HouseholdController::openStoreAndEngineLocked(std::string& error_out) {
     sync_engine_ = std::make_unique<SyncEngine>(supervisor_, identity_, trusted_peers_, keyring_,
                                                 active_epoch_, topic_id_hex_, *store_, *storage_,
                                                 *transport_);
+    sync_engine_->setHouseholdAuthorityPublicKey(authority_pub_);
+    sync_engine_->setKeyUpdateCallback(
+        [this](const KeyUpdateFrame& frame, std::string& callback_error) {
+            return handleInboundKeyUpdateLocked(frame, callback_error);
+        });
     return true;
 }
 
@@ -974,7 +1065,13 @@ void HouseholdController::wipeSecretsLocked() {
 
     wrap_key_.wipe();
     wipeString(session_token_);
+    {
+        std::lock_guard<std::mutex> token_guard(token_mu_);
+        wipeString(fast_session_token_);
+        fast_last_activity_ms_ = 0;
+    }
     topic_id_hex_.clear();
+    authority_pub_.fill(0);
     recovery_wrap_cids_.clear();
     latest_backup_manifest_cid_.clear();
     joined_ = false;
@@ -1134,6 +1231,20 @@ bool HouseholdController::initializeHousehold(const std::string& passphrase,
         return setError(error_out, "failed to derive the topic id: " + error);
     }
 
+    SecretKey32 authority_seed;
+    std::array<std::uint8_t, 32> authority_pub{};
+    if (!deriveHouseholdAuthoritySeed(root, authority_seed, &error)) {
+        authority_seed.wipe();
+        wipeSecretsLocked();
+        return setError(error_out, "failed to derive the household authority seed: " + error);
+    }
+    if (!deriveEd25519PublicKeyFromSeed(authority_seed.view(), authority_pub, &error)) {
+        authority_seed.wipe();
+        wipeSecretsLocked();
+        return setError(error_out, "failed to derive the household authority key: " + error);
+    }
+    authority_seed.wipe();
+
     std::vector<std::uint8_t> recovery_wrap;
     if (!sealEpochKeyForRecovery(root, epoch_key, recovery_wrap, &error)) {
         wipeSecretsLocked();
@@ -1180,6 +1291,7 @@ bool HouseholdController::initializeHousehold(const std::string& passphrase,
         return setError(error_out, "failed to add this device to the roster: " + peer_error);
     }
     topic_id_hex_ = std::move(topic_id_hex);
+    authority_pub_ = authority_pub;
     joined_ = true;
     active_epoch_ = 1;
     recovery_wrap_cids_.clear();
@@ -1263,6 +1375,7 @@ bool HouseholdController::prepareJoinerIdentity(const std::string& passphrase,
     keyring_.clear();
     trusted_peers_ = TrustedPeerSet();
     topic_id_hex_.clear();
+    authority_pub_.fill(0);
     recovery_wrap_cids_.clear();
     latest_backup_manifest_cid_.clear();
     joined_ = false;
@@ -1456,8 +1569,10 @@ bool HouseholdController::createPairingInvite(const std::string& session_token,
 
     std::vector<std::uint8_t> invite;
     std::string error;
+    const std::array<std::uint8_t, 32>* authority_ptr =
+        isAllZero(authority_pub_) ? nullptr : &authority_pub_;
     if (!sealKeyringInvite(identity_, recipient, keyring_, topic_id_hex_, trusted_peers_, invite,
-                           &error)) {
+                           &error, authority_ptr)) {
         return setError(error_out, "failed to seal the pairing invite: " + error);
     }
 
@@ -1509,11 +1624,13 @@ bool HouseholdController::acceptPairingInvite(const std::string& session_token,
     }
     TrustedPeerSet candidate_roster = trusted_peers_;
     std::string invite_topic;
+    std::array<std::uint8_t, 32> candidate_authority_pub{};
 
     std::string error;
     if (!unsealKeyringInvite(identity_, expected_sender,
                              std::span<const std::uint8_t>(invite.data(), invite.size()),
-                             candidate_keyring, invite_topic, candidate_roster, &error)) {
+                             candidate_keyring, invite_topic, candidate_roster, &error,
+                             &candidate_authority_pub)) {
         return setError(error_out, "failed to open the pairing invite: " + error);
     }
 
@@ -1523,6 +1640,18 @@ bool HouseholdController::acceptPairingInvite(const std::string& session_token,
     if (joined_ && !constantTimeEquals(invite_topic, topic_id_hex_)) {
         wipeString(invite_topic);
         return setError(error_out, "pairing invite belongs to a different household");
+    }
+
+    if (!isAllZero(candidate_authority_pub)) {
+        if (!isAllZero(authority_pub_) &&
+            CRYPTO_memcmp(authority_pub_.data(), candidate_authority_pub.data(),
+                          authority_pub_.size()) != 0) {
+            wipeString(invite_topic);
+            return setError(error_out,
+                            "pairing invite carries a different household authority key");
+        }
+    } else {
+        candidate_authority_pub = authority_pub_;
     }
 
     const std::uint32_t adopted_epoch = candidate_keyring.latestEpoch();
@@ -1545,6 +1674,7 @@ bool HouseholdController::acceptPairingInvite(const std::string& session_token,
     keyring_ = std::move(candidate_keyring);
     trusted_peers_ = std::move(candidate_roster);
     topic_id_hex_ = std::move(invite_topic);
+    authority_pub_ = candidate_authority_pub;
     active_epoch_ = adopted_epoch;
     joined_ = true;
 
@@ -1573,9 +1703,43 @@ bool HouseholdController::rotateEpoch(const std::string& session_token,
                                       std::uint32_t& new_epoch_out,
                                       std::string& recovery_wrap_cid_out,
                                       std::string& error_out) {
+    std::size_t peers_pushed = 0;
+    std::size_t peers_pending = 0;
+    std::size_t peers_failed = 0;
+    return rotateEpoch(session_token, recovery_phrase, revoked_ed25519_pub_hex_or_empty,
+                       new_epoch_out, recovery_wrap_cid_out, peers_pushed, peers_pending,
+                       peers_failed, error_out);
+}
+
+bool HouseholdController::rotateEpoch(const std::string& session_token,
+                                      const std::string& recovery_phrase,
+                                      const std::string& revoked_ed25519_pub_hex_or_empty,
+                                      std::uint32_t& new_epoch_out,
+                                      std::string& recovery_wrap_cid_out,
+                                      std::size_t& peers_pushed_out,
+                                      std::size_t& peers_pending_out,
+                                      std::string& error_out) {
+    std::size_t peers_failed = 0;
+    return rotateEpoch(session_token, recovery_phrase, revoked_ed25519_pub_hex_or_empty,
+                       new_epoch_out, recovery_wrap_cid_out, peers_pushed_out,
+                       peers_pending_out, peers_failed, error_out);
+}
+
+bool HouseholdController::rotateEpoch(const std::string& session_token,
+                                      const std::string& recovery_phrase,
+                                      const std::string& revoked_ed25519_pub_hex_or_empty,
+                                      std::uint32_t& new_epoch_out,
+                                      std::string& recovery_wrap_cid_out,
+                                      std::size_t& peers_pushed_out,
+                                      std::size_t& peers_pending_out,
+                                      std::size_t& peers_failed_out,
+                                      std::string& error_out) {
     std::lock_guard<std::mutex> guard(mu_);
     new_epoch_out = 0;
     recovery_wrap_cid_out.clear();
+    peers_pushed_out = 0;
+    peers_pending_out = 0;
+    peers_failed_out = 0;
     if (!validateSessionLocked(session_token, error_out)) {
         return false;
     }
@@ -1616,6 +1780,21 @@ bool HouseholdController::rotateEpoch(const std::string& session_token,
         return setError(error_out, "recovery phrase belongs to a different household");
     }
 
+    SecretKey32 authority_seed;
+    std::array<std::uint8_t, 32> derived_authority_pub{};
+    if (!deriveHouseholdAuthoritySeed(root, authority_seed, &error)) {
+        return setError(error_out, "failed to derive the household authority seed: " + error);
+    }
+    if (!deriveEd25519PublicKeyFromSeed(authority_seed.view(), derived_authority_pub, &error)) {
+        return setError(error_out, "failed to derive the household authority key: " + error);
+    }
+    if (!isAllZero(authority_pub_) &&
+        CRYPTO_memcmp(authority_pub_.data(), derived_authority_pub.data(),
+                      authority_pub_.size()) != 0) {
+        return setError(error_out,
+                        "recovery phrase does not match this household's authority key");
+    }
+
     const std::uint32_t new_epoch = active_epoch_ + 1;
     EpochKey new_key;
     if (!generateEpochKey(new_epoch, new_key, &error)) {
@@ -1640,6 +1819,12 @@ bool HouseholdController::rotateEpoch(const std::string& session_token,
 
     active_epoch_ = new_epoch;
     recovery_wrap_cids_[new_epoch] = recovery_cid;
+    if (isAllZero(authority_pub_)) {
+        authority_pub_ = derived_authority_pub;
+        // A v1 household had no authority key persisted; the running engine
+        // must learn it now so it verifies the next KDK1 it receives.
+        sync_engine_->setHouseholdAuthorityPublicKey(authority_pub_);
+    }
     std::string persist_error;
     if (!sealStateLocked(persist_error)) {
         // The engine, the keyring and the roster are already at epoch N+1 and
@@ -1655,8 +1840,155 @@ bool HouseholdController::rotateEpoch(const std::string& session_token,
                             persist_error);
     }
 
+    std::string distribute_error;
+    if (!sync_engine_->distributeEpochKeyUpdates(
+            authority_seed, recovery_cid,
+            std::span<const std::uint8_t>(recovery_wrap.data(), recovery_wrap.size()),
+            peers_pushed_out, peers_pending_out, peers_failed_out, distribute_error)) {
+        error_out = distribute_error;
+    }
+
     new_epoch_out = new_epoch;
     recovery_wrap_cid_out = recovery_cid;
+    return true;
+}
+
+bool HouseholdController::handleInboundKeyUpdateLocked(const KeyUpdateFrame& frame,
+                                                       std::string& error_out) {
+    error_out.clear();
+    if (session_token_.empty() || !joined_) {
+        return setError(error_out, "no unlocked joined session to adopt a key update");
+    }
+    if (isAllZero(authority_pub_)) {
+        return setError(error_out, "no household authority key is configured on this device");
+    }
+    if (frame.recipient_device_id != identity_.deviceIdHex()) {
+        return setError(error_out, "key update frame is not addressed to this device");
+    }
+    if (frame.target_epoch <= active_epoch_) {
+        return setError(error_out, "key update does not advance the active epoch");
+    }
+    if (frame.recovery_wrap_cid.empty() || !isValidStorageLocator(frame.recovery_wrap_cid)) {
+        return setError(error_out, "key update carries no usable recovery wrap CID");
+    }
+    if (frame.recovery_wrap_bytes.empty() ||
+        frame.recovery_wrap_bytes.size() > kMaxRecoveryWrapInlineBytes) {
+        return setError(error_out, "key update carries no usable recovery wrap bytes");
+    }
+    std::string frame_wrap_local_cid;
+    std::string frame_wrap_remote_cid;
+    if (!splitStorageLocator(frame.recovery_wrap_cid, frame_wrap_local_cid,
+                             frame_wrap_remote_cid) ||
+        std::string(kCidPrefix) +
+                sha256Hex(std::span<const std::uint8_t>(frame.recovery_wrap_bytes.data(),
+                                                        frame.recovery_wrap_bytes.size())) !=
+            frame_wrap_local_cid) {
+        return setError(error_out, "key update recovery wrap does not match its CID");
+    }
+    if (storage_ == nullptr) {
+        return setError(error_out, "no storage adapter is configured");
+    }
+    std::string stored_wrap_cid;
+    std::string put_wrap_error;
+    if (!storage_->putBlob(
+            std::span<const std::uint8_t>(frame.recovery_wrap_bytes.data(),
+                                          frame.recovery_wrap_bytes.size()),
+            stored_wrap_cid, put_wrap_error)) {
+        return setError(error_out, "failed to persist the key update recovery wrap: " +
+                                       put_wrap_error);
+    }
+    std::string adopted_wrap_cid = stored_wrap_cid;
+    if (!frame_wrap_remote_cid.empty()) {
+        std::string stored_wrap_local_cid;
+        std::string stored_wrap_remote_cid;
+        if (!splitStorageLocator(stored_wrap_cid, stored_wrap_local_cid,
+                                 stored_wrap_remote_cid)) {
+            return setError(error_out, "storage returned a malformed recovery wrap CID");
+        }
+        if (stored_wrap_remote_cid.empty()) {
+            adopted_wrap_cid = frame.recovery_wrap_cid;
+        }
+    }
+
+    EpochKeyring candidate_keyring;
+    if (!cloneKeyringSnapshot(keyring_, candidate_keyring)) {
+        return setError(error_out, "failed to snapshot the local keyring");
+    }
+    TrustedPeerSet candidate_roster = trusted_peers_;
+    std::string invite_topic;
+    std::array<std::uint8_t, 32> candidate_authority_pub{};
+    std::string error;
+    if (!unsealKeyringInvite(identity_, frame.sender_ed25519_pub, frame.kdp2_invite,
+                             candidate_keyring, invite_topic, candidate_roster, &error,
+                             &candidate_authority_pub)) {
+        wipeString(invite_topic);
+        return setError(error_out, "failed to open the key update invite: " + error);
+    }
+    if (!constantTimeEquals(invite_topic, topic_id_hex_)) {
+        wipeString(invite_topic);
+        return setError(error_out, "key update invite belongs to a different household");
+    }
+    wipeString(invite_topic);
+    if (!isAllZero(candidate_authority_pub) &&
+        CRYPTO_memcmp(candidate_authority_pub.data(), authority_pub_.data(),
+                      authority_pub_.size()) != 0) {
+        return setError(error_out,
+                        "key update invite carries a different household authority key");
+    }
+    if (!candidate_roster.isCurrentlyActive(identity_.ed25519PublicKey())) {
+        return setError(error_out, "key update marks this device revoked");
+    }
+
+    const std::uint32_t adopted_epoch = candidate_keyring.latestEpoch();
+    if (adopted_epoch == 0 || adopted_epoch != frame.target_epoch) {
+        return setError(error_out, "key update epoch does not match its invite");
+    }
+    if (adopted_epoch <= active_epoch_) {
+        return setError(error_out, "key update does not advance the active epoch");
+    }
+    if (candidate_keyring.find(adopted_epoch) == nullptr) {
+        return setError(error_out, "key update keyring does not hold the adopted epoch key");
+    }
+
+    if (!candidate_roster.contains(identity_.ed25519PublicKey())) {
+        std::string peer_error;
+        if (!candidate_roster.add(identity_.publicPeer(), &peer_error)) {
+            return setError(error_out, "failed to keep this device in the roster: " + peer_error);
+        }
+    }
+
+    EpochKeyring rollback_keyring;
+    if (!cloneKeyringSnapshot(keyring_, rollback_keyring)) {
+        return setError(error_out, "failed to snapshot the local keyring for rollback");
+    }
+    TrustedPeerSet rollback_roster = trusted_peers_;
+    const std::uint32_t rollback_epoch = active_epoch_;
+    const std::map<std::uint32_t, std::string> rollback_recovery_wrap_cids = recovery_wrap_cids_;
+
+    keyring_ = std::move(candidate_keyring);
+    trusted_peers_ = std::move(candidate_roster);
+    active_epoch_ = adopted_epoch;
+    recovery_wrap_cids_[adopted_epoch] = adopted_wrap_cid;
+    std::string persist_error;
+    if (!sealStateLocked(persist_error)) {
+        keyring_ = std::move(rollback_keyring);
+        trusted_peers_ = std::move(rollback_roster);
+        active_epoch_ = rollback_epoch;
+        recovery_wrap_cids_ = rollback_recovery_wrap_cids;
+        return setError(error_out, "failed to persist key update state: " + persist_error);
+    }
+    if (sync_engine_ != nullptr && active_epoch_ > sync_engine_->activeEpoch()) {
+        std::string adopt_error;
+        if (!sync_engine_->adoptActiveEpoch(active_epoch_, adopt_error)) {
+            return setError(error_out, "failed to adopt the updated active epoch: " +
+                                           adopt_error);
+        }
+    }
+    for (const DeviceIdentity::PublicPeer& peer : trusted_peers_.list()) {
+        if (peer.revoked_at_epoch != 0 && store_ != nullptr) {
+            store_->removeKeyUpdate(peer.device_id_hex, nullptr);
+        }
+    }
     return true;
 }
 
@@ -1691,19 +2023,44 @@ bool HouseholdController::createBackup(const std::string& session_token, BackupR
         return false;
     }
 
-    const std::string previous_manifest = latest_backup_manifest_cid_;
-    latest_backup_manifest_cid_ = result.manifest_cid;
-    if (!sealStateLocked(error_out)) {
-        latest_backup_manifest_cid_ = previous_manifest;
-        return false;
-    }
-
     const auto entry = recovery_wrap_cids_.find(active_epoch_);
     if (entry == recovery_wrap_cids_.end()) {
         return setError(error_out, "no recovery wrap is recorded for the active epoch");
     }
+    const std::string previous_wrap_cid = entry->second;
+    std::string wrap_cid_to_return = previous_wrap_cid;
+    if (!storage_->verifyBlob(previous_wrap_cid)) {
+        std::vector<std::uint8_t> wrap_bytes;
+        std::string wrap_error;
+        if (!storage_->getBlob(previous_wrap_cid, wrap_bytes, wrap_error)) {
+            return setError(error_out,
+                            "active epoch recovery wrap is missing from storage: " + wrap_error);
+        }
+        std::string upgraded_wrap_cid;
+        std::string put_error;
+        if (!storage_->putBlob(wrap_bytes, upgraded_wrap_cid, put_error) ||
+            !isValidStorageLocator(upgraded_wrap_cid)) {
+            return setError(error_out,
+                            "active epoch recovery wrap could not be promoted to storage: " +
+                                (put_error.empty() ? std::string("malformed storage locator")
+                                                   : put_error));
+        }
+        if (upgraded_wrap_cid != previous_wrap_cid) {
+            recovery_wrap_cids_[active_epoch_] = upgraded_wrap_cid;
+            wrap_cid_to_return = upgraded_wrap_cid;
+        }
+    }
+
+    const std::string previous_manifest = latest_backup_manifest_cid_;
+    latest_backup_manifest_cid_ = result.manifest_cid;
+    if (!sealStateLocked(error_out)) {
+        latest_backup_manifest_cid_ = previous_manifest;
+        recovery_wrap_cids_[active_epoch_] = previous_wrap_cid;
+        return false;
+    }
+
     result_out = result;
-    recovery_wrap_cid_out = entry->second;
+    recovery_wrap_cid_out = wrap_cid_to_return;
     return true;
 }
 
@@ -1724,6 +2081,14 @@ bool HouseholdController::restoreFromRecoveryPhrase(
     }
     if (manifest_cid.empty()) {
         return setError(error_out, "no manifest CID was supplied");
+    }
+    if (!isValidStorageLocator(manifest_cid)) {
+        return setError(error_out, "malformed manifest CID");
+    }
+    for (const std::string& cid : recovery_wrap_cids) {
+        if (!isValidStorageLocator(cid)) {
+            return setError(error_out, "malformed recovery wrap CID");
+        }
     }
     if (target_dir.empty()) {
         return setError(error_out, "no restore target directory was supplied");
@@ -1815,13 +2180,11 @@ bool HouseholdController::syncPollIncoming(const std::string& session_token,
     if (!requireJoinedLocked(error_out)) {
         return false;
     }
-    if (shared_transport_ == nullptr) {
-        // An injected transport is driven by the host; the controller never
-        // polls on its behalf.
-        return true;
+    if (transport_ == nullptr) {
+        return setError(error_out, "no messaging transport is configured");
     }
     std::string error;
-    frames_delivered_out = shared_transport_->pollIncoming(&error);
+    frames_delivered_out = transport_->pollIncoming(&error);
     if (!error.empty()) {
         error_out = error;
     }
