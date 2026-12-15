@@ -198,6 +198,16 @@ Item {
         root.act(method, full, timeoutMs, onOk)
     }
 
+    // Pulls "<label> <hex>" out of a pasted "Copy Public Keys" or "Copy Invite"
+    // block. A single-line field may have dropped the line breaks, so the label
+    // is matched anywhere it is not part of a longer label ("sender_ed25519").
+    function labeledHex(text, label, length) {
+        var size = length > 0 ? "{" + length + "}" : "+"
+        var re = new RegExp("(?:^|[^_a-z])" + label + "\\s*([0-9a-fA-F]" + size + ")")
+        var m = re.exec(String(text))
+        return m ? m[1].toLowerCase() : ""
+    }
+
     function copyText(value) {
         clip.text = value
         clip.selectAll()
@@ -783,7 +793,7 @@ Item {
                     }
 
                     Text {
-                        text: "Invitee X25519 public key (hex)"
+                        text: "Invitee public keys (paste from the other device's Copy Public Keys)"
                         color: "#b7c4bc"
                         textFormat: Text.PlainText
                     }
@@ -820,11 +830,23 @@ Item {
                             id: inviteArea
                             anchors.fill: parent
                             enabled: !root.busy && root.unlocked
-                            onClicked: root.actAuthed("createPairingInvite", [inviteeInput.text], 30000, function (obj) {
-                                root.inviteOutText = "sender_ed25519 " + String(obj.sender_ed25519_pub_hex || "")
-                                        + "\ninvite_hex " + String(obj.invite_hex || "")
-                                root.lastNote = "Invite created"
-                            })
+                            onClicked: {
+                                // The invitee must be on this device's roster too,
+                                // or every frame it publishes is refused here.
+                                var ed = root.labeledHex(inviteeInput.text, "ed25519", 64)
+                                var x = root.labeledHex(inviteeInput.text, "x25519", 64)
+                                if (ed.length === 0 || x.length === 0) {
+                                    root.lastNote = "Paste both public keys from the other device's Copy Public Keys"
+                                    return
+                                }
+                                root.actAuthed("addTrustedPeer", [ed, x], 30000, function () {
+                                    root.actAuthed("createPairingInvite", [x], 30000, function (obj) {
+                                        root.inviteOutText = "sender_ed25519 " + String(obj.sender_ed25519_pub_hex || "")
+                                                + "\ninvite_hex " + String(obj.invite_hex || "")
+                                        root.lastNote = "Device trusted and invite created"
+                                    })
+                                })
+                            }
                         }
                     }
                     Text {
@@ -835,8 +857,30 @@ Item {
                         wrapMode: Text.WrapAnywhere
                         textFormat: Text.PlainText
                     }
+                    Rectangle {
+                        width: copyInviteLabel.implicitWidth + 22
+                        height: 34
+                        radius: 6
+                        visible: root.inviteOutText.length > 0
+                        color: copyInviteArea.pressed ? "#1f6f4a" : "#2f9e6b"
+                        Text {
+                            id: copyInviteLabel
+                            anchors.centerIn: parent
+                            text: "Copy Invite"
+                            color: "#f4f7f5"
+                            textFormat: Text.PlainText
+                        }
+                        MouseArea {
+                            id: copyInviteArea
+                            anchors.fill: parent
+                            onClicked: {
+                                root.copyText(root.inviteOutText)
+                                root.lastNote = "Invite copied. Paste it into Invite on the other device"
+                            }
+                        }
+                    }
                     Text {
-                        text: "Sender Ed25519 public key (hex)"
+                        text: "Sender Ed25519 public key (hex, not needed when the whole invite is pasted below)"
                         color: "#b7c4bc"
                         textFormat: Text.PlainText
                     }
@@ -857,7 +901,7 @@ Item {
                         }
                     }
                     Text {
-                        text: "Invite hex"
+                        text: "Invite (paste from Copy Invite)"
                         color: "#b7c4bc"
                         textFormat: Text.PlainText
                     }
@@ -895,10 +939,18 @@ Item {
                             id: acceptArea
                             anchors.fill: parent
                             enabled: !root.busy && root.unlocked
-                            onClicked: root.actAuthed("acceptPairingInvite", [senderInput.text, inviteInput.text], 30000, function () {
-                                inviteInput.text = ""
-                                root.lastNote = "Invite accepted"
-                            })
+                            onClicked: {
+                                // Accept either the pasted "Copy Invite" block or
+                                // the two values typed into their own fields.
+                                var sender = root.labeledHex(inviteInput.text, "sender_ed25519", 64)
+                                var invite = root.labeledHex(inviteInput.text, "invite_hex", 0)
+                                if (sender.length === 0) sender = senderInput.text.trim()
+                                if (invite.length === 0) invite = inviteInput.text.trim()
+                                root.actAuthed("acceptPairingInvite", [sender, invite], 30000, function () {
+                                    inviteInput.text = ""
+                                    root.lastNote = "Invite accepted"
+                                })
+                            }
                         }
                     }
 
