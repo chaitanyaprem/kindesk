@@ -1535,11 +1535,12 @@ bool SyncEngine::distributeEpochKeyUpdates(const SecretKey32& authority_seed,
         std::vector<std::uint8_t> wire;
         std::string encode_error;
         const std::uint64_t timestamp_ms = nowMs();
-        if (!encodeKeyUpdateFrame(identity_, authority_seed.view(), topic_id_hex_,
-                                  peer.device_id_hex, active_epoch_, timestamp_ms,
-                                  recovery_wrap_cid, recovery_wrap_bytes,
-                                  /*kdp2_blob_cid=*/"", kdp2, wire, &encode_error)) {
-            if (encode_error.find("exceeds the maximum frame size") == std::string::npos) {
+        if (keyUpdateFrameFitsInline(recovery_wrap_cid.size(), recovery_wrap_bytes.size(),
+                                     kdp2.size())) {
+            if (!encodeKeyUpdateFrame(identity_, authority_seed.view(), topic_id_hex_,
+                                      peer.device_id_hex, active_epoch_, timestamp_ms,
+                                      recovery_wrap_cid, recovery_wrap_bytes,
+                                      /*kdp2_blob_cid=*/"", kdp2, wire, &encode_error)) {
                 last_error_ = "failed to encode epoch key update for " + peer.device_id_hex +
                               ": " + encode_error;
                 error_out = last_error_;
@@ -1547,6 +1548,7 @@ bool SyncEngine::distributeEpochKeyUpdates(const SecretKey32& authority_seed,
                 ++peers_failed_out;
                 continue;
             }
+        } else {
             // The already-sealed KDP2 invite is too large for the inline KDK1
             // frame (a very large revocation roster): offload it to Storage and
             // carry its content-addressed locator instead.
@@ -1559,6 +1561,15 @@ bool SyncEngine::distributeEpochKeyUpdates(const SecretKey32& authority_seed,
                               peer.device_id_hex + ": " +
                               (offload_error.empty() ? std::string("malformed storage locator")
                                                      : offload_error);
+                error_out = last_error_;
+                fatal_error = true;
+                ++peers_failed_out;
+                continue;
+            }
+            if (!storage_.isRemotelyFetchableLocator(kdp2_cid)) {
+                last_error_ =
+                    "offloaded epoch key update is local-only and cannot be fetched by remote "
+                    "peers; re-pair via KDP2 invite or retry when Logos Storage is online";
                 error_out = last_error_;
                 fatal_error = true;
                 ++peers_failed_out;

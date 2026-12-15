@@ -24,6 +24,7 @@ import argparse
 import json
 import os
 import platform
+import re
 import shutil
 import stat
 import sys
@@ -117,6 +118,36 @@ def install_package(path: Path, modules_dir: Path, plugins_dir: Path) -> Path:
         shutil.rmtree(target)
     staging.rename(target)
     print(f"installed {name} {manifest.get('version', '?')} ({variant}, {count} files) -> {target}")
+
+    if kind == "ui_qml":
+        backend_value = None
+        installed_metadata = target / "metadata.json"
+        if installed_metadata.is_file():
+            try:
+                metadata = json.loads(installed_metadata.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                metadata = {}
+            if isinstance(metadata, dict) and isinstance(metadata.get("backend"), str):
+                backend_value = metadata["backend"]
+        if backend_value is None and isinstance(manifest.get("backend"), str):
+            backend_value = manifest["backend"]
+        backend_name = f"{name}_backend"
+        if (
+            name == "kindesk_ui"
+            and backend_value == backend_name
+            and re.fullmatch(r"[a-z0-9_]+", backend_name) is not None
+        ):
+            legacy_backend_dir = modules_dir / backend_name
+            if legacy_backend_dir.is_symlink():
+                raise SystemExit(
+                    f"refusing to remove symlinked legacy module {legacy_backend_dir}"
+                )
+            if legacy_backend_dir.exists():
+                shutil.rmtree(legacy_backend_dir)
+                print(
+                    f"removed legacy standalone module {backend_name} "
+                    f"(now bundled in {name})"
+                )
     return target
 
 

@@ -4126,25 +4126,88 @@ void test_kdk1_large_revocation_roster_5000_digests_offloads_to_storage() {
         REQUIRE(store_a.put(ev, &error));
     }
 
-    LocalDirStorageAdapter storage(scratch.path() + "/storage");
+    struct RemoteFake {
+        std::mutex mu;
+        std::map<std::string, std::vector<std::uint8_t>> blobs;
+        std::size_t upload_calls = 0;
+        std::size_t download_calls = 0;
+    } remote;
+    auto make_upload = [&remote](int device) {
+        return [&remote, device](const std::string& file_path, std::string& remote_cid_out,
+                                 std::string& error_out) {
+            std::vector<std::uint8_t> bytes;
+            if (!readFileBytes(file_path, &bytes)) {
+                error_out = "cannot read upload file";
+                return false;
+            }
+            std::lock_guard<std::mutex> lock(remote.mu);
+            ++remote.upload_calls;
+            remote_cid_out = "rem" + std::to_string(device) + "-" +
+                             std::to_string(remote.upload_calls);
+            remote.blobs[remote_cid_out] = std::move(bytes);
+            return true;
+        };
+    };
+    auto make_download = [&remote]() {
+        return [&remote](const std::string& remote_cid, const std::string& dest_path,
+                         std::string& error_out) {
+            std::vector<std::uint8_t> bytes;
+            {
+                std::lock_guard<std::mutex> lock(remote.mu);
+                ++remote.download_calls;
+                const auto found = remote.blobs.find(remote_cid);
+                if (found == remote.blobs.end()) {
+                    error_out = "remote blob not found";
+                    return false;
+                }
+                bytes = found->second;
+            }
+            if (!writePrivateFile(dest_path, bytes)) {
+                error_out = "cannot write download destination";
+                return false;
+            }
+            return true;
+        };
+    };
+    auto available_fn = []() { return true; };
+    kindesk::LogosStorageBridge storage_a(scratch.path() + "/cache-a", make_upload(1),
+                                          make_download(), available_fn,
+                                          kindesk::StorageBridgeMode::Auto);
+    kindesk::LogosStorageBridge storage_b(scratch.path() + "/cache-b", make_upload(2),
+                                          make_download(), available_fn,
+                                          kindesk::StorageBridgeMode::Auto);
+
     kindesk::InMemoryMessagingBus bus;
     auto transport_a = bus.attachPeer("peer-a");
     auto transport_b = bus.attachPeer("peer-b");
 
-    SyncEngine engine_a(nullptr, sender_a, roster_a, keyring_a, 1, topic, store_a, storage,
-                        *transport_a);
-    SyncEngine engine_b(nullptr, recipient_b, roster_b, keyring_b, 1, topic, store_b, storage,
-                        *transport_b);
+    SyncEngine engine_a(nullptr, sender_a, roster_a, keyring_a, 1, topic, store_a,
+                        storage_a.adapter(), *transport_a);
+    SyncEngine engine_b(nullptr, recipient_b, roster_b, keyring_b, 1, topic, store_b,
+                        storage_b.adapter(), *transport_b);
     engine_a.setHouseholdAuthorityPublicKey(authority_pub);
     engine_b.setHouseholdAuthorityPublicKey(authority_pub);
 
     const std::vector<std::uint8_t> wrap_bytes =
         bytesOf("SYNTHETIC_KDL1_EPOCH2_RECOVERY_WRAP_5000");
-    const std::string wrap_cid =
-        std::string(kindesk::kCidPrefix) + kindesk::sha256Hex(wrap_bytes);
-    std::string stored_wrap_cid;
-    REQUIRE(storage.putBlob(wrap_bytes, stored_wrap_cid, error));
-    CHECK(stored_wrap_cid == wrap_cid);
+    std::string wrap_cid;
+    REQUIRE(storage_a.adapter().putBlob(wrap_bytes, wrap_cid, error));
+    CHECK(kindesk::isValidStorageLocator(wrap_cid));
+    CHECK(wrap_cid.find('@') != std::string::npos);
+
+    const std::size_t fixed_without_invite =
+        kindesk::keyUpdateFrameWireBytes(wrap_cid.size(), wrap_bytes.size(), 0, 0);
+    REQUIRE(fixed_without_invite < kindesk::kMaxKeyUpdateFrameBytes);
+    const std::size_t max_inline_invite_len =
+        kindesk::kMaxKeyUpdateFrameBytes - fixed_without_invite;
+    CHECK(kindesk::keyUpdateFrameWireBytes(wrap_cid.size(), wrap_bytes.size(), 0,
+                                           max_inline_invite_len) ==
+          kindesk::kMaxKeyUpdateFrameBytes);
+    CHECK(kindesk::keyUpdateFrameFitsInline(wrap_cid.size(), wrap_bytes.size(),
+                                            max_inline_invite_len));
+    CHECK(!kindesk::keyUpdateFrameFitsInline(wrap_cid.size(), wrap_bytes.size(),
+                                             max_inline_invite_len + 1));
+    CHECK(kindesk::keyUpdateFrameFitsInline(0, 0, 100));
 
     bool callback_adopted = false;
     engine_b.setKeyUpdateCallback([&](const kindesk::KeyUpdateFrame& frame,
@@ -4220,6 +4283,7 @@ void test_kdk1_large_revocation_roster_5000_digests_offloads_to_storage() {
     CHECK(callback_adopted);
     CHECK(engine_b.activeEpoch() == 2);
     CHECK(keyring_b.find(2) != nullptr);
+    CHECK(storage_b.status().downloads_ok > 0);
     {
         const std::vector<DeviceIdentity::PublicPeer> peers_b = roster_b.list();
         const auto found = std::find_if(
@@ -4249,17 +4313,20 @@ void test_kdk1_large_revocation_roster_5000_digests_offloads_to_storage() {
         CHECK(frame.kdp2_invite.empty());
         CHECK(!frame.kdp2_blob_cid.empty());
         CHECK(kindesk::isValidStorageLocator(frame.kdp2_blob_cid));
+        CHECK(frame.kdp2_blob_cid.find('@') != std::string::npos);
         CHECK(frame.recovery_wrap_cid == wrap_cid);
         CHECK(frame.recovery_wrap_bytes == wrap_bytes);
-        std::vector<std::uint8_t> blob;
-        REQUIRE(storage.getBlob(frame.kdp2_blob_cid, blob, parse_error));
         std::string blob_local_cid;
         std::string blob_remote_cid;
         REQUIRE(kindesk::splitStorageLocator(frame.kdp2_blob_cid, blob_local_cid,
                                              blob_remote_cid));
+        CHECK(!blob_remote_cid.empty());
+        std::vector<std::uint8_t> blob;
+        REQUIRE(storage_b.adapter().getBlob(frame.kdp2_blob_cid, blob, parse_error));
         CHECK(std::string(kindesk::kCidPrefix) + kindesk::sha256Hex(blob) == blob_local_cid);
         CHECK(blob.size() > 140u * 1024u);
         CHECK(blob.size() >= 4 && std::memcmp(blob.data(), "KDP2", 4) == 0);
+        CHECK(remote.download_calls > 0);
     }
     CHECK(saw_kdk1);
     REQUIRE(!kdk_wire.empty());
@@ -4289,6 +4356,126 @@ void test_kdk1_large_revocation_roster_5000_digests_offloads_to_storage() {
     CHECK(engine_a.store().keyUpdateCount() == 0);
     CHECK(engine_a.store().findKeyUpdate(recipient_b.deviceIdHex()) == nullptr);
     CHECK(store_a.hasEventId("b-epoch2-evt-0001"));
+}
+
+// ---------- 14c. R3-m1: offline Storage offload fails closed ----------
+
+void test_kdk1_large_roster_offline_storage_fails_closed_without_publishing() {
+    TempDir scratch("/tmp/kd-1d-offline-roster-XXXXXX");
+    REQUIRE(!scratch.path().empty());
+
+    std::string error;
+    const std::string topic = syntheticTopicIdHex();
+    DeviceIdentity sender_a;
+    DeviceIdentity recipient_b;
+    DeviceIdentity revoked_c;
+    REQUIRE(DeviceIdentity::generate(sender_a, &error));
+    REQUIRE(DeviceIdentity::generate(recipient_b, &error));
+    REQUIRE(DeviceIdentity::generate(revoked_c, &error));
+
+    EpochKey epoch1;
+    REQUIRE(makeEpochKey(1, epoch1));
+    EpochKeyring keyring_a;
+    EpochKeyring keyring_b;
+    REQUIRE(keyring_a.addEpochKey(cloneEpochKey(epoch1)));
+    REQUIRE(keyring_b.addEpochKey(cloneEpochKey(epoch1)));
+
+    TrustedPeerSet roster_a;
+    TrustedPeerSet roster_b;
+    REQUIRE(roster_a.add(sender_a.publicPeer(), &error));
+    REQUIRE(roster_a.add(recipient_b.publicPeer(), &error));
+    REQUIRE(roster_a.add(revoked_c.publicPeer(), &error));
+    REQUIRE(roster_b.add(sender_a.publicPeer(), &error));
+    REQUIRE(roster_b.add(recipient_b.publicPeer(), &error));
+    REQUIRE(roster_b.add(revoked_c.publicPeer(), &error));
+
+    kindesk::HouseholdRootKey authority_root;
+    REQUIRE(kindesk::HouseholdRootKey::generate(authority_root, &error));
+    kindesk::SecretKey32 authority_seed;
+    REQUIRE(kindesk::deriveHouseholdAuthoritySeed(authority_root, authority_seed, &error));
+    std::array<std::uint8_t, 32> authority_pub{};
+    REQUIRE(kindesk::deriveEd25519PublicKeyFromSeed(authority_seed.view(), authority_pub,
+                                                    &error));
+
+    SealedEventStore store_a;
+    SealedEventStore store_b;
+    constexpr std::size_t kFrozenDigestCount = 5001;
+    for (std::size_t index = 0; index < kFrozenDigestCount; ++index) {
+        SignedSealedEvent ev;
+        ev.event_id = "c-offline-frozen-evt-" + paddedIndex(index);
+        ev.hlc = "0001766000000000-" + paddedIndex(index) + "-device-c";
+        ev.epoch = 1;
+        ev.signer_ed25519_pub = revoked_c.ed25519PublicKey();
+        ev.sealed_envelope = bytesOf("SYNTHETIC_SEALED_ENVELOPE_ONLY");
+        REQUIRE(store_a.put(ev, &error));
+    }
+
+    struct RemoteCalls {
+        std::size_t uploads = 0;
+        std::size_t downloads = 0;
+    } remote;
+    auto make_upload = [&remote](const std::string&, std::string&,
+                                 std::string& error_out) {
+        ++remote.uploads;
+        error_out = "offline test must not upload";
+        return false;
+    };
+    auto make_download = [&remote](const std::string&, const std::string&,
+                                   std::string& error_out) {
+        ++remote.downloads;
+        error_out = "offline test must not download";
+        return false;
+    };
+    auto available_fn = []() { return false; };
+    kindesk::LogosStorageBridge storage_a(scratch.path() + "/cache-a", make_upload,
+                                          make_download, available_fn,
+                                          kindesk::StorageBridgeMode::Auto);
+    kindesk::LogosStorageBridge storage_b(scratch.path() + "/cache-b", make_upload,
+                                          make_download, available_fn,
+                                          kindesk::StorageBridgeMode::Auto);
+
+    kindesk::InMemoryMessagingBus bus;
+    auto transport_a = bus.attachPeer("peer-a");
+    auto transport_b = bus.attachPeer("peer-b");
+
+    SyncEngine engine_a(nullptr, sender_a, roster_a, keyring_a, 1, topic, store_a,
+                        storage_a.adapter(), *transport_a);
+    SyncEngine engine_b(nullptr, recipient_b, roster_b, keyring_b, 1, topic, store_b,
+                        storage_b.adapter(), *transport_b);
+    engine_a.setHouseholdAuthorityPublicKey(authority_pub);
+    engine_b.setHouseholdAuthorityPublicKey(authority_pub);
+
+    const std::vector<std::uint8_t> wrap_bytes =
+        bytesOf("SYNTHETIC_KDL1_EPOCH2_RECOVERY_WRAP_OFFLINE_5000");
+    std::string wrap_cid;
+    REQUIRE(storage_a.adapter().putBlob(wrap_bytes, wrap_cid, error));
+    CHECK(kindesk::isValidStorageLocator(wrap_cid));
+    CHECK(wrap_cid.find('@') == std::string::npos);
+
+    EpochKey epoch2;
+    REQUIRE(makeEpochKey(2, epoch2));
+    REQUIRE(engine_a.rotateActiveEpoch(std::move(epoch2),
+                                       &revoked_c.ed25519PublicKey(), error));
+
+    std::size_t peers_pushed = 0;
+    std::size_t peers_pending = 0;
+    std::size_t peers_failed = 0;
+    const bool distributed = engine_a.distributeEpochKeyUpdates(
+        authority_seed, wrap_cid, wrap_bytes, peers_pushed, peers_pending, peers_failed, error);
+    CHECK(!distributed);
+    CHECK(peers_failed == 1);
+    CHECK(peers_pushed == 0);
+    CHECK(peers_pending == 0);
+    CHECK(error.find("local-only") != std::string::npos);
+    CHECK(error.find("re-pair") != std::string::npos);
+    CHECK(engine_a.store().keyUpdateCount() == 0);
+    CHECK(engine_a.store().findKeyUpdate(recipient_b.deviceIdHex()) == nullptr);
+    CHECK(engine_b.activeEpoch() == 1);
+    for (const auto& message : bus.capturedMessages()) {
+        CHECK(!hasMagic(message.wire_bytes, "KDK1"));
+    }
+    CHECK(remote.uploads == 0);
+    CHECK(remote.downloads == 0);
 }
 
 // ------------------------- 15. Spec 1C regression: storage promotion --------
@@ -4545,6 +4732,8 @@ const TestCase kTests[] = {
      &test_kdk1_adopter_can_immediately_create_backup_and_restore},
     {"test_kdk1_large_revocation_roster_5000_digests_offloads_to_storage",
      &test_kdk1_large_revocation_roster_5000_digests_offloads_to_storage},
+    {"test_kdk1_large_roster_offline_storage_fails_closed_without_publishing",
+     &test_kdk1_large_roster_offline_storage_fails_closed_without_publishing},
     {"test_storage_bridge_promotes_local_fallback_chunks_when_online",
      &test_storage_bridge_promotes_local_fallback_chunks_when_online},
     {"test_delivery_bridge_tail_drop_and_magic_prefilter",

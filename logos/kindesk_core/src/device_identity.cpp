@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <climits>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <utility>
 
@@ -1321,6 +1322,32 @@ bool recoveryWrapMatchesCid(const std::string& cid, std::span<const std::uint8_t
 
 }  // namespace
 
+std::size_t keyUpdateFrameWireBytes(std::size_t recovery_wrap_cid_len,
+                                    std::size_t recovery_wrap_bytes_len,
+                                    std::size_t kdp2_blob_cid_len,
+                                    std::size_t kdp2_invite_len) {
+    constexpr std::size_t kFixedWireBytes =
+        kKeyUpdateFixedPrefixBytes + 2 + 2 + 2 + 4 + 2 * kSignatureBytes;
+    constexpr std::size_t kMax = std::numeric_limits<std::size_t>::max();
+    std::size_t total = kFixedWireBytes;
+    const std::size_t parts[] = {recovery_wrap_cid_len, recovery_wrap_bytes_len,
+                                 kdp2_blob_cid_len, kdp2_invite_len};
+    for (const std::size_t part : parts) {
+        if (part > kMax - total) {
+            return kMax;
+        }
+        total += part;
+    }
+    return total;
+}
+
+bool keyUpdateFrameFitsInline(std::size_t recovery_wrap_cid_len,
+                              std::size_t recovery_wrap_bytes_len,
+                              std::size_t kdp2_invite_len) {
+    return keyUpdateFrameWireBytes(recovery_wrap_cid_len, recovery_wrap_bytes_len, 0,
+                                   kdp2_invite_len) <= kMaxKeyUpdateFrameBytes;
+}
+
 bool parseKeyUpdateFrameWire(std::span<const std::uint8_t> wire, KeyUpdateFrame& out,
                              std::string* error_out) {
     out = KeyUpdateFrame{};
@@ -1508,9 +1535,9 @@ bool encodeKeyUpdateFrame(const DeviceIdentity& sender,
                      sizeof(kKeyringInviteMagic)) != 0)) {
         return failWith(error_out, "key update frame invite does not start with KDP2");
     }
-    const std::size_t total_bytes = kKeyUpdateFixedPrefixBytes + 2 + recovery_wrap_cid.size() +
-                                    2 + recovery_wrap_bytes.size() + 2 + kdp2_blob_cid.size() +
-                                    4 + kdp2_invite.size() + 2 * kSignatureBytes;
+    const std::size_t total_bytes =
+        keyUpdateFrameWireBytes(recovery_wrap_cid.size(), recovery_wrap_bytes.size(),
+                                kdp2_blob_cid.size(), kdp2_invite.size());
     if (total_bytes > kMaxKeyUpdateFrameBytes) {
         return failWith(error_out, "key update frame exceeds the maximum frame size");
     }

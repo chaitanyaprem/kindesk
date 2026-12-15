@@ -573,6 +573,15 @@ bool CallbackStorageAdapter::verifyBlob(const std::string& cid) const {
     return ok;
 }
 
+bool CallbackStorageAdapter::isRemotelyFetchableLocator(const std::string& locator) const {
+    if (!put_with_remote_fn_) {
+        return isValidStorageLocator(locator);
+    }
+    std::string local_cid;
+    std::string remote_cid;
+    return splitStorageLocator(locator, local_cid, remote_cid) && !remote_cid.empty();
+}
+
 // ------------------------------------------------------ messaging seam -----
 
 CallbackMessagingTransport::CallbackMessagingTransport(PublishFn publish_fn,

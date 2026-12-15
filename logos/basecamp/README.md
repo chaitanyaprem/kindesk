@@ -4,7 +4,13 @@ KinDesk is a local app for keeping a household's medical records on your own com
 
 > **Synthetic data only:** use the built-in fictional demo family (**Aarav & Priya**) and made-up names. Do not add real people or upload real reports, photos, or scans. Use a throwaway passphrase, not one you use anywhere else.
 
-This build (v0.2.0, Phase 4) runs KinDesk inside **Logos Basecamp**: a household passphrase and a 24-word recovery phrase, the local engine, encrypted backup and restore, pairing a second device, syncing between the two, and rotating the household key.
+This build (v0.3.0) runs KinDesk inside **Logos Basecamp**: a household passphrase and a 24-word recovery phrase, the local engine, encrypted backup and restore, pairing a second device, syncing between the two, and rotating the household key.
+
+Highlights:
+- **One-click Unlock & Open** unlocks the session, starts the local engine if needed, and opens the React SPA in your browser.
+- **Live Logos Delivery & Storage**: sync uses the Logos Delivery and Storage modules when they are available, with automatic fallback to the shared-directory spool and local-only storage when they are offline. The Sync card shows the active transport/storage mode and warns when encrypted blobs fell back to local-only storage.
+- **Automatic encrypted epoch-key distribution**: **Rotate Epoch** pushes the new key to active peers and queues offline peers for catch-up, with a clear notice when peers failed and need a fresh KDP2 invite.
+- **Two packages only**: `kindesk_core` and `kindesk_ui`; `kindesk_ui` bundles the stateless `kindesk_ui_backend` and talks to it over a same-user local QtRO channel (restricted to kindesk_ui by Basecamp).
 
 ---
 
@@ -26,7 +32,7 @@ This build (v0.2.0, Phase 4) runs KinDesk inside **Logos Basecamp**: a household
 1. **Clone the release and build the app.** The engine runs from this checkout, so keep it where it is after installing.
 
    ```bash
-   git clone -b kindesk-basecamp-v0.2.0 https://github.com/chaitanyaprem/kindesk.git
+   git clone -b kindesk-basecamp-v0.3.0 https://github.com/chaitanyaprem/kindesk.git
    cd kindesk
    python3 -m venv .venv
    .venv/bin/pip install -e .
@@ -37,13 +43,15 @@ This build (v0.2.0, Phase 4) runs KinDesk inside **Logos Basecamp**: a household
 
 2. **Open Logos Basecamp once, then quit it completely.** This creates Basecamp's data directory.
 
-3. **Install the three KinDesk packages** (kindesk_core, kindesk_ui_backend, kindesk_ui):
+3. **Install the two KinDesk packages** (`kindesk_core` and `kindesk_ui`, which bundles `kindesk_ui_backend`):
 
    ```bash
-   KINDESK_RELEASE=kindesk-basecamp-v0.2.0 logos/basecamp/install.sh
+   KINDESK_RELEASE=kindesk-basecamp-v0.3.0 logos/basecamp/install.sh
    ```
 
-   The script downloads the packages for your platform from the [GitHub release](https://github.com/chaitanyaprem/kindesk/releases/tag/kindesk-basecamp-v0.2.0), checks them against `SHA256SUMS`, and unpacks them into Basecamp. Nix and `lgpm` are not needed. It also writes a local-only `host-paths.txt` into the installed core module, pointing at this checkout and its `.venv`.
+   The script downloads the packages for your platform from the [GitHub release](https://github.com/chaitanyaprem/kindesk/releases/tag/kindesk-basecamp-v0.3.0), checks them against `SHA256SUMS`, and unpacks them into Basecamp. Nix and `lgpm` are not needed. It also writes a private local-only `host-paths.txt` outside the hashed module directory — under the user config dir (`~/Library/Application Support/KinDesk/host-paths.txt` on macOS, `${XDG_CONFIG_HOME:-~/.config}/kindesk/host-paths.txt` on Linux) — pointing at this checkout and its `.venv`. Installed `.lgx` files and their `manifest.json` stay byte-for-byte unmodified.
+
+   Upgrading from v0.2.0 also removes the old standalone `kindesk_ui_backend` module directory so Basecamp does not try to load a duplicate backend alongside the one bundled in `kindesk_ui`.
 
    Other ways to get the packages:
    - `KINDESK_LGX_DIR=<dir>`: install `.lgx` files you already have, such as a CI artifact.
@@ -66,8 +74,8 @@ Open the **KinDesk** tile (green shield with a leaf). The result of each action 
 6. In Settings, click **Reset Demo Family**. The note reads `Seeded synthetic demo family: 2 members · 5 documents · 28 biomarkers`. *(Chat and automatic lab parsing need a local LLM server this test does not set up. Skip them if they say no model is reachable.)*
 7. Back in Basecamp, click **Create Encrypted Backup**. IDs starting with `kdc1_` appear under **Manifest CID** and **Recovery Wrap CIDs**. Paste the 24 words into **Recovery phrase** and click **Wipe & Restore Test**, then click it again to confirm. The note reads `Restore finished. epoch 1, …`.
 8. Click **Start Engine** and open the browser again. The demo family is back.
-9. Click **Sync Now**, **Reconcile Catch-Up**, and **Compact Store**. Each note ends in `finished`.
-10. Click **Lock Session**, then unlock with your passphrase. Lock again and enter a wrong passphrase five times: the Session line shows `locked out true` and even the right passphrase is refused. After 5 minutes the right passphrase unlocks it again.
+9. Click **Sync Now**, **Reconcile Catch-Up**, and **Compact Store**. Each note ends in `finished`. The Sync card shows the live transport and storage line, for example `transport delivery (delivery online)  storage logos_storage (online, 0 up / 0 down / 0 local fallback)`.
+10. Click **Lock Session**, then unlock with your passphrase — or use **Unlock & Open** to unlock, start the engine if needed, and open the browser in one click. Lock again and enter a wrong passphrase five times: the Session line shows `locked out true` and even the right passphrase is refused. After 5 minutes the right passphrase unlocks it again.
 
 ## Test walkthrough: two devices
 
@@ -75,21 +83,22 @@ You need two computers with KinDesk installed. Call them **A** (the household) a
 
 11. On **B**, type a passphrase and click **Prepare Joiner Identity** (not Initialize). Then click **Show Public Keys** and **Copy Public Keys**, and send the copied block to A.
 12. On **A**, paste B's block into **Invitee public keys** and click **Create KDP2 Invite**. Then click **Copy Invite** and send the copied block to B. On **B**, paste it into **Invite** and click **Accept KDP2 Invite**. Both devices now show `peers 2 active`.
-13. Sync needs both devices to see each other's sync folder. In this build that folder is local: `module_data/kindesk_core/<id>/synthetic-sync-spool` inside Basecamp's data directory (`~/Library/Application Support/Logos/LogosBasecamp` on macOS, `~/.local/share/Logos/LogosBasecamp` on Linux). Copy new files both ways, without overwriting or deleting, for example from A every few seconds:
+13. Sync uses the live **Logos Delivery** transport for frames and **Logos Storage** for encrypted blobs when both modules are available. If Delivery is unavailable the Sync card shows `shared_dir_fallback` (spool) and Storage shows `local_only`; in that case sync works through the local spool directory `module_data/kindesk_core/<id>/synthetic-sync-spool` inside Basecamp's data directory (`~/Library/Application Support/Logos/LogosBasecamp` on macOS, `~/.local/share/Logos/LogosBasecamp` on Linux), which you can copy both ways without overwriting or deleting, for example:
 
     ```bash
     rsync -rt --perms --ignore-existing --exclude '.*' "$A_SPOOL/" "b-host:$B_SPOOL/"
     rsync -rt --perms --ignore-existing --exclude '.*' "b-host:$B_SPOOL/" "$A_SPOOL/"
     ```
 
-    Then add a member with a made-up name in A's browser, click **Sync Now** on A, then **Sync Now** on B. The member appears in B's browser. Do the same the other way round. The demo family never syncs: it stays on the device that seeded it.
-14. On **A**, paste the 24 words into **Epoch rotation → Recovery phrase** and click **Rotate Epoch**. A shows `epoch 2`. B gets the new key only from a fresh invite: repeat the **Create KDP2 Invite → Copy Invite → Accept** step from 12, then **Sync Now** on B. B shows `epoch 2` and still receives new members from A. Click **Create Encrypted Backup** on A: the note ends in `epoch 2`.
+    Add a member with a made-up name in A's browser, click **Sync Now** on A, then **Sync Now** on B. The member appears in B's browser. Do the same the other way round. The demo family never syncs: it stays on the device that seeded it. If Storage was offline and the Sync card warns that encrypted blobs fell back to local-only storage, create a fresh backup once Storage is online so another device can restore it.
+14. On **A**, paste the 24 words into **Epoch rotation → Recovery phrase** and click **Rotate Epoch**. A shows `epoch 2` and the note reports how many peers were pushed, pending, or failed. Active peers adopt epoch 2 automatically; offline peers are queued and catch up on **Reconcile Catch-Up**, or can be re-paired with **Create KDP2 Invite → Accept KDP2 Invite**. Any failed peer gets an amber notice telling you to re-pair. Click **Create Encrypted Backup** on A: the note ends in `epoch 2`.
 
 ---
 
 ## Troubleshooting
 
 - **Tile will not open, or Basecamp says files changed after install:** quit Basecamp, run `install.sh` again, and reopen Basecamp.
+- **Tile shows "Connecting to kindesk_ui_backend...":** wait a moment for the bundled backend to load; if it stays there, quit Basecamp completely and reopen it.
 - **Linux, Open KinDesk in Browser fails:** install `xdg-utils` and click the button again.
 - **The session locks itself:** it times out when idle. Unlock again with your passphrase.
 

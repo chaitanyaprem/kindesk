@@ -321,6 +321,23 @@ struct KeyUpdateFrame {
 bool parseKeyUpdateFrameWire(std::span<const std::uint8_t> wire, KeyUpdateFrame& out,
                              std::string* error_out);
 
+/// Exact `KDK1` wire size for the given field lengths, including the fixed
+/// prefix, all four length prefixes and both 64-byte signatures. Returns
+/// `std::numeric_limits<std::size_t>::max()` on integer overflow.
+std::size_t keyUpdateFrameWireBytes(std::size_t recovery_wrap_cid_len,
+                                    std::size_t recovery_wrap_bytes_len,
+                                    std::size_t kdp2_blob_cid_len,
+                                    std::size_t kdp2_invite_len);
+
+/// True when a `KDK1` frame carrying `kdp2_invite` inline (with no offloaded
+/// `kdp2_blob_cid`) fits within `kMaxKeyUpdateFrameBytes`. Uses
+/// `keyUpdateFrameWireBytes` directly: only size is checked, so malformed
+/// empty inputs reach `encodeKeyUpdateFrame` and fail there instead of
+/// triggering a Storage offload.
+bool keyUpdateFrameFitsInline(std::size_t recovery_wrap_cid_len,
+                              std::size_t recovery_wrap_bytes_len,
+                              std::size_t kdp2_invite_len);
+
 /// Signs `kdp2_invite` (or an offloaded `kdp2_blob_cid`) into a `KDK1` frame
 /// addressed to `recipient_device_id`.
 ///

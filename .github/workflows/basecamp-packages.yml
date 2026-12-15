@@ -1,12 +1,12 @@
-# Build the KinDesk Logos Basecamp packages (kindesk_core, kindesk_ui_backend,
-# kindesk_ui) for every platform Basecamp ships for, so nobody has to install
-# Nix to try KinDesk.
+# Build the KinDesk Logos Basecamp packages (kindesk_core and kindesk_ui, which
+# bundles kindesk_ui_backend) for every platform Basecamp ships for, so nobody
+# has to install Nix to try KinDesk.
 #
 # - A push to a logos/** branch that touches the modules builds all three
 #   platforms and uploads them as workflow artifacts.
 # - A kindesk-basecamp-v* tag also publishes them as a GitHub release with a
 #   SHA256SUMS file. logos/basecamp/install.sh installs from it:
-#     KINDESK_RELEASE=kindesk-basecamp-v0.2.0 logos/basecamp/install.sh
+#     KINDESK_RELEASE=kindesk-basecamp-v0.3.0 logos/basecamp/install.sh
 name: Basecamp packages
 
 on:
@@ -47,7 +47,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$GITHUB_WORKSPACE/dist"
-          for module in kindesk_core kindesk_ui_backend kindesk_ui; do
+          for module in kindesk_core kindesk_ui; do
             echo "::group::$module"
             nix build --print-build-logs --out-link "res-$module" ".#packages.${{ matrix.system }}.$module"
             version="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$module/metadata.json")"
