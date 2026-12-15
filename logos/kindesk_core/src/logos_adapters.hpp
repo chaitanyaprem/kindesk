@@ -77,6 +77,10 @@ public:
     /// Implemented by fetching through `getBlob()`, so digest verification is
     /// enforced here too.
     bool verifyBlob(const std::string& cid) const override;
+    /// A dual-CID (remote-capable) adapter only treats a locator as remotely
+    /// fetchable when it carries `@<remote_cid>`; a single-CID adapter keeps
+    /// the default `isValidStorageLocator` answer.
+    bool isRemotelyFetchableLocator(const std::string& locator) const override;
 
 private:
     PutFn put_fn_;

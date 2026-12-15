@@ -978,3 +978,177 @@ def test_lgx_install_refuses_home_as_host_paths_parent(tmp_path: Path) -> None:
     assert "refusing" in result.stderr
     assert not forbidden_host_paths.exists()
     assert stat.S_IMODE(os.stat(home).st_mode) == home_mode_before
+
+
+# ---------------------------------------------------------------------------
+# Milestone 2 — Basecamp v0.3.0 module backend & installer migration
+# ---------------------------------------------------------------------------
+
+
+def _host_variant() -> str:
+    system = platform.system()
+    machine = platform.machine().lower()
+    if system == "Linux" and machine in ("x86_64", "amd64"):
+        return "linux-x86_64"
+    if system == "Linux" and machine in ("aarch64", "arm64"):
+        return "linux-arm64"
+    if system == "Darwin" and machine in ("arm64", "aarch64"):
+        return "darwin-arm64"
+    raise AssertionError(f"unsupported test platform: {system} {machine}")
+
+
+def _write_synthetic_lgx(
+    path: Path, variant: str, manifest: dict, extra_files: dict[str, bytes]
+) -> None:
+    manifest_bytes = json.dumps(manifest, indent=2, sort_keys=True).encode()
+    with tarfile.open(path, "w:gz") as tar:
+        entries = [("manifest.json", manifest_bytes), *extra_files.items()]
+        for name, data in entries:
+            info = tarfile.TarInfo(name=name)
+            info.size = len(data)
+            info.mode = 0o644
+            info.mtime = 0
+            tar.addfile(info, io.BytesIO(data))
+
+
+def test_lgx_install_removes_legacy_standalone_ui_backend(tmp_path: Path) -> None:
+    variant = _host_variant()
+    core_lgx = tmp_path / f"kindesk_core-0.3.0-{variant}.lgx"
+    _write_synthetic_lgx(
+        core_lgx,
+        variant,
+        {
+            "name": "kindesk_core",
+            "version": "0.3.0",
+            "type": "core",
+            "interface": "universal",
+            "hashes": {"variants": "synthetic-tree-hash"},
+        },
+        {f"variants/{variant}/kindesk_core_plugin.so": b"synthetic-plugin-bytes"},
+    )
+    ui_manifest_bytes = json.dumps(
+        {
+            "name": "kindesk_ui",
+            "version": "0.3.0",
+            "type": "ui_qml",
+            "backend": "kindesk_ui_backend",
+            "hashes": {"variants": "synthetic-tree-hash"},
+        },
+        indent=2,
+        sort_keys=True,
+    ).encode()
+    ui_variant_metadata = json.dumps(
+        {
+            "name": "kindesk_ui",
+            "version": "0.3.0",
+            "type": "ui_qml",
+            "backend": "kindesk_ui_backend",
+            "view": "qml/Main.qml",
+        },
+        indent=2,
+        sort_keys=True,
+    ).encode()
+    ui_lgx = tmp_path / f"kindesk_ui-0.3.0-{variant}.lgx"
+    with tarfile.open(ui_lgx, "w:gz") as tar:
+        entries = (
+            ("manifest.json", ui_manifest_bytes),
+            (f"variants/{variant}/metadata.json", ui_variant_metadata),
+            (f"variants/{variant}/kindesk_ui_backend_plugin.so", b"synthetic-backend-bytes"),
+            (f"variants/{variant}/qml/Main.qml", b"import QtQuick\nItem {}\n"),
+        )
+        for name, data in entries:
+            info = tarfile.TarInfo(name=name)
+            info.size = len(data)
+            info.mode = 0o644
+            info.mtime = 0
+            tar.addfile(info, io.BytesIO(data))
+
+    modules_dir = tmp_path / "modules"
+    plugins_dir = tmp_path / "plugins"
+    legacy_backend = modules_dir / "kindesk_ui_backend"
+    legacy_backend.mkdir(parents=True)
+    (legacy_backend / "manifest.json").write_text('{"name": "kindesk_ui_backend"}')
+    other_module = modules_dir / "other_module"
+    other_module.mkdir(parents=True)
+    (other_module / "sentinel.txt").write_text("keep")
+
+    installer = Path(__file__).resolve().parents[1] / "logos" / "basecamp" / "lgx_install.py"
+    host_paths = tmp_path / "config" / "kindesk" / "host-paths.txt"
+    args = [
+        sys.executable,
+        str(installer),
+        "--modules-dir",
+        str(modules_dir),
+        "--plugins-dir",
+        str(plugins_dir),
+        "--python",
+        str(tmp_path / "venv" / "bin" / "python"),
+        "--repo-root",
+        str(tmp_path / "repo"),
+        "--host-paths-file",
+        str(host_paths),
+        str(core_lgx),
+        str(ui_lgx),
+    ]
+    result = subprocess.run(args, capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+    assert not legacy_backend.exists()
+    assert "removed legacy standalone module kindesk_ui_backend" in result.stdout
+    assert (other_module / "sentinel.txt").read_text() == "keep"
+    assert (plugins_dir / "kindesk_ui" / "manifest.json").read_bytes() == ui_manifest_bytes
+    assert (plugins_dir / "kindesk_ui" / "metadata.json").read_bytes() == ui_variant_metadata
+
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    (victim / "keep.txt").write_text("do not delete")
+    legacy_backend.symlink_to(victim, target_is_directory=True)
+    result = subprocess.run(args, capture_output=True, text=True, check=False)
+    assert result.returncode != 0
+    assert "symlinked legacy module" in result.stderr
+    assert legacy_backend.is_symlink()
+    assert (victim / "keep.txt").read_text() == "do not delete"
+
+
+def test_basecamp_qml_uses_module_backend_without_deprecated_calls() -> None:
+    repo = Path(__file__).resolve().parents[1]
+    ui_dir = repo / "logos" / "basecamp" / "kindesk_ui"
+    metadata = json.loads((ui_dir / "metadata.json").read_text())
+    assert metadata["backend"] == "module"
+    assert metadata["view"] == "qml/Main.qml"
+    assert metadata["codegen"] == {"rep": "src/kindesk_ui.rep"}
+    assert "kindesk_ui_backend" not in metadata["dependencies"]
+
+    qml = (ui_dir / "src" / "qml" / "Main.qml").read_text()
+    assert "logos.callModule" not in qml
+    assert "logos.callModuleAsync" not in qml
+    assert 'logos.module("kindesk_ui")' in qml
+    assert "onViewModuleReadyChanged" in qml
+    assert "viewInstanceId" in qml
+    assert 'var reqId = root.viewInstanceId + "_" + (++root.nextRequestId)' in qml
+    lock_start = qml.index("function lockSessionNow()")
+    lock_body = qml[lock_start:qml.index("Connections {", lock_start)]
+    assert "obj && obj.ok === true" in lock_body
+    assert "Lock failed:" in lock_body
+    for field in (
+        "transport_mode",
+        "storage_mode",
+        "storage_uploads_fallback",
+        "peers_pushed",
+        "peers_pending",
+        "peers_failed",
+    ):
+        assert field in qml
+
+    rep = (ui_dir / "src" / "kindesk_ui.rep").read_text()
+    assert "class KindeskUi" in rep
+    assert "SIGNAL(callFinished(QString request_id, QString json_reply))" in rep
+    backend_h = (ui_dir / "src" / "kindesk_ui_backend.h").read_text()
+    backend_cpp = (ui_dir / "src" / "kindesk_ui_backend.cpp").read_text()
+    assert "class KindeskUiBackend" in backend_h
+    assert "KindeskUiSimpleSource" in backend_h
+    assert "LogosModuleContext" in backend_h
+    assert "statusJsonAsyncResult" in backend_cpp
+    assert "LogosShutdown::Asynchronous" in backend_cpp
+    assert "unloadFinished()" in backend_cpp
+
+    assert not (repo / "logos" / "basecamp" / "kindesk_ui_backend").exists()

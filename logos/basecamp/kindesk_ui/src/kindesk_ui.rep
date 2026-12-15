@@ -1,0 +1,30 @@
+class KindeskUi
+{
+    SIGNAL(callFinished(QString request_id, QString json_reply))
+
+    SLOT(void statusJson(QString request_id, QString request, int timeout_ms))
+    SLOT(void isRunning(QString request_id, QString request, int timeout_ms))
+    SLOT(void pid(QString request_id, QString request, int timeout_ms))
+    SLOT(void authStatusJson(QString request_id, QString request, int timeout_ms))
+    SLOT(void syncStatusJson(QString request_id, QString request, int timeout_ms))
+
+    SLOT(void initializeHousehold(QString request_id, QString passphrase, int timeout_ms))
+    SLOT(void prepareJoinerIdentity(QString request_id, QString passphrase, int timeout_ms))
+    SLOT(void unlockSession(QString request_id, QString passphrase, int timeout_ms))
+    SLOT(void lockSession(QString request_id, QString session_token, int timeout_ms))
+
+    SLOT(void startEngine(QString request_id, QString session_token, int timeout_ms))
+    SLOT(void stopEngine(QString request_id, QString session_token, int timeout_ms))
+    SLOT(void openKinDeskInBrowser(QString request_id, QString session_token, int timeout_ms))
+    SLOT(void createBackup(QString request_id, QString session_token, int timeout_ms))
+    SLOT(void restoreBackup(QString request_id, QString session_token, QString manifest_cid, QString recovery_wrap_cids_csv, QString recovery_phrase, QString target_dir, int timeout_ms))
+    SLOT(void wipeAndRestoreTest(QString request_id, QString session_token, QString manifest_cid, QString recovery_wrap_cids_csv, QString recovery_phrase, int timeout_ms))
+    SLOT(void devicePublicIdentity(QString request_id, QString session_token, int timeout_ms))
+    SLOT(void addTrustedPeer(QString request_id, QString session_token, QString ed25519_pub_hex, QString x25519_pub_hex, int timeout_ms))
+    SLOT(void createPairingInvite(QString request_id, QString session_token, QString invitee_x25519_pub_hex, int timeout_ms))
+    SLOT(void acceptPairingInvite(QString request_id, QString session_token, QString sender_ed25519_pub_hex, QString invite_hex, int timeout_ms))
+    SLOT(void rotateEpoch(QString request_id, QString session_token, QString recovery_phrase, QString revoked_ed25519_pub_hex, int timeout_ms))
+    SLOT(void syncNow(QString request_id, QString session_token, int timeout_ms))
+    SLOT(void reconcileNow(QString request_id, QString session_token, int timeout_ms))
+    SLOT(void compactSyncStore(QString request_id, QString session_token, int timeout_ms))
+}

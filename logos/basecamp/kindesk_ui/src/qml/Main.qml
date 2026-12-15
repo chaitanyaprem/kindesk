@@ -10,6 +10,16 @@ Item {
     property bool refreshBusy: false
     property string lastNote: "Idle"
 
+    readonly property var backend: (typeof logos !== "undefined" && logos !== null
+                                    && typeof logos.module === "function")
+                                   ? logos.module("kindesk_ui") : null
+    property bool backendReady: false
+    readonly property string viewInstanceId: Math.floor(Math.random() * 4294967296).toString(16) + "_" + Date.now().toString(16)
+    property int nextRequestId: 0
+    property var pendingCalls: ({})
+    property int sessionGen: 0
+    property bool lockBusy: false
+
     // Session credential for this view only. It is never written to disk and is
     // dropped the moment the controller reports a locked session.
     property string sessionToken: ""
@@ -37,6 +47,17 @@ Item {
     property int purgedIds: 0
     property int lastPulledSeq: 0
 
+    property string transportMode: "offline"
+    property bool deliveryAvailable: false
+    property string storageMode: "local_only"
+    property bool storageAvailable: false
+    property int storageUploadsOk: 0
+    property int storageDownloadsOk: 0
+    property int storageUploadsFallback: 0
+
+    property string rotationNotice: ""
+    property bool rotationHasWarning: false
+
     // The wipe-and-restore button needs a second click: one stray click must
     // never destroy the synthetic vault.
     property bool confirmWipeArmed: false
@@ -50,23 +71,49 @@ Item {
                 try { cb(raw === undefined || raw === null ? "" : raw) } catch (e) { root.lastNote = "The view could not read the reply" }
             }
         }
-        if (typeof logos === "undefined" || logos === null) {
+        if (!root.backendReady || !root.backend || typeof root.backend[method] !== "function") {
             Qt.callLater(function () { done("") })
             return
         }
-        if (typeof logos.callModuleAsync === "function") {
-            try {
-                logos.callModuleAsync("kindesk_ui_backend", method, args || [], done, timeoutMs || root.callTimeoutMs)
-            } catch (e) {
-                Qt.callLater(function () { done("") })
-            }
-            return
+        var reqId = root.viewInstanceId + "_" + (++root.nextRequestId)
+        var ms = timeoutMs || root.callTimeoutMs
+        root.pendingCalls[reqId] = { cb: done, deadlineMs: Date.now() + ms + 5000 }
+        try {
+            root.backend[method].apply(root.backend, [reqId].concat(args || []).concat([ms]))
+        } catch (e) {
+            delete root.pendingCalls[reqId]
+            Qt.callLater(function () { done("") })
         }
-        Qt.callLater(function () {
-            var reply = ""
-            try { reply = logos.callModule("kindesk_ui_backend", method, args || []) } catch (e) {}
-            done(reply)
-        })
+    }
+
+    function failPendingCalls() {
+        var ids = Object.keys(root.pendingCalls)
+        var i
+        for (i = 0; i < ids.length; i++) {
+            var id = ids[i]
+            var entry = root.pendingCalls[id]
+            if (!entry) continue
+            delete root.pendingCalls[id]
+            if (entry.cb) {
+                try { entry.cb("") } catch (e) { root.lastNote = "The view could not read the reply" }
+            }
+        }
+    }
+
+    function sweepPendingCalls() {
+        var now = Date.now()
+        var ids = Object.keys(root.pendingCalls)
+        var i
+        for (i = 0; i < ids.length; i++) {
+            var id = ids[i]
+            var entry = root.pendingCalls[id]
+            if (entry && now > entry.deadlineMs) {
+                delete root.pendingCalls[id]
+                if (entry.cb) {
+                    try { entry.cb("") } catch (e) { root.lastNote = "The view could not read the reply" }
+                }
+            }
+        }
     }
 
     function asObject(raw) {
@@ -88,9 +135,9 @@ Item {
 
     function applyStatus(obj) {
         root.running = obj.running === true
-        root.enginePid = obj.pid === undefined ? -1 : obj.pid
+        root.enginePid = obj.pid === undefined ? -1 : (Number(obj.pid) || -1)
         root.engineHost = obj.host ? String(obj.host) : "127.0.0.1"
-        root.enginePort = obj.port === undefined ? 8770 : obj.port
+        root.enginePort = obj.port === undefined ? 8770 : (Number(obj.port) || 0)
         root.healthOk = obj.health_ok === true
         root.lastExit = root.formatExit(obj.last_exit)
     }
@@ -101,34 +148,48 @@ Item {
         root.joined = obj.joined === true
         root.unlocked = obj.unlocked === true
         root.lockedOut = obj.locked_out === true
-        root.failedAttempts = obj.failed_attempts === undefined ? 0 : obj.failed_attempts
+        root.failedAttempts = obj.failed_attempts === undefined ? 0 : (Number(obj.failed_attempts) || 0)
         // Drop secrets only when a session ends. This runs on every 2 s poll,
         // and while the view is locked the passphrase field holds what the
         // user is typing to unlock it.
         if (!root.unlocked && (wasUnlocked || root.sessionToken.length > 0)) {
             root.dropSession()
+            if (root.lastNote.indexOf("Lock failed") === 0 || root.lastNote === "Locking session") {
+                root.lastNote = "Session locked"
+            }
         }
     }
 
     function applySync(obj) {
         // `device_id` is never read from the unauthenticated sync status: it is
         // only ever fetched through the authenticated devicePublicIdentity.
-        root.syncEpoch = obj.active_epoch === undefined ? 0 : obj.active_epoch
-        root.peersActive = obj.trusted_peers_active === undefined ? 0 : obj.trusted_peers_active
-        root.peersRevoked = obj.trusted_peers_revoked === undefined ? 0 : obj.trusted_peers_revoked
-        root.storedFrames = obj.stored_frames === undefined ? 0 : obj.stored_frames
-        root.purgedIds = obj.purged_ids === undefined ? 0 : obj.purged_ids
-        root.lastPulledSeq = obj.last_pulled_seq === undefined ? 0 : obj.last_pulled_seq
+        root.syncEpoch = obj.active_epoch === undefined ? 0 : (Number(obj.active_epoch) || 0)
+        root.peersActive = obj.trusted_peers_active === undefined ? 0 : (Number(obj.trusted_peers_active) || 0)
+        root.peersRevoked = obj.trusted_peers_revoked === undefined ? 0 : (Number(obj.trusted_peers_revoked) || 0)
+        root.storedFrames = obj.stored_frames === undefined ? 0 : (Number(obj.stored_frames) || 0)
+        root.purgedIds = obj.purged_ids === undefined ? 0 : (Number(obj.purged_ids) || 0)
+        root.lastPulledSeq = obj.last_pulled_seq === undefined ? 0 : (Number(obj.last_pulled_seq) || 0)
+        root.transportMode = obj.transport_mode ? String(obj.transport_mode) : "offline"
+        root.deliveryAvailable = obj.delivery_available === true
+        root.storageMode = obj.storage_mode ? String(obj.storage_mode) : "local_only"
+        root.storageAvailable = obj.storage_available === true
+        root.storageUploadsOk = obj.storage_uploads_ok === undefined ? 0 : (Number(obj.storage_uploads_ok) || 0)
+        root.storageDownloadsOk = obj.storage_downloads_ok === undefined ? 0 : (Number(obj.storage_downloads_ok) || 0)
+        root.storageUploadsFallback = obj.storage_uploads_fallback === undefined ? 0 : (Number(obj.storage_uploads_fallback) || 0)
     }
 
     // Forgets every secret this view holds. Called on lock, on a controller
     // that reports a locked session, and when the recovery phrase is copied.
     function dropSession() {
+        root.sessionGen = root.sessionGen + 1
         root.sessionToken = ""
+        root.unlocked = false
         root.oneTimeRecoveryPhrase = ""
         root.publicKeysText = ""
         root.inviteOutText = ""
         root.syncDeviceId = ""
+        root.rotationNotice = ""
+        root.rotationHasWarning = false
         root.confirmWipeArmed = false
         passphraseInput.text = ""
         phraseInput.text = ""
@@ -144,37 +205,55 @@ Item {
             return
         }
         var token = root.sessionToken
+        var gen = root.sessionGen
         root.callVia("devicePublicIdentity", [token], function (raw) {
-            if (root.sessionToken !== token) return
+            if (root.lockBusy || root.sessionGen !== gen || root.sessionToken !== token) return
             var obj = root.asObject(raw)
             root.syncDeviceId = obj && obj.ok === true && obj.device_id ? String(obj.device_id) : ""
         }, 20000)
     }
 
     function refresh() {
-        if (root.refreshBusy) return
+        if (!root.backendReady || root.refreshBusy) return
         root.refreshBusy = true
         root.callVia("statusJson", ["{}"], function (raw) {
-            var status = root.asObject(raw)
-            if (status && status.ok === true) root.applyStatus(status)
+            try {
+                var status = root.asObject(raw)
+                if (status && status.ok === true) root.applyStatus(status)
+            } catch (e) {
+                root.refreshBusy = false
+                return
+            }
             root.callVia("authStatusJson", ["{}"], function (rawAuth) {
-                var auth = root.asObject(rawAuth)
-                if (auth && auth.ok === true) root.applyAuth(auth)
-                root.callVia("syncStatusJson", ["{}"], function (rawSync) {
+                try {
+                    var auth = root.asObject(rawAuth)
+                    if (auth && auth.ok === true) root.applyAuth(auth)
+                } catch (e) {
                     root.refreshBusy = false
-                    var sync = root.asObject(rawSync)
-                    if (sync && sync.ok === true) root.applySync(sync)
+                    return
+                }
+                root.callVia("syncStatusJson", ["{}"], function (rawSync) {
+                    try {
+                        var sync = root.asObject(rawSync)
+                        if (sync && sync.ok === true) root.applySync(sync)
+                    } catch (e) {
+                        root.refreshBusy = false
+                        return
+                    }
+                    root.refreshBusy = false
                 }, 10000)
             }, 10000)
         }, 10000)
     }
 
     function act(method, args, timeoutMs, onOk) {
-        if (root.busy) return
+        if (root.busy || root.lockBusy) return
         root.busy = true
         root.lastNote = "Working"
+        var gen = root.sessionGen
         root.callVia(method, args, function (raw) {
             root.busy = false
+            if (root.sessionGen !== gen) return
             var obj = root.asObject(raw)
             if (!obj || obj.ok !== true) {
                 root.lastNote = obj && obj.error ? String(obj.error) : "Request failed. Is kindesk_ui_backend loaded?"
@@ -188,6 +267,10 @@ Item {
     // Every authenticated call goes through here, so a locked view can never
     // send an empty or stale token.
     function actAuthed(method, args, timeoutMs, onOk) {
+        if (root.lockBusy) {
+            root.lastNote = "Lock in progress"
+            return
+        }
         if (root.sessionToken.length === 0) {
             root.lastNote = "Unlock the session first"
             return
@@ -215,7 +298,47 @@ Item {
         clip.text = ""
     }
 
-    function submitAuth(method) {
+    function openAfterUnlock(gen) {
+        if (root.lockBusy || root.sessionGen !== gen || root.sessionToken.length === 0) return
+        var launchBrowser = function () {
+            if (root.lockBusy || root.sessionGen !== gen || root.sessionToken.length === 0) return
+            root.busy = true
+            root.lastNote = "Opening KinDesk in browser"
+            var token = root.sessionToken
+            root.callVia("openKinDeskInBrowser", [token], function (raw) {
+                root.busy = false
+                if (root.lockBusy || root.sessionGen !== gen) return
+                var obj = root.asObject(raw)
+                if (!obj || obj.ok !== true) {
+                    root.lastNote = obj && obj.error ? String(obj.error) : "Could not open KinDesk in the browser"
+                } else {
+                    root.lastNote = "Session unlocked and KinDesk opened in browser"
+                }
+                root.refresh()
+            }, 20000)
+        }
+        if (root.running) {
+            launchBrowser()
+            return
+        }
+        root.busy = true
+        root.lastNote = "Starting engine"
+        var token = root.sessionToken
+        root.callVia("startEngine", [token], function (raw) {
+            root.busy = false
+            if (root.lockBusy || root.sessionGen !== gen) return
+            var obj = root.asObject(raw)
+            if (!obj || obj.ok !== true) {
+                root.lastNote = obj && obj.error ? String(obj.error) : "Could not start the engine"
+                root.refresh()
+                return
+            }
+            if (obj.running !== undefined) root.applyStatus(obj)
+            launchBrowser()
+        }, 30000)
+    }
+
+    function submitAuth(method, autoOpen) {
         var passphrase = passphraseInput.text
         passphraseInput.text = ""
         if (passphrase.length === 0) {
@@ -223,7 +346,10 @@ Item {
             return
         }
         root.act(method, [passphrase], 120000, function (obj) {
+            root.sessionGen = root.sessionGen + 1
+            var gen = root.sessionGen
             root.sessionToken = String(obj.session_token || "")
+            root.unlocked = root.sessionToken.length > 0
             if (obj.recovery_phrase) {
                 root.oneTimeRecoveryPhrase = String(obj.recovery_phrase)
             }
@@ -234,10 +360,71 @@ Item {
             if (obj.engine_configured === false) {
                 root.lastNote = "Session open, but the engine could not be configured: "
                         + String(obj.engine_error || "unknown error")
+            } else if (autoOpen === true && method === "unlockSession") {
+                root.openAfterUnlock(gen)
             } else {
                 root.lastNote = method === "unlockSession" ? "Session unlocked" : "Household ready"
             }
         })
+    }
+
+    function lockSessionNow() {
+        if (root.lockBusy || !root.unlocked || !root.backendReady) return
+        if (root.sessionToken.length === 0) {
+            root.lastNote = "No session token held by this view; refreshing status"
+            root.refresh()
+            return
+        }
+        var token = root.sessionToken
+        root.sessionGen = root.sessionGen + 1
+        root.lockBusy = true
+        root.oneTimeRecoveryPhrase = ""
+        root.publicKeysText = ""
+        root.inviteOutText = ""
+        root.confirmWipeArmed = false
+        passphraseInput.text = ""
+        phraseInput.text = ""
+        inviteInput.text = ""
+        rotatePhraseInput.text = ""
+        root.lastNote = "Locking session"
+        root.callVia("lockSession", [token], function (raw) {
+            root.lockBusy = false
+            var obj = root.asObject(raw)
+            if (obj && obj.ok === true) {
+                root.dropSession()
+                root.lastNote = "Session locked"
+            } else if (!root.unlocked && root.sessionToken.length === 0) {
+                root.lastNote = "Session locked"
+            } else {
+                root.lastNote = "Lock failed: " + (obj && obj.error ? String(obj.error) : "kindesk_core did not confirm lock — click Lock Session again")
+            }
+            root.refresh()
+        }, 60000)
+    }
+
+    Connections {
+        target: (typeof logos !== "undefined" ? logos : null)
+        function onViewModuleReadyChanged(moduleName, isReady) {
+            if (moduleName !== "kindesk_ui") return
+            root.backendReady = isReady === true && root.backend !== null
+            if (root.backendReady) {
+                root.refresh()
+            } else {
+                root.failPendingCalls()
+            }
+        }
+    }
+
+    Connections {
+        target: root.backend
+        function onCallFinished(requestId, jsonReply) {
+            var entry = root.pendingCalls[requestId]
+            if (!entry) return
+            delete root.pendingCalls[requestId]
+            if (entry.cb) {
+                try { entry.cb(jsonReply === undefined || jsonReply === null ? "" : jsonReply) } catch (e) { root.lastNote = "The view could not read the reply" }
+            }
+        }
     }
 
     Rectangle {
@@ -267,8 +454,16 @@ Item {
             }
             Text {
                 width: parent.width
-                text: "Phase 0 starts and stops the loopback engine. Phase 1 seals a backup and restores it. Phase 3 and 4 pair devices, rotate epochs and sync. This screen never shows vault contents."
+                text: "Household vault console: unlock your session, launch KinDesk in your browser, manage encrypted backups, pair devices, and monitor Logos sync. Vault medical records never appear on this screen."
                 color: "#b7c4bc"
+                wrapMode: Text.WordWrap
+                textFormat: Text.PlainText
+            }
+            Text {
+                width: parent.width
+                visible: !root.backendReady
+                text: "Connecting to kindesk_ui_backend..."
+                color: "#e0b15a"
                 wrapMode: Text.WordWrap
                 textFormat: Text.PlainText
             }
@@ -367,11 +562,31 @@ Item {
                             }
                         }
                         Rectangle {
+                            width: unlockOpenLabel.implicitWidth + 22
+                            height: 34
+                            radius: 6
+                            color: unlockOpenArea.pressed ? "#1f6f4a" : "#2f9e6b"
+                            opacity: (!root.backendReady || root.busy || root.lockBusy || !root.initialized || root.unlocked) ? 0.45 : 1
+                            Text {
+                                id: unlockOpenLabel
+                                anchors.centerIn: parent
+                                text: "Unlock & Open"
+                                color: "#f4f7f5"
+                                textFormat: Text.PlainText
+                            }
+                            MouseArea {
+                                id: unlockOpenArea
+                                anchors.fill: parent
+                                enabled: root.backendReady && !root.busy && !root.lockBusy && root.initialized && !root.unlocked
+                                onClicked: root.submitAuth("unlockSession", true)
+                            }
+                        }
+                        Rectangle {
                             width: unlockLabel.implicitWidth + 22
                             height: 34
                             radius: 6
                             color: unlockArea.pressed ? "#1f6f4a" : "#2f9e6b"
-                            opacity: root.busy || !root.initialized || root.unlocked ? 0.45 : 1
+                            opacity: !root.backendReady || root.busy || root.lockBusy || !root.initialized || root.unlocked ? 0.45 : 1
                             Text {
                                 id: unlockLabel
                                 anchors.centerIn: parent
@@ -382,7 +597,7 @@ Item {
                             MouseArea {
                                 id: unlockArea
                                 anchors.fill: parent
-                                enabled: !root.busy && root.initialized && !root.unlocked
+                                enabled: root.backendReady && !root.busy && !root.lockBusy && root.initialized && !root.unlocked
                                 onClicked: root.submitAuth("unlockSession")
                             }
                         }
@@ -391,7 +606,7 @@ Item {
                             height: 34
                             radius: 6
                             color: lockArea.pressed ? "#7a3b34" : "#a4503f"
-                            opacity: root.busy || !root.unlocked ? 0.45 : 1
+                            opacity: (!root.backendReady || !root.unlocked || root.lockBusy) ? 0.45 : 1
                             Text {
                                 id: lockLabel
                                 anchors.centerIn: parent
@@ -402,14 +617,8 @@ Item {
                             MouseArea {
                                 id: lockArea
                                 anchors.fill: parent
-                                enabled: !root.busy && root.unlocked
-                                onClicked: {
-                                    var token = root.sessionToken
-                                    root.act("lockSession", [token], 30000, function () {
-                                        root.dropSession()
-                                        root.lastNote = "Session locked"
-                                    })
-                                }
+                                enabled: root.backendReady && root.unlocked && !root.lockBusy
+                                onClicked: root.lockSessionNow()
                             }
                         }
                     }
@@ -498,7 +707,7 @@ Item {
                                 height: 34
                                 radius: 6
                                 color: area.pressed ? "#1f6f4a" : "#2f9e6b"
-                                opacity: root.busy || !root.unlocked ? 0.45 : 1
+                                opacity: root.busy || root.lockBusy || !root.unlocked ? 0.45 : 1
                                 Text {
                                     id: labelText
                                     anchors.centerIn: parent
@@ -509,7 +718,7 @@ Item {
                                 MouseArea {
                                     id: area
                                     anchors.fill: parent
-                                    enabled: !root.busy && root.unlocked
+                                    enabled: !root.busy && !root.lockBusy && root.unlocked
                                     onClicked: {
                                         var label = parent.modelData.label
                                         root.actAuthed(parent.modelData.method, [], parent.modelData.ms, function () {
@@ -546,7 +755,7 @@ Item {
                         height: 34
                         radius: 6
                         color: backupArea.pressed ? "#1f6f4a" : "#2f9e6b"
-                        opacity: root.busy || !root.unlocked ? 0.45 : 1
+                        opacity: root.busy || root.lockBusy || !root.unlocked ? 0.45 : 1
                         Text {
                             id: labelBackup
                             anchors.centerIn: parent
@@ -557,7 +766,7 @@ Item {
                         MouseArea {
                             id: backupArea
                             anchors.fill: parent
-                            enabled: !root.busy && root.unlocked
+                            enabled: !root.busy && !root.lockBusy && root.unlocked
                             onClicked: root.actAuthed("createBackup", [], 120000, function (obj) {
                                 cidInput.text = String(obj.manifest_cid || "")
                                 wrapCidInput.text = String(obj.recovery_wrap_cid || "")
@@ -638,7 +847,7 @@ Item {
                         height: 34
                         radius: 6
                         color: restoreArea.pressed ? "#7a3b34" : "#a4503f"
-                        opacity: root.busy || !root.unlocked ? 0.45 : 1
+                        opacity: root.busy || root.lockBusy || !root.unlocked ? 0.45 : 1
                         Text {
                             id: labelRestore
                             anchors.centerIn: parent
@@ -649,7 +858,7 @@ Item {
                         MouseArea {
                             id: restoreArea
                             anchors.fill: parent
-                            enabled: !root.busy && root.unlocked
+                            enabled: !root.busy && !root.lockBusy && root.unlocked
                             onClicked: {
                                 if (!root.confirmWipeArmed) {
                                     root.confirmWipeArmed = true
@@ -700,6 +909,27 @@ Item {
                         wrapMode: Text.WordWrap
                         textFormat: Text.PlainText
                     }
+                    Text {
+                        width: parent.width
+                        text: "transport " + root.transportMode
+                              + " (delivery " + (root.deliveryAvailable ? "online" : "offline") + ")"
+                              + "  storage " + root.storageMode
+                              + " (" + (root.storageAvailable ? "online" : "offline")
+                              + ", " + root.storageUploadsOk + " up / "
+                              + root.storageDownloadsOk + " down / "
+                              + root.storageUploadsFallback + " local fallback)"
+                        color: "#d5e2da"
+                        wrapMode: Text.WordWrap
+                        textFormat: Text.PlainText
+                    }
+                    Text {
+                        width: parent.width
+                        visible: root.storageUploadsFallback > 0
+                        text: "Some encrypted blobs fell back to local-only storage while Logos Storage was offline. Create a fresh backup once Storage is online so another device can restore."
+                        color: "#e0b15a"
+                        wrapMode: Text.WordWrap
+                        textFormat: Text.PlainText
+                    }
                     Row {
                         spacing: 8
                         Repeater {
@@ -714,7 +944,7 @@ Item {
                                 height: 34
                                 radius: 6
                                 color: syncArea.pressed ? "#1f6f4a" : "#2f9e6b"
-                                opacity: root.busy || !root.unlocked ? 0.45 : 1
+                                opacity: root.busy || root.lockBusy || !root.unlocked ? 0.45 : 1
                                 Text {
                                     id: syncLabel
                                     anchors.centerIn: parent
@@ -725,7 +955,7 @@ Item {
                                 MouseArea {
                                     id: syncArea
                                     anchors.fill: parent
-                                    enabled: !root.busy && root.unlocked
+                                    enabled: !root.busy && !root.lockBusy && root.unlocked
                                     onClicked: {
                                         var label = parent.modelData.label
                                         root.actAuthed(parent.modelData.method, [], parent.modelData.ms, function (obj) {
@@ -740,7 +970,7 @@ Item {
                             height: 34
                             radius: 6
                             color: keysArea.pressed ? "#1f6f4a" : "#2f9e6b"
-                            opacity: root.busy || !root.unlocked ? 0.45 : 1
+                            opacity: root.busy || root.lockBusy || !root.unlocked ? 0.45 : 1
                             Text {
                                 id: keysLabel
                                 anchors.centerIn: parent
@@ -751,7 +981,7 @@ Item {
                             MouseArea {
                                 id: keysArea
                                 anchors.fill: parent
-                                enabled: !root.busy && root.unlocked
+                                enabled: !root.busy && !root.lockBusy && root.unlocked
                                 onClicked: root.actAuthed("devicePublicIdentity", [], 20000, function (obj) {
                                     root.publicKeysText = "device_id " + String(obj.device_id || "")
                                             + "\ned25519 " + String(obj.ed25519_pub_hex || "")
@@ -818,7 +1048,7 @@ Item {
                         height: 34
                         radius: 6
                         color: inviteArea.pressed ? "#1f6f4a" : "#2f9e6b"
-                        opacity: root.busy || !root.unlocked ? 0.45 : 1
+                        opacity: root.busy || root.lockBusy || !root.unlocked ? 0.45 : 1
                         Text {
                             id: labelInvite
                             anchors.centerIn: parent
@@ -829,7 +1059,7 @@ Item {
                         MouseArea {
                             id: inviteArea
                             anchors.fill: parent
-                            enabled: !root.busy && root.unlocked
+                            enabled: !root.busy && !root.lockBusy && root.unlocked
                             onClicked: {
                                 // The invitee must be on this device's roster too,
                                 // or every frame it publishes is refused here.
@@ -839,7 +1069,9 @@ Item {
                                     root.lastNote = "Paste both public keys from the other device's Copy Public Keys"
                                     return
                                 }
+                                var gen = root.sessionGen
                                 root.actAuthed("addTrustedPeer", [ed, x], 30000, function () {
+                                    if (root.lockBusy || root.sessionGen !== gen) return
                                     root.actAuthed("createPairingInvite", [x], 30000, function (obj) {
                                         root.inviteOutText = "sender_ed25519 " + String(obj.sender_ed25519_pub_hex || "")
                                                 + "\ninvite_hex " + String(obj.invite_hex || "")
@@ -927,7 +1159,7 @@ Item {
                         height: 34
                         radius: 6
                         color: acceptArea.pressed ? "#1f6f4a" : "#2f9e6b"
-                        opacity: root.busy || !root.unlocked ? 0.45 : 1
+                        opacity: root.busy || root.lockBusy || !root.unlocked ? 0.45 : 1
                         Text {
                             id: labelAccept
                             anchors.centerIn: parent
@@ -938,7 +1170,7 @@ Item {
                         MouseArea {
                             id: acceptArea
                             anchors.fill: parent
-                            enabled: !root.busy && root.unlocked
+                            enabled: !root.busy && !root.lockBusy && root.unlocked
                             onClicked: {
                                 // Accept either the pasted "Copy Invite" block or
                                 // the two values typed into their own fields.
@@ -1010,7 +1242,7 @@ Item {
                         height: 34
                         radius: 6
                         color: rotateArea.pressed ? "#7a3b34" : "#a4503f"
-                        opacity: root.busy || !root.unlocked ? 0.45 : 1
+                        opacity: root.busy || root.lockBusy || !root.unlocked ? 0.45 : 1
                         Text {
                             id: labelRotate
                             anchors.centerIn: parent
@@ -1021,16 +1253,37 @@ Item {
                         MouseArea {
                             id: rotateArea
                             anchors.fill: parent
-                            enabled: !root.busy && root.unlocked
+                            enabled: !root.busy && !root.lockBusy && root.unlocked
                             onClicked: {
                                 var phrase = rotatePhraseInput.text
                                 rotatePhraseInput.text = ""
                                 root.actAuthed("rotateEpoch", [phrase, revokedInput.text], 60000, function (obj) {
                                     wrapCidInput.text = String(obj.recovery_wrap_cid || wrapCidInput.text)
-                                    root.lastNote = "Epoch rotated to " + obj.epoch
+                                    var pushed = obj.peers_pushed === undefined ? 0 : obj.peers_pushed
+                                    var pending = obj.peers_pending === undefined ? 0 : obj.peers_pending
+                                    var failed = obj.peers_failed === undefined ? 0 : obj.peers_failed
+                                    root.lastNote = "Epoch rotated to " + obj.epoch + " (pushed " + pushed + ", pending " + pending + ", failed " + failed + ")"
+                                    if (failed > 0) {
+                                        root.rotationHasWarning = true
+                                        root.rotationNotice = "Epoch " + obj.epoch + ": pushed to " + pushed + " peer(s), pending " + pending + ", failed " + failed + ". Re-pair failed peers using Create KDP2 Invite -> Accept KDP2 Invite."
+                                    } else if (pending > 0) {
+                                        root.rotationHasWarning = false
+                                        root.rotationNotice = "Epoch " + obj.epoch + ": pushed to " + pushed + " peer(s); " + pending + " offline peer(s) queued for automatic catch-up on Reconcile (or re-pair via KDP2 Invite)."
+                                    } else {
+                                        root.rotationHasWarning = false
+                                        root.rotationNotice = "Epoch " + obj.epoch + ": encrypted key update pushed to " + pushed + " active peer(s)."
+                                    }
                                 })
                             }
                         }
+                    }
+                    Text {
+                        width: parent.width
+                        visible: root.rotationNotice.length > 0
+                        text: root.rotationNotice
+                        color: root.rotationHasWarning ? "#e0b15a" : "#d5e2da"
+                        wrapMode: Text.WordWrap
+                        textFormat: Text.PlainText
                     }
                 }
             }
@@ -1059,8 +1312,17 @@ Item {
         interval: 2000
         running: true
         repeat: true
-        onTriggered: if (!root.busy) root.refresh()
+        onTriggered: {
+            root.sweepPendingCalls()
+            if (!root.busy) root.refresh()
+        }
     }
 
-    Component.onCompleted: root.refresh()
+    Component.onCompleted: {
+        root.backendReady = root.backend !== null
+                && typeof logos !== "undefined" && logos !== null
+                && typeof logos.isViewModuleReady === "function"
+                && logos.isViewModuleReady("kindesk_ui")
+        if (root.backendReady) root.refresh()
+    }
 }

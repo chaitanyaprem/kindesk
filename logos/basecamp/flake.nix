@@ -1,5 +1,5 @@
 {
-  description = "KinDesk Phase 0-4 modules for Logos Basecamp";
+  description = "KinDesk modules for Logos Basecamp";
 
   inputs = {
     logos-module-builder.url = "github:logos-co/logos-module-builder/0.4.0";
@@ -34,19 +34,11 @@
           grep -q hostEngine vendor/kindesk_core/kindesk_core_module.hpp
         '';
       };
-      backend = logos-module-builder.lib.mkLogosModule {
-        src = ./kindesk_ui_backend;
-        configFile = ./kindesk_ui_backend/metadata.json;
-        flakeInputs = inputs // {
-          kindesk_core = core;
-        };
-      };
       ui = logos-module-builder.lib.mkLogosQmlModule {
         src = ./kindesk_ui;
         configFile = ./kindesk_ui/metadata.json;
         flakeInputs = inputs // {
           kindesk_core = core;
-          kindesk_ui_backend = backend;
         };
       };
     in {
@@ -55,7 +47,6 @@
         # to @rpath / @loader_path. The .lgx attr is <system>-dev and
         # the installed Basecamp build does not load it.
         kindesk_core = core.packages.${system}."lgx-portable";
-        kindesk_ui_backend = backend.packages.${system}."lgx-portable";
         kindesk_ui = ui.packages.${system}."lgx-portable";
         default = core.packages.${system}."lgx-portable";
       });

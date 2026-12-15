@@ -1,6 +1,7 @@
 #!/bin/bash
-# Install the three KinDesk packages into Logos Basecamp on macOS (Apple
-# Silicon) or Linux (x86_64, arm64).
+# Install the two KinDesk packages (kindesk_core and kindesk_ui, which bundles
+# kindesk_ui_backend) into Logos Basecamp on macOS (Apple Silicon) or Linux
+# (x86_64, arm64).
 #
 # Where the packages come from, in order:
 #   KINDESK_LGX_DIR=<dir>    .lgx files already on disk (a CI artifact, say)
@@ -57,7 +58,7 @@ trap 'rm -rf "$OUT"' EXIT
 PACKAGES=()
 
 if [[ -n "${KINDESK_LGX_DIR:-}" ]]; then
-  for module in kindesk_core kindesk_ui_backend kindesk_ui; do
+  for module in kindesk_core kindesk_ui; do
     found="$(find "$KINDESK_LGX_DIR" -maxdepth 1 -name "$module-*-$SYSTEM.lgx" -print -quit)"
     if [[ -z "$found" ]]; then
       echo "no $module-*-$SYSTEM.lgx in $KINDESK_LGX_DIR" >&2
@@ -71,8 +72,8 @@ elif [[ -n "${KINDESK_RELEASE:-}" ]]; then
   echo "downloading $SYSTEM packages from $REPO release $KINDESK_RELEASE"
   curl -fsSL -o "$OUT/SHA256SUMS" "$BASE/SHA256SUMS"
   grep -E "  kindesk_[a-z_]+-[^ ]+-$SYSTEM\.lgx$" "$OUT/SHA256SUMS" > "$OUT/wanted" || true
-  if [[ "$(wc -l < "$OUT/wanted")" -ne 3 ]]; then
-    echo "release $KINDESK_RELEASE does not have the three $SYSTEM packages" >&2
+  if [[ "$(wc -l < "$OUT/wanted")" -ne 2 ]]; then
+    echo "release $KINDESK_RELEASE does not have the two $SYSTEM packages" >&2
     exit 1
   fi
   while read -r _ file; do
@@ -97,7 +98,7 @@ else
     echo "Nix not found. Install Nix, or use KINDESK_RELEASE=<tag> to install prebuilt packages." >&2
     exit 1
   fi
-  for module in kindesk_core kindesk_ui_backend kindesk_ui; do
+  for module in kindesk_core kindesk_ui; do
     echo "building $module ($SYSTEM)"
     "$NIX" build --out-link "$OUT/$module" ".#packages.$SYSTEM.$module"
     # nix --out-link is a symlink, and BSD find does not descend into it.

@@ -263,6 +263,12 @@ add_test(NAME test_kdk1_large_revocation_roster_5000_digests_offloads_to_storage
 set_tests_properties(test_kdk1_large_revocation_roster_5000_digests_offloads_to_storage
                      PROPERTIES TIMEOUT 180)
 
+add_test(NAME test_kdk1_large_roster_offline_storage_fails_closed_without_publishing
+         COMMAND test_phase4_gate
+                 test_kdk1_large_roster_offline_storage_fails_closed_without_publishing)
+set_tests_properties(test_kdk1_large_roster_offline_storage_fails_closed_without_publishing
+                     PROPERTIES TIMEOUT 180)
+
 add_test(NAME test_storage_bridge_promotes_local_fallback_chunks_when_online
          COMMAND test_phase4_gate
                  test_storage_bridge_promotes_local_fallback_chunks_when_online)

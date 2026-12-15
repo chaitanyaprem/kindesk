@@ -55,6 +55,12 @@ public:
     /// reuse must go through this, never through `hasBlob()` alone, so a
     /// corrupted stored chunk is detected and re-uploaded instead of reused.
     virtual bool verifyBlob(const std::string& cid) const { return hasBlob(cid); }
+    /// True when `locator` can be fetched by another device (not a local-only
+    /// fallback). Defaults to `isValidStorageLocator(locator)` for shared local
+    /// adapters; remote-capable adapters override this to require `@<remote_cid>`.
+    virtual bool isRemotelyFetchableLocator(const std::string& locator) const {
+        return isValidStorageLocator(locator);
+    }
 };
 
 /// Filesystem-backed adapter: `<root>/<cid[5..7]>/<cid>`, 0700 directories and
