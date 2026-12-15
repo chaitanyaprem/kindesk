@@ -186,6 +186,20 @@ public:
                      const std::string& revoked_ed25519_pub_hex_or_empty,
                      std::uint32_t& new_epoch_out, std::string& recovery_wrap_cid_out,
                      std::string& error_out);
+    /// Same as above, also reporting how many active peers received the `KDK1`
+    /// rotation update immediately and how many remain pending for reconnect.
+    bool rotateEpoch(const std::string& session_token, const std::string& recovery_phrase,
+                     const std::string& revoked_ed25519_pub_hex_or_empty,
+                     std::uint32_t& new_epoch_out, std::string& recovery_wrap_cid_out,
+                     std::size_t& peers_pushed_out, std::size_t& peers_pending_out,
+                     std::string& error_out);
+    /// Same as above, also reporting peers whose rotation update could not be
+    /// sealed, offloaded or persisted.
+    bool rotateEpoch(const std::string& session_token, const std::string& recovery_phrase,
+                     const std::string& revoked_ed25519_pub_hex_or_empty,
+                     std::uint32_t& new_epoch_out, std::string& recovery_wrap_cid_out,
+                     std::size_t& peers_pushed_out, std::size_t& peers_pending_out,
+                     std::size_t& peers_failed_out, std::string& error_out);
 
     /// Backs the running engine up under the *device* keyring (never a
     /// root-derived key), seeding dedup from the previous manifest.
@@ -226,6 +240,14 @@ public:
     /// The live sync engine, or null when locked. For tests and host wiring.
     SyncEngine* syncEngineForTesting();
 
+    /// Fast, lock-free-of-`mu_` session checks for the host's cancellation path.
+    /// All touch ONLY `token_mu_` and never do I/O or KDF work.
+    /// `gen_out` receives the minted-session generation when the token matches.
+    bool verifySessionTokenFast(const std::string& session_token,
+                                std::uint64_t* gen_out = nullptr) const;
+    std::uint64_t currentSessionGenerationFast() const;
+    std::uint64_t remainingSessionIdleMsFast() const;
+
 private:
     struct AuthFile {
         std::uint32_t version = 1;
@@ -265,8 +287,14 @@ private:
     void closeStoreAndEngineLocked();
     void wipeSecretsLocked();
     bool requireJoinedLocked(std::string& error_out) const;
+    /// Applies an authenticated inbound `KDK1` keyring update while `mu_` is
+    /// already held by the calling sync entry point.
+    bool handleInboundKeyUpdateLocked(const KeyUpdateFrame& frame, std::string& error_out);
 
     mutable std::mutex mu_;
+    /// Guards only the fast session token mirror; lock order is always
+    /// `mu_ -> token_mu_` (fast getters lock only `token_mu_`).
+    mutable std::mutex token_mu_;
     HouseholdControllerConfig config_;
     const EngineSupervisor* supervisor_ = nullptr;
     StorageAdapter* storage_ = nullptr;
@@ -286,11 +314,18 @@ private:
     SecretKey32 wrap_key_;
     std::string session_token_;  ///< 64 lowercase hex characters; wiped on lock
     std::uint64_t last_activity_ms_ = 0;
+    /// Mirrors of `session_token_` / `last_activity_ms_` for `token_mu_`.
+    std::string fast_session_token_;
+    std::uint64_t fast_last_activity_ms_ = 0;
+    /// Monotonic session generation, incremented on every mint. Lets the host
+    /// scope storage cancellation to the exact session being locked.
+    std::uint64_t fast_session_gen_ = 0;
     std::uint32_t failed_attempts_ = 0;
     std::uint64_t locked_until_ms_ = 0;
 
     bool joined_ = false;
     std::string topic_id_hex_;
+    std::array<std::uint8_t, 32> authority_pub_{};
     std::uint32_t active_epoch_ = 0;
     std::map<std::uint32_t, std::string> recovery_wrap_cids_;
     std::string latest_backup_manifest_cid_;

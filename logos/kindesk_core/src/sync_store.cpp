@@ -23,6 +23,9 @@ constexpr char kRbsrDomain[] = "kindesk:rbsr:v1:";
 constexpr char kRbsrFieldSeparator = '\x1f';
 constexpr std::size_t kHexDigestBytes = 64;
 constexpr char kFrameSuffix[] = ".kds1";
+constexpr char kKeyUpdateFilePrefix[] = "kdk_";
+constexpr char kKeyUpdateFileSuffix[] = ".kdk1";
+constexpr std::size_t kKeyUpdateDeviceIdHexBytes = 16;
 constexpr char kStateFileName[] = "state.bin";
 
 constexpr char kStateMagic[4] = {'K', 'D', 'S', 'N'};
@@ -242,6 +245,10 @@ bool writePrivateFileAtomic(const std::string& path, std::span<const std::uint8_
                          : errnoText("write " + tmp_path);
         break;
     }
+    if (ok && ::fchmod(fd, 0600) != 0) {
+        ok = false;
+        failure = errnoText("fchmod " + tmp_path);
+    }
     if (ok && ::fsync(fd) != 0) {
         ok = false;
         failure = errnoText("fsync " + tmp_path);
@@ -357,6 +364,10 @@ bool SealedEventStore::open(const std::string& dir_path, std::string* error_out)
         return false;
     }
     if (!loadFrames(error_out)) {
+        dir_path_.clear();
+        return false;
+    }
+    if (!loadKeyUpdates(error_out)) {
         dir_path_.clear();
         return false;
     }
@@ -502,8 +513,70 @@ bool SealedEventStore::loadFrames(std::string* error_out) {
     return true;
 }
 
+bool SealedEventStore::loadKeyUpdates(std::string* error_out) {
+    DIR* dir = ::opendir(dir_path_.c_str());
+    if (dir == nullptr) {
+        return failWith(error_out, errnoText("opendir " + dir_path_));
+    }
+    std::vector<std::string> names;
+    while (true) {
+        errno = 0;
+        const dirent* entry = ::readdir(dir);
+        if (entry == nullptr) {
+            if (errno != 0) {
+                const std::string message = errnoText("readdir " + dir_path_);
+                ::closedir(dir);
+                return failWith(error_out, message);
+            }
+            break;
+        }
+        const std::string name(entry->d_name);
+        if (endsWith(name, kKeyUpdateFileSuffix)) {
+            names.push_back(name);
+        }
+    }
+    ::closedir(dir);
+    std::sort(names.begin(), names.end());
+
+    for (const std::string& name : names) {
+        const std::string path = dir_path_ + "/" + name;
+        const std::size_t prefix_len = sizeof(kKeyUpdateFilePrefix) - 1;
+        const std::size_t suffix_len = sizeof(kKeyUpdateFileSuffix) - 1;
+        if (name.size() <= prefix_len + suffix_len ||
+            name.compare(0, prefix_len, kKeyUpdateFilePrefix) != 0) {
+            ::unlink(path.c_str());
+            continue;
+        }
+        const std::string device_id =
+            name.substr(prefix_len, name.size() - prefix_len - suffix_len);
+        if (!isLowerHex(device_id, kKeyUpdateDeviceIdHexBytes)) {
+            ::unlink(path.c_str());
+            continue;
+        }
+        std::vector<std::uint8_t> bytes;
+        std::string read_error;
+        if (!readPrivateFile(path, kMaxKeyUpdateFrameBytes, bytes, &read_error)) {
+            ::unlink(path.c_str());
+            continue;
+        }
+        KeyUpdateFrame parsed;
+        std::string parse_error;
+        if (!parseKeyUpdateFrameWire(bytes, parsed, &parse_error) ||
+            parsed.recipient_device_id != device_id) {
+            ::unlink(path.c_str());
+            continue;
+        }
+        key_updates_[device_id] = std::move(bytes);
+    }
+    return true;
+}
+
 std::string SealedEventStore::framePathFor(const std::string& event_id) const {
     return dir_path_ + "/" + sha256Hex(asBytes(event_id)) + kFrameSuffix;
+}
+
+std::string SealedEventStore::keyUpdatePathFor(const std::string& recipient_device_id) const {
+    return dir_path_ + "/" + kKeyUpdateFilePrefix + recipient_device_id + kKeyUpdateFileSuffix;
 }
 
 bool SealedEventStore::persistFrame(const SignedSealedEvent& ev, std::string* error_out) {
@@ -642,6 +715,69 @@ bool SealedEventStore::setMinAllowedEpoch(std::uint32_t epoch, std::string* erro
     if (!persistState(error_out)) {
         min_allowed_epoch_ = previous;
         return false;
+    }
+    return true;
+}
+
+bool SealedEventStore::putKeyUpdate(const std::string& recipient_device_id,
+                                    std::span<const std::uint8_t> wire, std::string* error_out) {
+    if (!isLowerHex(recipient_device_id, kKeyUpdateDeviceIdHexBytes)) {
+        return failWith(error_out,
+                        "key update recipient device id must be 16 lowercase hex characters");
+    }
+    KeyUpdateFrame parsed;
+    if (!parseKeyUpdateFrameWire(wire, parsed, error_out)) {
+        return false;
+    }
+    if (parsed.recipient_device_id != recipient_device_id) {
+        return failWith(error_out, "key update frame is addressed to a different recipient");
+    }
+    const auto existing = key_updates_.find(recipient_device_id);
+    if (existing != key_updates_.end()) {
+        KeyUpdateFrame existing_frame;
+        std::string existing_error;
+        if (!parseKeyUpdateFrameWire(existing->second, existing_frame, &existing_error)) {
+            return failWith(error_out, "stored key update frame for recipient is corrupt");
+        }
+        if (existing_frame.target_epoch > parsed.target_epoch) {
+            return failWith(error_out, "refusing to downgrade a stored key update frame");
+        }
+    }
+    std::vector<std::uint8_t> copy(wire.begin(), wire.end());
+    if (!dir_path_.empty() &&
+        !writePrivateFileAtomic(keyUpdatePathFor(recipient_device_id), copy, error_out)) {
+        return false;
+    }
+    key_updates_[recipient_device_id] = std::move(copy);
+    return true;
+}
+
+const std::vector<std::uint8_t>* SealedEventStore::findKeyUpdate(
+    const std::string& recipient_device_id) const {
+    const auto found = key_updates_.find(recipient_device_id);
+    return found == key_updates_.end() ? nullptr : &found->second;
+}
+
+bool SealedEventStore::removeKeyUpdate(const std::string& recipient_device_id,
+                                       std::string* error_out) {
+    if (!isLowerHex(recipient_device_id, kKeyUpdateDeviceIdHexBytes)) {
+        return failWith(error_out,
+                        "key update recipient device id must be 16 lowercase hex characters");
+    }
+    bool unlinked = false;
+    if (!dir_path_.empty()) {
+        const std::string path = keyUpdatePathFor(recipient_device_id);
+        if (::unlink(path.c_str()) != 0 && errno != ENOENT) {
+            return failWith(error_out, errnoText("unlink " + path));
+        }
+        unlinked = true;
+    }
+    key_updates_.erase(recipient_device_id);
+    if (unlinked) {
+        std::string directory_error;
+        if (!fsyncDirectory(dir_path_, &directory_error) && error_out != nullptr) {
+            *error_out = directory_error;
+        }
     }
     return true;
 }

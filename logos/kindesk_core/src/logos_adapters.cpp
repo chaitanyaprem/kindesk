@@ -10,11 +10,15 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <deque>
+#include <memory>
+#include <mutex>
 #include <span>
 #include <string>
 #include <vector>
@@ -335,6 +339,84 @@ bool readWireFile(const std::string& path, std::vector<std::uint8_t>& bytes_out,
     return true;
 }
 
+/// Reads a regular, non-symlinked staging file of at most `kMaxCallbackBlobBytes`.
+bool readStagingFile(const std::string& path, std::vector<std::uint8_t>& bytes_out,
+                     std::string& error_out) {
+    bytes_out.clear();
+    const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        return failWith(error_out, errnoText("open staging file"));
+    }
+    struct stat st {};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        ::close(fd);
+        return failWith(error_out, "staging file is not a regular file");
+    }
+    if (st.st_size <= 0 || static_cast<std::size_t>(st.st_size) > kMaxCallbackBlobBytes) {
+        ::close(fd);
+        return failWith(error_out, "staging file size is outside the accepted range");
+    }
+    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(st.st_size));
+    std::size_t filled = 0;
+    while (filled < bytes.size()) {
+        const ssize_t n = ::read(fd, bytes.data() + filled, bytes.size() - filled);
+        if (n > 0) {
+            filled += static_cast<std::size_t>(n);
+            continue;
+        }
+        if (n == 0) {
+            ::close(fd);
+            wipeAndClear(bytes);
+            return failWith(error_out, "staging file ended early");
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        const std::string reason = errnoText("read staging file");
+        ::close(fd);
+        wipeAndClear(bytes);
+        return failWith(error_out, reason);
+    }
+    ::close(fd);
+    bytes_out = std::move(bytes);
+    return true;
+}
+
+/// Unlinks a download staging file on every exit path.
+struct StagingFileGuard {
+    const std::string& path;
+    ~StagingFileGuard() { ::unlink(path.c_str()); }
+};
+
+/// Removes any leftover `.dl-*.tmp` regular files from a local cache root.
+/// Symlinks and non-regular files are never followed or touched.
+void sweepDownloadStagingFiles(const std::string& root_dir) {
+    const int fd = ::open(root_dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        return;
+    }
+    DIR* dir = ::fdopendir(fd);
+    if (dir == nullptr) {
+        ::close(fd);
+        return;
+    }
+    std::vector<std::string> names;
+    while (const dirent* entry = ::readdir(dir)) {
+        const std::string name = entry->d_name;
+        if (name.rfind(".dl-", 0) == 0 && endsWith(name, ".tmp")) {
+            names.push_back(name);
+        }
+    }
+    ::closedir(dir);
+    for (const std::string& name : names) {
+        const std::string path = joinPath(root_dir, name);
+        struct stat st {};
+        if (::lstat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+            ::unlink(path.c_str());
+        }
+    }
+}
+
 /// Splits `<timestamp>_<seq>_<peer_id>_<digest16>.wire` into its segments.
 bool parseFrameName(const std::string& name, std::vector<std::string>& segments_out) {
     segments_out.clear();
@@ -365,8 +447,19 @@ bool isValidTopicIdHex(const std::string& topic_hex) {
 
 // ------------------------------------------------------- storage seam ------
 
-CallbackStorageAdapter::CallbackStorageAdapter(PutFn put_fn, GetFn get_fn, HasFn has_fn)
-    : put_fn_(std::move(put_fn)), get_fn_(std::move(get_fn)), has_fn_(std::move(has_fn)) {}
+CallbackStorageAdapter::CallbackStorageAdapter(PutFn put_fn, GetFn get_fn, HasFn has_fn,
+                                               VerifyFn verify_fn)
+    : put_fn_(std::move(put_fn)),
+      get_fn_(std::move(get_fn)),
+      has_fn_(std::move(has_fn)),
+      verify_fn_(std::move(verify_fn)) {}
+
+CallbackStorageAdapter::CallbackStorageAdapter(PutWithRemoteCidFn put_fn, GetFn get_fn,
+                                               HasFn has_fn, VerifyFn verify_fn)
+    : put_with_remote_fn_(std::move(put_fn)),
+      get_fn_(std::move(get_fn)),
+      has_fn_(std::move(has_fn)),
+      verify_fn_(std::move(verify_fn)) {}
 
 bool CallbackStorageAdapter::putBlob(std::span<const std::uint8_t> sealed_bytes,
                                      std::string& cid_out, std::string& error_out) {
@@ -378,32 +471,54 @@ bool CallbackStorageAdapter::putBlob(std::span<const std::uint8_t> sealed_bytes,
     if (sealed_bytes.size() > kMaxCallbackBlobBytes) {
         return failWith(error_out, "blob exceeds the storage sanity cap");
     }
-    if (!put_fn_) {
+    if (!put_with_remote_fn_ && !put_fn_) {
         return failWith(error_out, "storage put callback is not configured");
     }
 
-    const std::string expected = std::string(kCidPrefix) + sha256Hex(sealed_bytes);
+    const std::string local_cid = std::string(kCidPrefix) + sha256Hex(sealed_bytes);
+    if (!isValidCid(local_cid)) {
+        return failWith(error_out, "computed CID is malformed");
+    }
+
+    if (put_with_remote_fn_) {
+        std::string remote_cid;
+        std::string host_error;
+        if (!put_with_remote_fn_(local_cid, sealed_bytes, remote_cid, host_error)) {
+            cid_out.clear();
+            return failWith(error_out,
+                            host_error.empty() ? std::string("storage put callback failed")
+                                               : host_error);
+        }
+        if (!remote_cid.empty() && !isValidRemoteStorageCid(remote_cid)) {
+            cid_out.clear();
+            return failWith(error_out, "storage callback returned a malformed remote CID");
+        }
+        cid_out = formatStorageLocator(local_cid, remote_cid);
+        if (cid_out.empty()) {
+            cid_out.clear();
+            return failWith(error_out, "computed storage locator is malformed");
+        }
+        return true;
+    }
+
     std::string host_error;
-    if (!put_fn_(expected, sealed_bytes, host_error)) {
+    if (!put_fn_(local_cid, sealed_bytes, host_error)) {
         cid_out.clear();
         return failWith(error_out, host_error.empty() ? std::string("storage put callback failed")
                                                       : host_error);
     }
-
-    cid_out = expected;
-    if (!isValidCid(cid_out)) {
-        cid_out.clear();
-        return failWith(error_out, "computed CID is malformed");
-    }
+    cid_out = local_cid;
     return true;
 }
 
-bool CallbackStorageAdapter::getBlob(const std::string& cid,
+bool CallbackStorageAdapter::getBlob(const std::string& locator,
                                      std::vector<std::uint8_t>& bytes_out,
                                      std::string& error_out) {
     bytes_out.clear();
     error_out.clear();
-    if (!isValidCid(cid)) {
+    std::string local_cid;
+    std::string remote_cid;
+    if (!splitStorageLocator(locator, local_cid, remote_cid)) {
         return failWith(error_out, "malformed CID");
     }
     if (!get_fn_) {
@@ -411,7 +526,7 @@ bool CallbackStorageAdapter::getBlob(const std::string& cid,
     }
 
     std::string host_error;
-    if (!get_fn_(cid, bytes_out, host_error)) {
+    if (!get_fn_(locator, bytes_out, host_error)) {
         wipeAndClear(bytes_out);
         return failWith(error_out, host_error.empty() ? std::string("storage get callback failed")
                                                       : host_error);
@@ -419,26 +534,33 @@ bool CallbackStorageAdapter::getBlob(const std::string& cid,
     // Bound what a hostile or buggy gateway can make this process hash.
     if (bytes_out.size() > kMaxCallbackBlobBytes) {
         wipeAndClear(bytes_out);
-        return failWith(error_out, "blob exceeds the storage sanity cap: " + cid);
+        return failWith(error_out, "blob exceeds the storage sanity cap: " + locator);
     }
 
     // Fail closed: a gateway that returns substituted bytes must not be able to
     // inject content. Wipe before the buffer is released.
-    if (std::string(kCidPrefix) + sha256Hex(bytes_out) != cid) {
+    if (std::string(kCidPrefix) + sha256Hex(bytes_out) != local_cid) {
         wipeAndClear(bytes_out);
-        return failWith(error_out, "blob content does not match its CID: " + cid);
+        return failWith(error_out, "blob content does not match its CID: " + locator);
     }
     return true;
 }
 
-bool CallbackStorageAdapter::hasBlob(const std::string& cid) const {
-    if (!isValidCid(cid) || !has_fn_) {
+bool CallbackStorageAdapter::hasBlob(const std::string& locator) const {
+    if (!isValidStorageLocator(locator) || !has_fn_) {
         return false;
     }
-    return has_fn_(cid);
+    return has_fn_(locator);
 }
 
 bool CallbackStorageAdapter::verifyBlob(const std::string& cid) const {
+    if (verify_fn_) {
+        try {
+            return verify_fn_(cid);
+        } catch (...) {
+            return false;
+        }
+    }
     // `getBlob()` is the only path that re-derives the digest, so verification
     // goes through it; the interface declares it non-const. The whole blob is
     // materialised (bounded by `kMaxCallbackBlobBytes`) and wiped before
@@ -668,6 +790,565 @@ std::size_t SharedDirMessagingTransport::pollIncoming(std::string* error_out) {
         }
     }
     return delivered;
+}
+
+// --------------------------------------------------- delivery content topics
+
+std::string formatDeliveryContentTopic(const std::string& topic_hex) {
+    if (!isValidTopicIdHex(topic_hex)) {
+        return std::string();
+    }
+    return std::string(kDeliveryTopicPrefix) + topic_hex + kDeliveryTopicSuffix;
+}
+
+bool parseDeliveryContentTopic(const std::string& content_topic, std::string& topic_hex_out) {
+    topic_hex_out.clear();
+    const std::string prefix(kDeliveryTopicPrefix);
+    const std::string suffix(kDeliveryTopicSuffix);
+    if (content_topic.size() != prefix.size() + 64 + suffix.size()) {
+        return false;
+    }
+    if (content_topic.compare(0, prefix.size(), prefix) != 0) {
+        return false;
+    }
+    if (content_topic.compare(content_topic.size() - suffix.size(), suffix.size(), suffix) != 0) {
+        return false;
+    }
+    const std::string topic_hex = content_topic.substr(prefix.size(), 64);
+    if (!isValidTopicIdHex(topic_hex)) {
+        return false;
+    }
+    topic_hex_out = topic_hex;
+    return true;
+}
+
+// ------------------------------------------ LogosDeliveryTransportBridge --
+
+LogosDeliveryTransportBridge::LogosDeliveryTransportBridge(
+    DeliverySendFn send_fn, DeliverySubscribeFn subscribe_fn,
+    DeliveryAvailableFn is_available_fn,
+    std::unique_ptr<SharedDirMessagingTransport> fallback_spool,
+    DeliveryTransportMode mode)
+    : send_fn_(std::move(send_fn)),
+      subscribe_fn_(std::move(subscribe_fn)),
+      is_available_fn_(std::move(is_available_fn)),
+      fallback_spool_(std::move(fallback_spool)),
+      mode_(mode) {}
+
+bool LogosDeliveryTransportBridge::isDeliveryAvailable() const {
+    if (mode_ == DeliveryTransportMode::SpoolOnly || !is_available_fn_) {
+        return false;
+    }
+    try {
+        return is_available_fn_();
+    } catch (...) {
+        return false;
+    }
+}
+
+void LogosDeliveryTransportBridge::onIncomingDeliveryMessage(
+    const std::string& message_hash, const std::string& content_topic,
+    std::span<const std::uint8_t> payload) {
+    // Only KinDesk sync frames are ever accepted from Delivery. Everything
+    // else is dropped before any topic parsing, hashing, dedup entry or copy.
+    if (payload.size() < 4) {
+        return;
+    }
+    const bool magic_ok =
+        std::memcmp(payload.data(), "KDS1", 4) == 0 ||
+        std::memcmp(payload.data(), "KDR1", 4) == 0 ||
+        std::memcmp(payload.data(), "KDK1", 4) == 0;
+    if (!magic_ok) {
+        return;
+    }
+    std::string topic_hex;
+    if (!parseDeliveryContentTopic(content_topic, topic_hex)) {
+        return;
+    }
+    if (payload.size() > kMaxDeliveryMessageBytes) {
+        return;
+    }
+    std::string dedup_key;
+    if (!message_hash.empty()) {
+        dedup_key = "h:";
+        const std::size_t limit = std::min<std::size_t>(message_hash.size(), 128);
+        dedup_key.append(message_hash.data(), limit);
+    } else {
+        dedup_key = "s:" + sha256Hex(payload);
+    }
+
+    std::lock_guard<std::mutex> lock(inbox_mu_);
+    if (dedup_seen_.find(dedup_key) != dedup_seen_.end()) {
+        dedup_dropped_.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    // Tail-drop: when the bounded queue is full, reject the NEW frame and keep
+    // the earlier legitimate frames intact.
+    if (inbox_.size() >= kMaxQueuedInboundFrames ||
+        queued_bytes_ + payload.size() > kMaxQueuedInboundBytes) {
+        overflow_dropped_.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    dedup_seen_.insert(dedup_key);
+    dedup_order_.push_back(dedup_key);
+    while (dedup_order_.size() > kMaxDedupEntries) {
+        dedup_seen_.erase(dedup_order_.front());
+        dedup_order_.pop_front();
+    }
+    std::vector<std::uint8_t> copy(payload.begin(), payload.end());
+    queued_bytes_ += copy.size();
+    inbox_.push_back(InboundFrame{std::move(topic_hex), std::move(copy)});
+    rx_frames_.fetch_add(1, std::memory_order_relaxed);
+}
+
+bool LogosDeliveryTransportBridge::ensureDeliverySubscribedFor(const std::string& topic_hex) {
+    if (mode_ == DeliveryTransportMode::SpoolOnly || !subscribe_fn_) {
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(subs_mu_);
+        if (delivery_subscribed_topics_.count(topic_hex) != 0) {
+            return true;
+        }
+    }
+    const std::string content_topic = formatDeliveryContentTopic(topic_hex);
+    if (content_topic.empty()) {
+        return false;
+    }
+    std::string error;
+    bool ok = false;
+    try {
+        ok = subscribe_fn_(content_topic, error);
+    } catch (...) {
+        ok = false;
+    }
+    if (!ok) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(subs_mu_);
+    delivery_subscribed_topics_.insert(topic_hex);
+    return true;
+}
+
+void LogosDeliveryTransportBridge::consumeDeliveryResubscribeNeeded() {
+    if (!delivery_resubscribe_needed_.exchange(false, std::memory_order_acq_rel)) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(subs_mu_);
+    delivery_subscribed_topics_.clear();
+}
+
+void LogosDeliveryTransportBridge::ensureDeliverySubscribedBestEffort() {
+    if (mode_ == DeliveryTransportMode::SpoolOnly || !subscribe_fn_ ||
+        !isDeliveryAvailable()) {
+        return;
+    }
+    consumeDeliveryResubscribeNeeded();
+    std::vector<std::string> topics;
+    {
+        std::lock_guard<std::mutex> lock(subs_mu_);
+        topics.reserve(subscriptions_.size());
+        for (const auto& entry : subscriptions_) {
+            topics.push_back(entry.first);
+        }
+    }
+    for (const std::string& topic : topics) {
+        (void)ensureDeliverySubscribedFor(topic);
+    }
+}
+
+bool LogosDeliveryTransportBridge::publish(const std::string& topic_hex,
+                                           std::span<const std::uint8_t> wire_bytes,
+                                           std::string& error_out) {
+    error_out.clear();
+    if (!isValidTopicIdHex(topic_hex)) {
+        return failWith(error_out, "malformed topic id");
+    }
+    if (wire_bytes.size() > kMaxDeliveryMessageBytes) {
+        return failWith(error_out, "wire message exceeds the delivery budget");
+    }
+    const std::string content_topic = formatDeliveryContentTopic(topic_hex);
+    if (content_topic.empty()) {
+        return failWith(error_out, "malformed topic id");
+    }
+
+    if (mode_ == DeliveryTransportMode::DeliveryOnly) {
+        if (!isDeliveryAvailable() || !send_fn_) {
+            return failWith(error_out, "delivery transport is not available");
+        }
+        std::string send_error;
+        bool sent = false;
+        try {
+            sent = send_fn_(content_topic, wire_bytes, send_error);
+        } catch (...) {
+            sent = false;
+            send_error = "delivery send threw";
+        }
+        if (!sent) {
+            return failWith(error_out, send_error.empty() ? std::string("delivery send failed")
+                                                          : send_error);
+        }
+        tx_frames_.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+
+    if (mode_ == DeliveryTransportMode::SpoolOnly) {
+        if (!fallback_spool_) {
+            return failWith(error_out, "no messaging transport is available");
+        }
+        return fallback_spool_->publish(topic_hex, wire_bytes, error_out);
+    }
+
+    // Auto: prefer live Delivery, then fall back to the shared-directory spool.
+    if (isDeliveryAvailable() && send_fn_) {
+        ensureDeliverySubscribedBestEffort();
+        std::string delivery_error;
+        bool sent = false;
+        try {
+            sent = send_fn_(content_topic, wire_bytes, delivery_error);
+        } catch (...) {
+            sent = false;
+            delivery_error = "delivery send threw";
+        }
+        if (sent) {
+            tx_frames_.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+        if (fallback_spool_) {
+            std::string spool_error;
+            if (fallback_spool_->publish(topic_hex, wire_bytes, spool_error)) {
+                return true;
+            }
+            error_out = delivery_error.empty() ? std::string("delivery send failed")
+                                               : delivery_error;
+            if (!spool_error.empty()) {
+                error_out += "; spool: " + spool_error;
+            }
+            return false;
+        }
+        return failWith(error_out, delivery_error.empty() ? std::string("delivery send failed")
+                                                          : delivery_error);
+    }
+
+    if (fallback_spool_) {
+        return fallback_spool_->publish(topic_hex, wire_bytes, error_out);
+    }
+    return failWith(error_out, "no messaging transport is available");
+}
+
+void LogosDeliveryTransportBridge::subscribe(const std::string& topic_hex, MessageCallback cb) {
+    if (!isValidTopicIdHex(topic_hex)) {
+        return;
+    }
+    MessageCallback stored;
+    {
+        std::lock_guard<std::mutex> lock(subs_mu_);
+        subscriptions_[topic_hex] = cb;
+        stored = subscriptions_[topic_hex];
+    }
+    if (fallback_spool_ && mode_ != DeliveryTransportMode::DeliveryOnly) {
+        fallback_spool_->subscribe(topic_hex, stored);
+    }
+    if (mode_ != DeliveryTransportMode::SpoolOnly && isDeliveryAvailable() && subscribe_fn_) {
+        (void)ensureDeliverySubscribedFor(topic_hex);
+    }
+}
+
+std::size_t LogosDeliveryTransportBridge::drainIncoming(std::string* error_out) {
+    std::size_t delivered = 0;
+    if (mode_ != DeliveryTransportMode::SpoolOnly && isDeliveryAvailable() && subscribe_fn_) {
+        consumeDeliveryResubscribeNeeded();
+        std::vector<std::string> topics;
+        {
+            std::lock_guard<std::mutex> lock(subs_mu_);
+            topics.reserve(subscriptions_.size());
+            for (const auto& entry : subscriptions_) {
+                topics.push_back(entry.first);
+            }
+        }
+        for (const std::string& topic : topics) {
+            (void)ensureDeliverySubscribedFor(topic);
+        }
+    }
+
+    std::deque<InboundFrame> pending;
+    {
+        std::lock_guard<std::mutex> lock(inbox_mu_);
+        pending.swap(inbox_);
+        queued_bytes_ = 0;
+    }
+    for (InboundFrame& frame : pending) {
+        MessageCallback cb;
+        {
+            std::lock_guard<std::mutex> lock(subs_mu_);
+            const auto found = subscriptions_.find(frame.topic_hex);
+            if (found != subscriptions_.end()) {
+                cb = found->second;
+            }
+        }
+        if (cb) {
+            bool ok = true;
+            try {
+                cb(std::span<const std::uint8_t>(frame.payload.data(), frame.payload.size()));
+            } catch (...) {
+                ok = false;
+            }
+            if (ok) {
+                ++delivered;
+            }
+        }
+        if (!frame.payload.empty()) {
+            wipeBytes(frame.payload.data(), frame.payload.size());
+        }
+        frame.payload.clear();
+    }
+
+    if (fallback_spool_ && mode_ != DeliveryTransportMode::DeliveryOnly) {
+        delivered += fallback_spool_->pollIncoming(error_out);
+    }
+    return delivered;
+}
+
+DeliveryBridgeStatus LogosDeliveryTransportBridge::status() const {
+    DeliveryBridgeStatus out;
+    const bool available = isDeliveryAvailable();
+    const bool ready = available && static_cast<bool>(send_fn_);
+    const bool spool_online = fallback_spool_ && fallback_spool_->isOnline();
+    if (mode_ == DeliveryTransportMode::DeliveryOnly) {
+        out.effective_mode = ready ? "delivery" : "offline";
+    } else if (mode_ == DeliveryTransportMode::SpoolOnly) {
+        out.effective_mode = spool_online ? "shared_dir_fallback" : "offline";
+    } else {
+        out.effective_mode =
+            ready ? "delivery" : (spool_online ? "shared_dir_fallback" : "offline");
+    }
+    out.delivery_available = available;
+    {
+        std::lock_guard<std::mutex> lock(inbox_mu_);
+        out.queued_inbound = inbox_.size();
+    }
+    out.rx_frames = rx_frames_.load(std::memory_order_relaxed);
+    out.tx_frames = tx_frames_.load(std::memory_order_relaxed);
+    out.dedup_dropped = dedup_dropped_.load(std::memory_order_relaxed);
+    out.overflow_dropped = overflow_dropped_.load(std::memory_order_relaxed);
+    return out;
+}
+
+// --------------------------------------------------- LogosStorageBridge ----
+
+LogosStorageBridge::LogosStorageBridge(std::string local_cache_dir,
+                                       StorageUploadFileFn upload_fn,
+                                       StorageDownloadFileFn download_fn,
+                                       StorageAvailableFn is_available_fn,
+                                       StorageBridgeMode mode)
+    : local_cache_(std::move(local_cache_dir)),
+      adapter_(
+          CallbackStorageAdapter::PutWithRemoteCidFn(
+              [this](const std::string& local_cid, std::span<const std::uint8_t> sealed_bytes,
+                     std::string& remote_cid_out, std::string& error_out) {
+                  return putBlobImpl(local_cid, sealed_bytes, remote_cid_out, error_out);
+              }),
+          CallbackStorageAdapter::GetFn(
+              [this](const std::string& cid, std::vector<std::uint8_t>& bytes_out,
+                     std::string& error_out) { return getBlobImpl(cid, bytes_out, error_out); }),
+          CallbackStorageAdapter::HasFn([this](const std::string& cid) {
+              return hasBlobImpl(cid);
+          }),
+          CallbackStorageAdapter::VerifyFn([this](const std::string& cid) {
+              return verifyBlobImpl(cid);
+          })),
+      upload_fn_(std::move(upload_fn)),
+      download_fn_(std::move(download_fn)),
+      is_available_fn_(std::move(is_available_fn)),
+      mode_(mode) {
+    sweepDownloadStagingFiles(local_cache_.rootDir());
+}
+
+bool LogosStorageBridge::isStorageAvailable() const {
+    if (!is_available_fn_) {
+        return false;
+    }
+    try {
+        return is_available_fn_();
+    } catch (...) {
+        return false;
+    }
+}
+
+bool LogosStorageBridge::putBlobImpl(const std::string& local_cid,
+                                     std::span<const std::uint8_t> sealed_bytes,
+                                     std::string& remote_cid_out, std::string& error_out) {
+    error_out.clear();
+    remote_cid_out.clear();
+
+    std::string stored_local_cid;
+    std::string local_error;
+    if (!local_cache_.putBlob(sealed_bytes, stored_local_cid, local_error)) {
+        return failWith(error_out, local_error.empty() ? std::string("local cache write failed")
+                                                       : local_error);
+    }
+    if (stored_local_cid != local_cid) {
+        return failWith(error_out, "local cache stored a mismatched CID");
+    }
+
+    if (mode_ == StorageBridgeMode::LocalOnly) {
+        return true;
+    }
+
+    if (isStorageAvailable() && upload_fn_) {
+        const std::string blob_path = local_cache_.blobPathForCid(local_cid);
+        if (blob_path.empty()) {
+            if (mode_ == StorageBridgeMode::LogosOnly) {
+                return failWith(error_out, "local blob path is unavailable");
+            }
+            uploads_fallback_.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+        std::string remote_cid;
+        std::string upload_error;
+        bool uploaded = false;
+        try {
+            uploaded = upload_fn_(blob_path, remote_cid, upload_error);
+        } catch (...) {
+            uploaded = false;
+            upload_error = "storage upload threw";
+        }
+        if (uploaded && isValidRemoteStorageCid(remote_cid)) {
+            remote_cid_out = std::move(remote_cid);
+            uploads_ok_.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+        if (mode_ == StorageBridgeMode::LogosOnly) {
+            remote_cid_out.clear();
+            if (!uploaded) {
+                return failWith(error_out, upload_error.empty()
+                                              ? std::string("storage upload failed")
+                                              : upload_error);
+            }
+            return failWith(error_out, "storage callback returned a malformed remote CID");
+        }
+        remote_cid_out.clear();
+        uploads_fallback_.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+
+    if (mode_ == StorageBridgeMode::LogosOnly) {
+        return failWith(error_out, "Logos storage module is not available");
+    }
+    uploads_fallback_.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+bool LogosStorageBridge::getBlobImpl(const std::string& locator,
+                                     std::vector<std::uint8_t>& bytes_out,
+                                     std::string& error_out) {
+    bytes_out.clear();
+    error_out.clear();
+    std::string local_cid;
+    std::string remote_cid;
+    if (!splitStorageLocator(locator, local_cid, remote_cid)) {
+        return failWith(error_out, "malformed CID");
+    }
+
+    std::string local_error;
+    if (local_cache_.getBlob(local_cid, bytes_out, local_error)) {
+        return true;
+    }
+    wipeAndClear(bytes_out);
+
+    if (!remote_cid.empty() && mode_ != StorageBridgeMode::LocalOnly &&
+        isStorageAvailable() && download_fn_) {
+        std::array<std::uint8_t, 8> suffix{};
+        std::string random_error;
+        if (!randomBytes(suffix.data(), suffix.size(), &random_error)) {
+            return failWith(error_out, "could not name a download staging file");
+        }
+        const std::string staging_path =
+            local_cache_.rootDir() + "/.dl-" +
+            toHex(std::span<const std::uint8_t>(suffix.data(), suffix.size())) + ".tmp";
+        StagingFileGuard guard{staging_path};
+
+        std::string download_error;
+        bool downloaded = false;
+        try {
+            downloaded = download_fn_(remote_cid, staging_path, download_error);
+        } catch (...) {
+            downloaded = false;
+            download_error = "storage download threw";
+        }
+        if (!downloaded) {
+            return failWith(error_out, download_error.empty()
+                                          ? std::string("storage download failed")
+                                          : download_error);
+        }
+        std::vector<std::uint8_t> fetched;
+        std::string read_error;
+        if (!readStagingFile(staging_path, fetched, read_error)) {
+            return failWith(error_out, read_error);
+        }
+        ::unlink(staging_path.c_str());
+
+        if (std::string(kCidPrefix) + sha256Hex(fetched) != local_cid) {
+            wipeAndClear(fetched);
+            return failWith(error_out, "downloaded blob content does not match its CID");
+        }
+        std::string cache_cid;
+        std::string cache_error;
+        if (!local_cache_.putBlob(fetched, cache_cid, cache_error) ||
+            cache_cid != local_cid) {
+            wipeAndClear(fetched);
+            return failWith(error_out, cache_error.empty()
+                                          ? std::string("failed to cache the downloaded blob")
+                                          : cache_error);
+        }
+        bytes_out = std::move(fetched);
+        downloads_ok_.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+
+    return failWith(error_out, local_error.empty()
+                                  ? std::string("blob is not available")
+                                  : local_error);
+}
+
+bool LogosStorageBridge::hasBlobImpl(const std::string& locator) const {
+    return local_cache_.hasBlob(locator);
+}
+
+bool LogosStorageBridge::verifyBlobImpl(const std::string& cid) const {
+    std::string local_cid;
+    std::string remote_cid;
+    if (!splitStorageLocator(cid, local_cid, remote_cid)) {
+        return false;
+    }
+    if (!local_cache_.verifyBlob(local_cid)) {
+        return false;
+    }
+    // A plain local-only CID that was written while Logos Storage was offline
+    // must be re-uploaded once remote Storage is available. Returning false
+    // here tells BackupManager's dedup path to re-put the chunk instead of
+    // reusing a locator that remote peers could never fetch.
+    if (mode_ != StorageBridgeMode::LocalOnly && remote_cid.empty() && isStorageAvailable()) {
+        return false;
+    }
+    return true;
+}
+
+StorageBridgeStatus LogosStorageBridge::status() const {
+    StorageBridgeStatus out;
+    const bool available = isStorageAvailable();
+    if (mode_ == StorageBridgeMode::LocalOnly) {
+        out.effective_mode = "local_only";
+    } else if (mode_ == StorageBridgeMode::LogosOnly) {
+        out.effective_mode = "logos_storage";
+    } else {
+        out.effective_mode = available ? "logos_storage" : "local_only";
+    }
+    out.storage_available = available;
+    out.uploads_ok = uploads_ok_.load(std::memory_order_relaxed);
+    out.uploads_fallback = uploads_fallback_.load(std::memory_order_relaxed);
+    out.downloads_ok = downloads_ok_.load(std::memory_order_relaxed);
+    return out;
 }
 
 }  // namespace kindesk

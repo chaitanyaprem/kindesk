@@ -112,9 +112,10 @@ const std::unordered_map<std::string, std::uint16_t>& wordIndex() {
     return index;
 }
 
-/// HKDF-SHA256 with the fixed domain salt. `out_len` must fit in `int`.
-bool hkdfSha256(std::span<const std::uint8_t> ikm, std::string_view info, std::uint8_t* out,
-                std::size_t out_len, std::string* error_out) {
+/// HKDF-SHA256 with an explicit salt. `out_len` must fit in `int`.
+bool hkdfSha256WithSalt(std::span<const std::uint8_t> ikm, std::string_view salt,
+                        std::string_view info, std::uint8_t* out, std::size_t out_len,
+                        std::string* error_out) {
     if (out == nullptr || out_len == 0 || out_len > static_cast<std::size_t>(INT_MAX)) {
         return fail(error_out, "invalid HKDF output length");
     }
@@ -140,9 +141,8 @@ bool hkdfSha256(std::span<const std::uint8_t> ikm, std::string_view info, std::u
     params[0] = OSSL_PARAM_construct_utf8_string(OSSL_KDF_PARAM_DIGEST, digest_name, 0);
     params[1] = OSSL_PARAM_construct_octet_string(
         OSSL_KDF_PARAM_KEY, const_cast<std::uint8_t*>(ikm.data()), ikm.size());
-    params[2] = OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_SALT,
-                                                  const_cast<char*>(kHkdfSalt),
-                                                  sizeof(kHkdfSalt) - 1);
+    params[2] = OSSL_PARAM_construct_octet_string(
+        OSSL_KDF_PARAM_SALT, const_cast<char*>(salt.data()), salt.size());
     params[3] = OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_INFO, info_buffer, info.size());
     params[4] = OSSL_PARAM_construct_end();
 
@@ -154,6 +154,13 @@ bool hkdfSha256(std::span<const std::uint8_t> ikm, std::string_view info, std::u
         return fail(error_out, "EVP_KDF_derive(HKDF) failed");
     }
     return true;
+}
+
+/// HKDF-SHA256 with the fixed domain salt. `out_len` must fit in `int`.
+bool hkdfSha256(std::span<const std::uint8_t> ikm, std::string_view info, std::uint8_t* out,
+                std::size_t out_len, std::string* error_out) {
+    return hkdfSha256WithSalt(ikm, std::string_view(kHkdfSalt, sizeof(kHkdfSalt) - 1), info, out,
+                              out_len, error_out);
 }
 
 bool gcmSeal(std::span<const std::uint8_t, 32> key, const std::uint8_t* nonce,
@@ -886,6 +893,24 @@ std::vector<std::uint32_t> EpochKeyring::epochs() const {
 }
 
 void EpochKeyring::clear() { keys_.clear(); }
+
+bool deriveHouseholdAuthoritySeed(const HouseholdRootKey& root, SecretKey32& seed_out,
+                                  std::string* error_out) {
+    seed_out.wipe();
+    std::array<std::uint8_t, 32> material{};
+    if (!hkdfSha256WithSalt(root.key().view(), "kindesk-v1-authority",
+                            "kindesk:v1:household-authority-ed25519", material.data(),
+                            material.size(), error_out)) {
+        OPENSSL_cleanse(material.data(), material.size());
+        return false;
+    }
+    const bool assigned = seed_out.assign(material);
+    OPENSSL_cleanse(material.data(), material.size());
+    if (!assigned) {
+        return fail(error_out, "derived household authority seed has the wrong length");
+    }
+    return true;
+}
 
 bool deriveTopicIdHex(const HouseholdRootKey& root, std::string& hex_out,
                       std::string* error_out) {

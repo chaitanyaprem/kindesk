@@ -9,10 +9,11 @@ modules) or plugins/<name>/ (ui_qml views), next to manifest.json and a
 lgpm drops assets/, and Basecamp then refuses the view because its hashed
 assets/icon.png is missing. This keeps it.
 
-After the three packages are in place, kindesk_core gets host-paths.txt (the
-repo checkout and venv python it starts the engine from). Basecamp refuses a
-module whose installed files differ from manifest.hashes, so the variant hash
-is recomputed to include that file.
+The installed package files — including manifest.json — are left byte-for-byte
+unmodified. kindesk_core gets a private host-paths.txt outside the hashed
+module directory (under the user's config dir by default) naming this checkout
+and its venv python, so the core can find and start the engine without
+changing the installed module.
 
 Usage:
   lgx_install.py --modules-dir D --plugins-dir D --python P --repo-root R PKG.lgx...
@@ -20,11 +21,11 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import platform
 import shutil
+import stat
 import sys
 import tarfile
 from pathlib import Path, PurePosixPath
@@ -41,6 +42,18 @@ def host_variants() -> list[str]:
     if system == "Linux" and machine in ("aarch64", "arm64"):
         return ["linux-arm64", "linux-aarch64", "aarch64-linux"]
     raise SystemExit(f"unsupported platform: {system} {machine}")
+
+
+def default_host_paths_file() -> Path:
+    """Private per-user host-paths.txt location outside the module directory."""
+    if platform.system() == "Darwin":
+        return Path.home() / "Library" / "Application Support" / "KinDesk" / "host-paths.txt"
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    if xdg:
+        candidate = Path(xdg)
+        if candidate.is_absolute() and ".." not in candidate.parts:
+            return candidate / "kindesk" / "host-paths.txt"
+    return Path.home() / ".config" / "kindesk" / "host-paths.txt"
 
 
 def safe_relpath(name: str) -> PurePosixPath:
@@ -107,45 +120,103 @@ def install_package(path: Path, modules_dir: Path, plugins_dir: Path) -> Path:
     return target
 
 
-def sha(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
-
-
-def tree_hash(children: dict[str, str]) -> str:
-    blob = b"".join(
-        key.encode() + b"\0" + children[key].encode() + b"\n" for key in sorted(children)
-    )
-    return sha(blob)
-
-
-def write_host_paths(core_dir: Path, python: Path, repo_root: Path) -> None:
-    host_paths = core_dir / "host-paths.txt"
-    old_umask = os.umask(0o077)
+def write_host_paths(host_paths_file: Path, python: Path, repo_root: Path) -> None:
+    """Atomically write 0600 host-paths.txt inside a private 0700 directory."""
+    parent = host_paths_file.parent
     try:
-        host_paths.write_text(f"python={python}\nrepo_root={repo_root}\n")
-    finally:
-        os.umask(old_umask)
-    os.chmod(host_paths, 0o600)
+        resolved_parent = parent.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise SystemExit(f"cannot resolve host-paths.txt directory: {parent}: {exc}") from exc
+    forbidden_parents = {Path("/"), Path("/tmp"), Path("/etc"), Path("/var")}
+    try:
+        forbidden_parents.add(Path.home().resolve())
+    except (OSError, RuntimeError):
+        pass
+    if resolved_parent in forbidden_parents:
+        raise SystemExit(
+            f"refusing to use {parent} as host-paths.txt directory; choose a private subdirectory"
+        )
+    if parent.is_symlink():
+        raise SystemExit(f"refusing to write through a symlinked directory: {parent}")
+    if parent.exists():
+        if not parent.is_dir():
+            raise SystemExit(f"host-paths.txt parent is not a directory: {parent}")
+    else:
+        try:
+            parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        except OSError as exc:
+            raise SystemExit(f"cannot create host-paths.txt directory: {exc}") from exc
 
-    # Same layout the module builder hashes: every top-level file of the
-    # installed variant except manifest.json and variant.
-    variant = (core_dir / "variant").read_text().strip()
-    files = {
-        path.name: sha(path.read_bytes())
-        for path in sorted(core_dir.iterdir())
-        if path.is_file() and path.name not in ("manifest.json", "variant")
-    }
-    manifest_path = core_dir / "manifest.json"
-    manifest = json.loads(manifest_path.read_text())
-    hashes = manifest["hashes"]
-    hashes[f"variants/{variant}"] = tree_hash(files)
-    hashes["variants"] = tree_hash(
-        {key.split("/", 1)[1]: value for key, value in hashes.items() if key.startswith("variants/")}
-    )
-    hashes["root"] = tree_hash(
-        {key: value for key, value in hashes.items() if key != "root" and "/" not in key}
-    )
-    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
+    try:
+        dir_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as exc:
+        raise SystemExit(f"cannot securely open host-paths.txt directory: {exc}") from exc
+    try:
+        dir_st = os.fstat(dir_fd)
+        if not stat.S_ISDIR(dir_st.st_mode):
+            raise SystemExit(f"refusing to use a non-directory host-paths.txt parent: {parent}")
+        if dir_st.st_uid != os.geteuid():
+            raise SystemExit(
+                f"host-paths.txt directory must be owned by this user: {parent}"
+            )
+        os.fchmod(dir_fd, 0o700)
+
+        try:
+            file_st = os.stat(host_paths_file.name, dir_fd=dir_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            file_st = None
+        if file_st is not None:
+            if stat.S_ISLNK(file_st.st_mode):
+                raise SystemExit(
+                    f"refusing to replace a symlinked host-paths.txt: {host_paths_file}"
+                )
+            if not stat.S_ISREG(file_st.st_mode):
+                raise SystemExit(
+                    f"refusing to replace a non-regular host-paths.txt: {host_paths_file}"
+                )
+
+        fd = -1
+        tmp_name = ""
+        for _ in range(128):
+            candidate = f".{host_paths_file.name}.{os.urandom(8).hex()}.tmp"
+            try:
+                fd = os.open(
+                    candidate,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                    0o600,
+                    dir_fd=dir_fd,
+                )
+            except FileExistsError:
+                continue
+            tmp_name = candidate
+            break
+        if fd < 0:
+            raise SystemExit("cannot create a temporary host-paths.txt file")
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(f"python={python}\nrepo_root={repo_root}\n".encode())
+                handle.flush()
+                os.fsync(handle.fileno())
+                os.fchmod(handle.fileno(), 0o600)
+            os.replace(
+                tmp_name,
+                host_paths_file.name,
+                src_dir_fd=dir_fd,
+                dst_dir_fd=dir_fd,
+            )
+            tmp_name = ""
+            try:
+                os.fsync(dir_fd)
+            except OSError:
+                pass
+        finally:
+            if tmp_name:
+                try:
+                    os.unlink(tmp_name, dir_fd=dir_fd)
+                except OSError:
+                    pass
+    finally:
+        os.close(dir_fd)
 
 
 def main() -> int:
@@ -154,6 +225,7 @@ def main() -> int:
     parser.add_argument("--plugins-dir", required=True, type=Path)
     parser.add_argument("--python", required=True, type=Path)
     parser.add_argument("--repo-root", required=True, type=Path)
+    parser.add_argument("--host-paths-file", type=Path, default=default_host_paths_file())
     parser.add_argument("packages", nargs="+", type=Path)
     args = parser.parse_args()
 
@@ -161,11 +233,10 @@ def main() -> int:
     for package in args.packages:
         target = install_package(package, args.modules_dir, args.plugins_dir)
         installed[target.name] = target
-    core = installed.get("kindesk_core")
-    if core is None:
+    if "kindesk_core" not in installed:
         print("kindesk_core was not among the packages", file=sys.stderr)
         return 1
-    write_host_paths(core, args.python, args.repo_root)
+    write_host_paths(args.host_paths_file, args.python, args.repo_root)
     return 0
 
 

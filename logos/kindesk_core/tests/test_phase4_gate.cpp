@@ -18,8 +18,10 @@
 #include <iterator>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <arpa/inet.h>
@@ -2098,6 +2100,2414 @@ void test_idle_expiry_clears_keys_on_status_and_allows_reunlock() {
     kindesk::wipeString(reopened_token);
 }
 
+// ------------------- 7. dual-CID storage locators and tamper checks ---------
+
+void test_dual_cid_storage_locator_and_tamper_verification() {
+    TempDir scratch("/tmp/kd-1a-dualcid-XXXXXX");
+    REQUIRE(!scratch.path().empty());
+
+    const std::vector<std::uint8_t> sealed = bytesOf("SYNTH_SEALED_BLOB_001");
+    const std::string local_cid = std::string(kindesk::kCidPrefix) + kindesk::sha256Hex(sealed);
+    REQUIRE(kindesk::isValidCid(local_cid));
+    const std::string remote_cid = "zDvSyntheticCid-1_2";
+    CHECK(kindesk::isValidRemoteStorageCid(remote_cid));
+    CHECK(kindesk::isValidRemoteStorageCid("a"));
+    CHECK(kindesk::isValidRemoteStorageCid(std::string(128, 'A')));
+    CHECK(!kindesk::isValidRemoteStorageCid(""));
+    CHECK(!kindesk::isValidRemoteStorageCid(std::string(129, 'a')));
+    CHECK(!kindesk::isValidRemoteStorageCid("bad/cid"));
+    CHECK(!kindesk::isValidRemoteStorageCid("bad..cid"));
+    CHECK(!kindesk::isValidRemoteStorageCid("bad@cid"));
+    CHECK(!kindesk::isValidRemoteStorageCid("bad cid"));
+    CHECK(!kindesk::isValidRemoteStorageCid("bad.cid"));
+    CHECK(!kindesk::isValidRemoteStorageCid("bad:cid"));
+
+    CHECK(kindesk::isValidStorageLocator(local_cid));
+    const std::string paired = kindesk::formatStorageLocator(local_cid, remote_cid);
+    CHECK(paired == local_cid + "@" + remote_cid);
+    CHECK(kindesk::isValidStorageLocator(paired));
+    CHECK(kindesk::formatStorageLocator(local_cid, "") == local_cid);
+    CHECK(kindesk::formatStorageLocator(local_cid, "bad/cid").empty());
+    CHECK(kindesk::formatStorageLocator("bad", remote_cid).empty());
+    CHECK(!kindesk::isValidStorageLocator(""));
+    CHECK(!kindesk::isValidStorageLocator(local_cid + "@"));
+    CHECK(!kindesk::isValidStorageLocator(local_cid + "@" + remote_cid + "@x"));
+    CHECK(!kindesk::isValidStorageLocator(local_cid + "@bad/cid"));
+    CHECK(!kindesk::isValidStorageLocator(local_cid + "x"));
+
+    std::string split_local = "junk";
+    std::string split_remote = "junk";
+    CHECK(!kindesk::splitStorageLocator("nonsense", split_local, split_remote));
+    CHECK(split_local.empty());
+    CHECK(split_remote.empty());
+    CHECK(kindesk::splitStorageLocator(paired, split_local, split_remote));
+    CHECK(split_local == local_cid);
+    CHECK(split_remote == remote_cid);
+    CHECK(kindesk::splitStorageLocator(local_cid, split_local, split_remote));
+    CHECK(split_local == local_cid);
+    CHECK(split_remote.empty());
+
+    // LocalDirStorageAdapter accepts paired locators for every read path and
+    // the latest-manifest pointer.
+    const std::string local_root = scratch.path() + "/local-storage";
+    LocalDirStorageAdapter local_storage(local_root);
+    std::string stored_cid;
+    std::string error;
+    REQUIRE(local_storage.putBlob(sealed, stored_cid, error));
+    CHECK(stored_cid == local_cid);
+    const std::string local_locator = kindesk::formatStorageLocator(stored_cid, remote_cid);
+    CHECK(kindesk::isValidStorageLocator(local_locator));
+    CHECK(local_storage.hasBlob(local_locator));
+    CHECK(local_storage.verifyBlob(local_locator));
+    std::vector<std::uint8_t> fetched;
+    REQUIRE(local_storage.getBlob(local_locator, fetched, error));
+    CHECK(fetched == sealed);
+    REQUIRE(local_storage.saveLatestManifestCid(local_locator, error));
+    std::string loaded_manifest;
+    REQUIRE(local_storage.loadLatestManifestCid(loaded_manifest, error));
+    CHECK(loaded_manifest == local_locator);
+    std::string bad_manifest_error;
+    CHECK(!local_storage.saveLatestManifestCid(local_cid + "@bad/cid", bad_manifest_error));
+
+    // CallbackStorageAdapter with a host-assigned remote CID: put returns a
+    // paired locator and a fresh adapter fetches by remote CID and re-hashes.
+    std::map<std::string, std::vector<std::uint8_t>> host_store;
+    std::size_t remote_seq = 0;
+    std::vector<std::string> get_locators;
+    auto put_remote = [&](const std::string&, std::span<const std::uint8_t> bytes,
+                          std::string& remote_out, std::string& put_error) {
+        remote_out = "zDvSyntheticCid" + std::to_string(remote_seq++);
+        host_store[remote_out] = std::vector<std::uint8_t>(bytes.begin(), bytes.end());
+        put_error.clear();
+        return true;
+    };
+    auto get_remote = [&](const std::string& locator, std::vector<std::uint8_t>& out,
+                          std::string& get_error) {
+        get_locators.push_back(locator);
+        std::string local;
+        std::string remote;
+        if (!kindesk::splitStorageLocator(locator, local, remote) || remote.empty()) {
+            get_error = "locator has no remote CID";
+            return false;
+        }
+        const auto found = host_store.find(remote);
+        if (found == host_store.end()) {
+            get_error = "remote blob is missing";
+            return false;
+        }
+        out = found->second;
+        return true;
+    };
+    auto has_remote = [&](const std::string& locator) {
+        std::string local;
+        std::string remote;
+        if (!kindesk::splitStorageLocator(locator, local, remote) || remote.empty()) {
+            return false;
+        }
+        return host_store.find(remote) != host_store.end();
+    };
+
+    CallbackStorageAdapter adapter_one(put_remote, get_remote, has_remote);
+    std::string locator;
+    REQUIRE(adapter_one.putBlob(sealed, locator, error));
+    CHECK(kindesk::isValidStorageLocator(locator));
+    std::string locator_local;
+    std::string locator_remote;
+    REQUIRE(kindesk::splitStorageLocator(locator, locator_local, locator_remote));
+    CHECK(locator_local == local_cid);
+    CHECK(kindesk::isValidRemoteStorageCid(locator_remote));
+    CHECK(adapter_one.hasBlob(locator));
+
+    CallbackStorageAdapter adapter_two(put_remote, get_remote, has_remote);
+    std::vector<std::uint8_t> roundtrip;
+    REQUIRE(adapter_two.getBlob(locator, roundtrip, error));
+    CHECK(roundtrip == sealed);
+    bool saw_paired_locator = false;
+    for (const std::string& seen : get_locators) {
+        if (seen.find('@') != std::string::npos) {
+            saw_paired_locator = true;
+        }
+    }
+    CHECK(saw_paired_locator);
+
+    // Substituted bytes fail closed and the output buffer is wiped/cleared.
+    REQUIRE(host_store.count(locator_remote) == 1);
+    const std::vector<std::uint8_t> original_blob = host_store[locator_remote];
+    host_store[locator_remote][0] ^= 0xff;
+    std::vector<std::uint8_t> corrupt_out = bytesOf("prefill");
+    std::string tamper_error;
+    CHECK(!adapter_two.getBlob(locator, corrupt_out, tamper_error));
+    CHECK(corrupt_out.empty());
+    CHECK(!tamper_error.empty());
+    host_store[locator_remote] = original_blob;
+    std::vector<std::uint8_t> restored_out;
+    REQUIRE(adapter_two.getBlob(locator, restored_out, error));
+    CHECK(restored_out == sealed);
+
+    // A host that returns a malformed remote CID fails closed.
+    auto bad_put_remote = [](const std::string&, std::span<const std::uint8_t>,
+                             std::string& remote_out, std::string&) {
+        remote_out = "bad/remote";
+        return true;
+    };
+    CallbackStorageAdapter bad_adapter(bad_put_remote, get_remote, has_remote);
+    std::string bad_locator;
+    std::string bad_put_error;
+    CHECK(!bad_adapter.putBlob(sealed, bad_locator, bad_put_error));
+    CHECK(bad_locator.empty());
+
+    // An oversize (>96 KiB) SyncEngine pointer event round-trips through
+    // dual-CID locators: A offloads chunks, B fetches them by remote CID.
+    const std::string topic = syntheticTopicIdHex();
+    SyntheticDevice device_a;
+    SyntheticDevice device_b;
+    REQUIRE(DeviceIdentity::generate(device_a.identity, &error));
+    REQUIRE(DeviceIdentity::generate(device_b.identity, &error));
+    REQUIRE(device_a.trusted_peers.add(device_b.identity.publicPeer(), &error));
+    REQUIRE(device_b.trusted_peers.add(device_a.identity.publicPeer(), &error));
+    EpochKey epoch_key;
+    REQUIRE(makeEpochKey(1, epoch_key));
+    REQUIRE(device_a.keyring.addEpochKey(cloneEpochKey(epoch_key)));
+    REQUIRE(device_b.keyring.addEpochKey(cloneEpochKey(epoch_key)));
+    REQUIRE(device_a.store.open(scratch.path() + "/store-a", &error));
+    REQUIRE(device_b.store.open(scratch.path() + "/store-b", &error));
+
+    std::map<std::string, std::vector<std::uint8_t>> sync_host_store;
+    std::size_t sync_remote_seq = 0;
+    std::vector<std::string> sync_get_locators;
+    auto sync_put = [&](const std::string&, std::span<const std::uint8_t> bytes,
+                        std::string& remote_out, std::string&) {
+        remote_out = "zDvSyncStore" + std::to_string(sync_remote_seq++);
+        sync_host_store[remote_out] = std::vector<std::uint8_t>(bytes.begin(), bytes.end());
+        return true;
+    };
+    auto sync_get = [&](const std::string& sync_locator, std::vector<std::uint8_t>& out,
+                        std::string& get_error) {
+        sync_get_locators.push_back(sync_locator);
+        std::string local;
+        std::string remote;
+        if (!kindesk::splitStorageLocator(sync_locator, local, remote) || remote.empty()) {
+            get_error = "expected a paired locator";
+            return false;
+        }
+        const auto found = sync_host_store.find(remote);
+        if (found == sync_host_store.end()) {
+            get_error = "remote blob is missing";
+            return false;
+        }
+        out = found->second;
+        return true;
+    };
+    auto sync_has = [&](const std::string& sync_locator) {
+        std::string local;
+        std::string remote;
+        if (!kindesk::splitStorageLocator(sync_locator, local, remote) || remote.empty()) {
+            return false;
+        }
+        return sync_host_store.find(remote) != sync_host_store.end();
+    };
+    CallbackStorageAdapter sync_storage_a(sync_put, sync_get, sync_has);
+    CallbackStorageAdapter sync_storage_b(sync_put, sync_get, sync_has);
+    kindesk::InMemoryMessagingBus bus;
+    auto transport_a = bus.attachPeer("dual-peer-a");
+    auto transport_b = bus.attachPeer("dual-peer-b");
+    SyncEngine engine_a(nullptr, device_a.identity, device_a.trusted_peers, device_a.keyring, 1,
+                        topic, device_a.store, sync_storage_a, *transport_a);
+    SyncEngine engine_b(nullptr, device_b.identity, device_b.trusted_peers, device_b.keyring, 1,
+                        topic, device_b.store, sync_storage_b, *transport_b);
+
+    const std::vector<std::string> canaries = {kCanaryPatient, kCanaryBiomarker, kCanaryNote};
+    const std::string event_json =
+        buildEventJson("dual-evt-0001", "0001765000000000-000001-device-a", 140u * 1024u,
+                       canaries);
+    REQUIRE(!event_json.empty());
+    SignedSealedEvent signed_ev;
+    std::vector<std::uint8_t> wire;
+    bool offloaded = false;
+    REQUIRE(engine_a.sealAndSignEventJson("dual-evt-0001", "0001765000000000-000001-device-a",
+                                          event_json, signed_ev, wire, &offloaded, error));
+    CHECK(offloaded);
+    CHECK(wire.size() <= kindesk::kMaxDeliveryMessageBytes);
+    for (const std::string& canary : canaries) {
+        CHECK(!containsBytes(wire, canary));
+    }
+    SignedSealedEvent verified_signed;
+    SecretBytes opened;
+    std::string open_error;
+    REQUIRE(engine_b.verifyAndOpenWireFrame(wire, verified_signed, opened, open_error));
+    CHECK(verified_signed.event_id == "dual-evt-0001");
+    CHECK(opened.size() == event_json.size());
+    CHECK(std::string(reinterpret_cast<const char*>(opened.data()), opened.size()) == event_json);
+    bool sync_saw_paired = false;
+    for (const std::string& seen : sync_get_locators) {
+        if (seen.find('@') != std::string::npos) {
+            sync_saw_paired = true;
+        }
+    }
+    CHECK(sync_saw_paired);
+    CHECK(!sync_host_store.empty());
+    for (const auto& entry : sync_host_store) {
+        for (const std::string& canary : canaries) {
+            CHECK(!containsBytes(entry.second, canary));
+        }
+    }
+
+    // BackupManager manifest + chunk round-trip with paired locators.
+    const std::string backup_data_dir = scratch.path() + "/vault";
+    const std::string snapshot_id = "0123456789abcdef0123456789abcdef";
+    const std::string db_relpath = "tmp/snapshots/" + snapshot_id + "/kindesk.db";
+    std::vector<std::uint8_t> db_bytes(2048u, 0x5a);
+    const std::vector<std::uint8_t> backup_file_bytes = bytesOf("SYNTH_DUAL_CID_BACKUP_PAYLOAD");
+    REQUIRE(writePrivateFile(backup_data_dir + "/" + db_relpath, db_bytes));
+    REQUIRE(writePrivateFile(backup_data_dir + "/files/synthetic/note.txt", backup_file_bytes));
+    const std::string db_sha = kindesk::sha256Hex(
+        std::span<const std::uint8_t>(db_bytes.data(), db_bytes.size()));
+    const std::string file_sha = kindesk::sha256Hex(
+        std::span<const std::uint8_t>(backup_file_bytes.data(), backup_file_bytes.size()));
+    std::string snapshot_json = "{\"snapshot_id\":\"" + snapshot_id + "\"";
+    snapshot_json += ",\"created_at\":\"2026-01-01T00:00:00+00:00\"";
+    snapshot_json += ",\"db_relpath\":\"" + db_relpath + "\"";
+    snapshot_json += ",\"db_size\":" + std::to_string(db_bytes.size());
+    snapshot_json += ",\"db_sha256\":\"" + db_sha + "\"";
+    snapshot_json += ",\"files\":[{\"relpath\":\"synthetic/note.txt\",\"size\":" +
+                     std::to_string(backup_file_bytes.size()) + ",\"sha256\":\"" + file_sha +
+                     "\"}]}";
+
+    kindesk::HouseholdRootKey root;
+    REQUIRE(kindesk::HouseholdRootKey::generate(root, &error));
+    std::map<std::string, std::vector<std::uint8_t>> backup_store;
+    std::size_t backup_seq = 0;
+    auto backup_put = [&](const std::string&, std::span<const std::uint8_t> bytes,
+                          std::string& remote_out, std::string&) {
+        remote_out = "zDvBackupBlob" + std::to_string(backup_seq++);
+        backup_store[remote_out] = std::vector<std::uint8_t>(bytes.begin(), bytes.end());
+        return true;
+    };
+    auto backup_get = [&](const std::string& backup_locator, std::vector<std::uint8_t>& out,
+                          std::string& get_error) {
+        std::string local;
+        std::string remote;
+        if (!kindesk::splitStorageLocator(backup_locator, local, remote) || remote.empty()) {
+            get_error = "expected a paired backup locator";
+            return false;
+        }
+        const auto found = backup_store.find(remote);
+        if (found == backup_store.end()) {
+            get_error = "remote backup blob is missing";
+            return false;
+        }
+        out = found->second;
+        return true;
+    };
+    auto backup_has = [&](const std::string& backup_locator) {
+        std::string local;
+        std::string remote;
+        if (!kindesk::splitStorageLocator(backup_locator, local, remote) || remote.empty()) {
+            return false;
+        }
+        return backup_store.find(remote) != backup_store.end();
+    };
+    CallbackStorageAdapter backup_adapter(backup_put, backup_get, backup_has);
+    kindesk::BackupManager backup_manager(backup_adapter, root, 1, 1024);
+    BackupResult backup_result;
+    REQUIRE(backup_manager.createBackupFromSnapshotJson(snapshot_json, backup_data_dir,
+                                                        backup_result, error));
+    CHECK(kindesk::isValidStorageLocator(backup_result.manifest_cid));
+    CHECK(backup_result.manifest_cid.find('@') != std::string::npos);
+    CHECK(backup_result.epoch == 1);
+
+    CallbackStorageAdapter restore_adapter(backup_put, backup_get, backup_has);
+    kindesk::BackupManager restore_manager(restore_adapter, root, 1, 1024);
+    const std::string restore_target = scratch.path() + "/restored";
+    RestoreResult restore_result;
+    REQUIRE(restore_manager.restoreBackupToDir(backup_result.manifest_cid, restore_target, 1,
+                                               restore_result, error));
+    CHECK(restore_result.epoch == 1);
+    CHECK(restore_result.db_size == db_bytes.size());
+    std::vector<std::uint8_t> restored_db;
+    REQUIRE(readFileBytes(restore_target + "/kindesk.db", &restored_db));
+    CHECK(restored_db == db_bytes);
+    std::vector<std::uint8_t> restored_file;
+    REQUIRE(readFileBytes(restore_target + "/files/synthetic/note.txt", &restored_file));
+    CHECK(restored_file == backup_file_bytes);
+    for (const auto& entry : backup_store) {
+        CHECK(!containsBytes(entry.second, "SYNTH_DUAL_CID_BACKUP_PAYLOAD"));
+    }
+}
+
+// ------------ 8. KDK1 online epoch rotation auto-distributes to active -------
+
+void test_kdk1_online_epoch_rotation_auto_distributes_to_active_peers() {
+    TempDir scratch("/tmp/kd-1a-kdk1-online-XXXXXX");
+    REQUIRE(!scratch.path().empty());
+
+    const std::string passphrase = kSyntheticPassphrase;
+    kindesk::InMemoryMessagingBus bus;
+    auto transport_a = bus.attachPeer("peer-a");
+    auto transport_b = bus.attachPeer("peer-b");
+    auto transport_c = bus.attachPeer("peer-c");
+    LocalDirStorageAdapter storage(scratch.path() + "/storage");
+
+    const auto make_config = [&](const std::string& name) {
+        HouseholdControllerConfig config;
+        config.state_dir = scratch.path() + "/state-" + name;
+        config.kdf_iterations = kindesk::kMinPassphraseKdfIterations;
+        config.session_idle_timeout_ms = 3'600'000;
+        return config;
+    };
+    HouseholdController controller_a(make_config("a"), nullptr, &storage, transport_a.get());
+    HouseholdController controller_b(make_config("b"), nullptr, &storage, transport_b.get());
+    HouseholdController controller_c(make_config("c"), nullptr, &storage, transport_c.get());
+
+    std::string token_a;
+    std::string recovery_phrase;
+    std::string wrap_a;
+    std::string error;
+    REQUIRE(controller_a.initializeHousehold(passphrase, token_a, recovery_phrase, wrap_a, error));
+
+    std::string token_b;
+    REQUIRE(controller_b.prepareJoinerIdentity(passphrase, token_b, error));
+    std::string token_c;
+    REQUIRE(controller_c.prepareJoinerIdentity(passphrase, token_c, error));
+
+    std::string b_id;
+    std::string b_ed_hex;
+    std::string b_x_hex;
+    REQUIRE(controller_b.getDevicePublicIdentity(token_b, b_id, b_ed_hex, b_x_hex, error));
+    std::string c_id;
+    std::string c_ed_hex;
+    std::string c_x_hex;
+    REQUIRE(controller_c.getDevicePublicIdentity(token_c, c_id, c_ed_hex, c_x_hex, error));
+
+    REQUIRE(controller_a.addTrustedPeer(token_a, b_ed_hex, b_x_hex, error));
+    REQUIRE(controller_a.addTrustedPeer(token_a, c_ed_hex, c_x_hex, error));
+    std::string invite_b;
+    std::string sender_ed_hex;
+    REQUIRE(controller_a.createPairingInvite(token_a, b_x_hex, invite_b, sender_ed_hex, error));
+    REQUIRE(controller_b.acceptPairingInvite(token_b, sender_ed_hex, invite_b, error));
+    std::string invite_c;
+    REQUIRE(controller_a.createPairingInvite(token_a, c_x_hex, invite_c, sender_ed_hex, error));
+    REQUIRE(controller_c.acceptPairingInvite(token_c, sender_ed_hex, invite_c, error));
+
+    std::uint32_t new_epoch = 0;
+    std::string wrap_epoch2;
+    std::size_t peers_pushed = 0;
+    std::size_t peers_pending = 0;
+    REQUIRE(controller_a.rotateEpoch(token_a, recovery_phrase, c_ed_hex, new_epoch, wrap_epoch2,
+                                     peers_pushed, peers_pending, error));
+    CHECK(new_epoch == 2);
+    CHECK(peers_pushed == 1);
+    CHECK(peers_pending == 0);
+
+    {
+        const std::string status_b = controller_b.syncStatusJson();
+        long long epoch_value = 0;
+        long long active = 0;
+        long long revoked = 0;
+        REQUIRE(jsonIntField(status_b, "active_epoch", &epoch_value));
+        CHECK(epoch_value == 2);
+        REQUIRE(jsonIntField(status_b, "trusted_peers_active", &active));
+        CHECK(active == 2);
+        REQUIRE(jsonIntField(status_b, "trusted_peers_revoked", &revoked));
+        CHECK(revoked == 1);
+    }
+    SyncEngine* engine_a = controller_a.syncEngineForTesting();
+    SyncEngine* engine_b = controller_b.syncEngineForTesting();
+    SyncEngine* engine_c = controller_c.syncEngineForTesting();
+    REQUIRE(engine_a != nullptr);
+    REQUIRE(engine_b != nullptr);
+    REQUIRE(engine_c != nullptr);
+    CHECK(engine_a->activeEpoch() == 2);
+    CHECK(engine_b->activeEpoch() == 2);
+    CHECK(engine_c->activeEpoch() == 1);
+
+    // B persists epoch 2 across a lock + unlock.
+    REQUIRE(controller_b.lockSession(token_b, error));
+    CHECK(!controller_b.isUnlocked());
+    std::string token_b2;
+    REQUIRE(controller_b.unlockSession(passphrase, token_b2, error));
+    engine_b = controller_b.syncEngineForTesting();
+    REQUIRE(engine_b != nullptr);
+    CHECK(engine_b->activeEpoch() == 2);
+    {
+        const std::string status_b = controller_b.syncStatusJson();
+        long long epoch_value = 0;
+        long long active = 0;
+        long long revoked = 0;
+        REQUIRE(jsonIntField(status_b, "active_epoch", &epoch_value));
+        CHECK(epoch_value == 2);
+        REQUIRE(jsonIntField(status_b, "trusted_peers_active", &active));
+        CHECK(active == 2);
+        REQUIRE(jsonIntField(status_b, "trusted_peers_revoked", &revoked));
+        CHECK(revoked == 1);
+    }
+
+    {
+        const std::string status_c = controller_c.syncStatusJson();
+        long long epoch_value = 0;
+        REQUIRE(jsonIntField(status_c, "active_epoch", &epoch_value));
+        CHECK(epoch_value == 1);
+    }
+
+    const std::vector<std::string> canaries = {kCanaryPatient, kCanaryBiomarker, kCanaryNote};
+    const std::string a_epoch2_json = buildEventJson(
+        "a-epoch2-evt-0001", "0001766000000000-000001-device-a", 2048u, canaries);
+    REQUIRE(!a_epoch2_json.empty());
+    SignedSealedEvent signed_a2;
+    std::vector<std::uint8_t> wire_a2;
+    bool offloaded_a2 = false;
+    REQUIRE(engine_a->sealAndSignEventJson("a-epoch2-evt-0001",
+                                           "0001766000000000-000001-device-a", a_epoch2_json,
+                                           signed_a2, wire_a2, &offloaded_a2, error));
+    CHECK(signed_a2.epoch == 2);
+    {
+        SignedSealedEvent signed_c;
+        SecretBytes opened_c;
+        std::string open_error;
+        CHECK(!engine_c->verifyAndOpenWireFrame(wire_a2, signed_c, opened_c, open_error));
+        CHECK(!open_error.empty());
+    }
+
+    const std::string b_epoch2_json = buildEventJson(
+        "b-epoch2-evt-0001", "0001766000000000-000002-device-b", 2048u, canaries);
+    REQUIRE(!b_epoch2_json.empty());
+    SignedSealedEvent signed_b2;
+    std::vector<std::uint8_t> wire_b2;
+    bool offloaded_b2 = false;
+    REQUIRE(engine_b->sealAndSignEventJson("b-epoch2-evt-0001",
+                                           "0001766000000000-000002-device-b", b_epoch2_json,
+                                           signed_b2, wire_b2, &offloaded_b2, error));
+    CHECK(signed_b2.epoch == 2);
+    {
+        SignedSealedEvent signed_c;
+        SecretBytes opened_c;
+        std::string open_error;
+        CHECK(!engine_c->verifyAndOpenWireFrame(wire_b2, signed_c, opened_c, open_error));
+        CHECK(!open_error.empty());
+    }
+
+    // B rejects a brand-new epoch-1 frame forged by the revoked C.
+    const std::string c_forged_json = buildEventJson(
+        "c-forged-evt-0001", "0001766000000000-000003-device-c", 2048u, canaries);
+    REQUIRE(!c_forged_json.empty());
+    SignedSealedEvent signed_c1;
+    std::vector<std::uint8_t> wire_c1;
+    bool offloaded_c1 = false;
+    REQUIRE(engine_c->sealAndSignEventJson("c-forged-evt-0001",
+                                           "0001766000000000-000003-device-c", c_forged_json,
+                                           signed_c1, wire_c1, &offloaded_c1, error));
+    CHECK(signed_c1.epoch == 1);
+    {
+        SyncStats stats;
+        std::string reject_error;
+        CHECK(!engine_b->handleIncomingWireFrame(wire_c1, &stats, reject_error));
+        CHECK(stats.rejected >= 1);
+        CHECK(!engine_b->store().hasEventId("c-forged-evt-0001"));
+    }
+
+    bool saw_kdk1 = false;
+    for (const auto& message : bus.capturedMessages()) {
+        CHECK(message.wire_bytes.size() <= kindesk::kMaxDeliveryMessageBytes);
+        if (hasMagic(message.wire_bytes, "KDK1")) {
+            saw_kdk1 = true;
+        }
+        for (const std::string& canary : canaries) {
+            CHECK(!containsBytes(message.wire_bytes, canary));
+        }
+    }
+    CHECK(saw_kdk1);
+
+    const std::vector<std::string> scanned_dirs = {
+        scratch.path() + "/state-a/sync_store",
+        scratch.path() + "/state-b/sync_store",
+        scratch.path() + "/state-c/sync_store",
+        scratch.path() + "/state-a",
+        scratch.path() + "/state-b",
+        scratch.path() + "/state-c",
+        scratch.path() + "/storage",
+    };
+    for (const std::string& canary : canaries) {
+        for (const std::string& directory : scanned_dirs) {
+            CHECK(!directoryContains(directory, canary));
+        }
+        CHECK(!containsBytes(wire_a2, canary));
+        CHECK(!containsBytes(wire_b2, canary));
+        CHECK(!containsBytes(wire_c1, canary));
+    }
+
+    kindesk::wipeString(recovery_phrase);
+    kindesk::wipeString(token_a);
+    kindesk::wipeString(token_b);
+    kindesk::wipeString(token_b2);
+    kindesk::wipeString(token_c);
+}
+
+// ------------ 9. offline peer catches up on reconnect with persisted KDK1 ----
+
+void test_kdk1_offline_peer_catches_up_on_reconnect() {
+    TempDir scratch("/tmp/kd-1a-kdk1-offline-XXXXXX");
+    REQUIRE(!scratch.path().empty());
+
+    const std::string passphrase = kSyntheticPassphrase;
+    kindesk::InMemoryMessagingBus bus;
+    auto transport_a = bus.attachPeer("peer-a");
+    auto transport_b = bus.attachPeer("peer-b");
+    LocalDirStorageAdapter storage(scratch.path() + "/storage");
+
+    const auto make_config = [&](const std::string& name) {
+        HouseholdControllerConfig config;
+        config.state_dir = scratch.path() + "/state-" + name;
+        config.kdf_iterations = kindesk::kMinPassphraseKdfIterations;
+        config.session_idle_timeout_ms = 3'600'000;
+        return config;
+    };
+    HouseholdController controller_a(make_config("a"), nullptr, &storage, transport_a.get());
+    HouseholdController controller_b(make_config("b"), nullptr, &storage, transport_b.get());
+
+    std::string token_a;
+    std::string recovery_phrase;
+    std::string wrap_a;
+    std::string error;
+    REQUIRE(controller_a.initializeHousehold(passphrase, token_a, recovery_phrase, wrap_a, error));
+    std::string token_b;
+    REQUIRE(controller_b.prepareJoinerIdentity(passphrase, token_b, error));
+    std::string b_id;
+    std::string b_ed_hex;
+    std::string b_x_hex;
+    REQUIRE(controller_b.getDevicePublicIdentity(token_b, b_id, b_ed_hex, b_x_hex, error));
+
+    REQUIRE(controller_a.addTrustedPeer(token_a, b_ed_hex, b_x_hex, error));
+    std::string invite_b;
+    std::string sender_ed_hex;
+    REQUIRE(controller_a.createPairingInvite(token_a, b_x_hex, invite_b, sender_ed_hex, error));
+    REQUIRE(controller_b.acceptPairingInvite(token_b, sender_ed_hex, invite_b, error));
+
+    bus.setPeerOnline("peer-b", false);
+
+    std::uint32_t new_epoch = 0;
+    std::string wrap_epoch2;
+    std::size_t peers_pushed = 0;
+    std::size_t peers_pending = 0;
+    REQUIRE(controller_a.rotateEpoch(token_a, recovery_phrase, "", new_epoch, wrap_epoch2,
+                                     peers_pushed, peers_pending, error));
+    CHECK(new_epoch == 2);
+    CHECK(peers_pushed == 1);  // publishing succeeded; the offline B dropped delivery
+    CHECK(peers_pending == 0);
+
+    {
+        const std::string status_b = controller_b.syncStatusJson();
+        long long epoch_value = 0;
+        REQUIRE(jsonIntField(status_b, "active_epoch", &epoch_value));
+        CHECK(epoch_value == 1);
+    }
+    SyncEngine* engine_b = controller_b.syncEngineForTesting();
+    REQUIRE(engine_b != nullptr);
+    CHECK(engine_b->activeEpoch() == 1);
+
+    const std::string kdk_path =
+        scratch.path() + "/state-a/sync_store/kdk_" + b_id + ".kdk1";
+    CHECK(std::filesystem::exists(kdk_path));
+    CHECK(fileModeOf(kdk_path) == 0600);
+    {
+        SyncEngine* engine_a = controller_a.syncEngineForTesting();
+        REQUIRE(engine_a != nullptr);
+        CHECK(engine_a->store().keyUpdateCount() == 1);
+        CHECK(engine_a->store().findKeyUpdate(b_id) != nullptr);
+    }
+
+    // Persisted KDK1 survives an A restart (lock + unlock).
+    REQUIRE(controller_a.lockSession(token_a, error));
+    std::string token_a2;
+    REQUIRE(controller_a.unlockSession(passphrase, token_a2, error));
+    {
+        SyncEngine* engine_a = controller_a.syncEngineForTesting();
+        REQUIRE(engine_a != nullptr);
+        CHECK(engine_a->activeEpoch() == 2);
+        CHECK(engine_a->store().keyUpdateCount() == 1);
+        CHECK(engine_a->store().findKeyUpdate(b_id) != nullptr);
+    }
+
+    // B reconnects and starts a root catch-up; A answers with the persisted KDK1.
+    bus.setPeerOnline("peer-b", true);
+    REQUIRE(controller_b.syncInitiateCatchup(token_b, error));
+    {
+        const std::string status_b = controller_b.syncStatusJson();
+        long long epoch_value = 0;
+        long long active = 0;
+        REQUIRE(jsonIntField(status_b, "active_epoch", &epoch_value));
+        CHECK(epoch_value == 2);
+        REQUIRE(jsonIntField(status_b, "trusted_peers_active", &active));
+        CHECK(active == 2);
+    }
+    engine_b = controller_b.syncEngineForTesting();
+    REQUIRE(engine_b != nullptr);
+    CHECK(engine_b->activeEpoch() == 2);
+
+    // B persists the adopted epoch across its own lock + unlock.
+    REQUIRE(controller_b.lockSession(token_b, error));
+    std::string token_b2;
+    REQUIRE(controller_b.unlockSession(passphrase, token_b2, error));
+    {
+        const std::string status_b = controller_b.syncStatusJson();
+        long long epoch_value = 0;
+        REQUIRE(jsonIntField(status_b, "active_epoch", &epoch_value));
+        CHECK(epoch_value == 2);
+    }
+    engine_b = controller_b.syncEngineForTesting();
+    REQUIRE(engine_b != nullptr);
+    CHECK(engine_b->activeEpoch() == 2);
+
+    kindesk::wipeString(recovery_phrase);
+    kindesk::wipeString(token_a);
+    kindesk::wipeString(token_a2);
+    kindesk::wipeString(token_b);
+    kindesk::wipeString(token_b2);
+}
+
+// ------- 10. KDK1 rejects adversarial frames without poisoning the cache -----
+
+void test_kdk1_rejects_revoked_sender_and_wrong_topic_and_forged_sig() {
+    TempDir scratch("/tmp/kd-1a-kdk1-adversarial-XXXXXX");
+    REQUIRE(!scratch.path().empty());
+
+    const std::string passphrase = kSyntheticPassphrase;
+    kindesk::InMemoryMessagingBus bus;
+    auto transport_b = bus.attachPeer("peer-b");
+    LocalDirStorageAdapter storage(scratch.path() + "/storage");
+    HouseholdControllerConfig config;
+    config.state_dir = scratch.path() + "/state-b";
+    config.kdf_iterations = kindesk::kMinPassphraseKdfIterations;
+    config.session_idle_timeout_ms = 3'600'000;
+    HouseholdController controller(config, nullptr, &storage, transport_b.get());
+
+    std::string token;
+    std::string recovery_phrase;
+    std::string wrap;
+    std::string error;
+    REQUIRE(controller.initializeHousehold(passphrase, token, recovery_phrase, wrap, error));
+    std::string b_id;
+    std::string b_ed_hex;
+    std::string b_x_hex;
+    REQUIRE(controller.getDevicePublicIdentity(token, b_id, b_ed_hex, b_x_hex, error));
+    SyncEngine* engine = controller.syncEngineForTesting();
+    REQUIRE(engine != nullptr);
+    const std::string topic = engine->topicIdHex();
+    REQUIRE(topic.size() == 64);
+
+    kindesk::HouseholdRootKey authority_root;
+    REQUIRE(kindesk::HouseholdRootKey::fromRecoveryPhrase(recovery_phrase, authority_root,
+                                                          &error));
+    kindesk::SecretKey32 authority_seed;
+    REQUIRE(kindesk::deriveHouseholdAuthoritySeed(authority_root, authority_seed, &error));
+    std::array<std::uint8_t, 32> authority_pub{};
+    REQUIRE(kindesk::deriveEd25519PublicKeyFromSeed(authority_seed.view(), authority_pub,
+                                                    &error));
+    const std::vector<std::uint8_t> wrap_bytes = bytesOf("synthetic-recovery-wrap");
+    const std::string wrap_cid =
+        std::string(kindesk::kCidPrefix) + kindesk::sha256Hex(wrap_bytes);
+
+    DeviceIdentity sender_a;
+    DeviceIdentity sender_c;
+    DeviceIdentity revoked_r;
+    REQUIRE(DeviceIdentity::generate(sender_a, &error));
+    REQUIRE(DeviceIdentity::generate(sender_c, &error));
+    REQUIRE(DeviceIdentity::generate(revoked_r, &error));
+
+    auto pubHex = [](const std::array<std::uint8_t, 32>& key) {
+        return kindesk::toHex(std::span<const std::uint8_t>(key.data(), key.size()));
+    };
+    const DeviceIdentity::PublicPeer a_peer = sender_a.publicPeer();
+    REQUIRE(controller.addTrustedPeer(token, pubHex(a_peer.ed25519_pub),
+                                      pubHex(a_peer.x25519_pub), error));
+
+    std::vector<std::uint8_t> b_ed_bytes;
+    std::vector<std::uint8_t> b_x_bytes;
+    REQUIRE(kindesk::fromHex(b_ed_hex, b_ed_bytes));
+    REQUIRE(kindesk::fromHex(b_x_hex, b_x_bytes));
+    REQUIRE(b_ed_bytes.size() == 32);
+    REQUIRE(b_x_bytes.size() == 32);
+    std::array<std::uint8_t, 32> b_x_pub{};
+    std::memcpy(b_x_pub.data(), b_x_bytes.data(), b_x_pub.size());
+    DeviceIdentity::PublicPeer b_peer;
+    std::memcpy(b_peer.ed25519_pub.data(), b_ed_bytes.data(), b_peer.ed25519_pub.size());
+    std::memcpy(b_peer.x25519_pub.data(), b_x_bytes.data(), b_peer.x25519_pub.size());
+    b_peer.device_id_hex = b_id;
+
+    EpochKey epoch2_key;
+    REQUIRE(makeEpochKey(2, epoch2_key));
+    EpochKeyring candidate_keyring;
+    REQUIRE(candidate_keyring.addEpochKey(cloneEpochKey(epoch2_key)));
+    TrustedPeerSet candidate_roster;
+    REQUIRE(candidate_roster.add(sender_a.publicPeer(), &error));
+    REQUIRE(candidate_roster.add(b_peer, &error));
+
+    std::vector<std::uint8_t> kdp2_valid;
+    REQUIRE(kindesk::sealKeyringInvite(sender_a, b_x_pub, candidate_keyring, topic,
+                                       candidate_roster, kdp2_valid, &error));
+    std::vector<std::uint8_t> valid_wire;
+    REQUIRE(kindesk::encodeKeyUpdateFrame(sender_a, authority_seed.view(), topic, b_id, 2,
+                                          1760000000000ull, wrap_cid, wrap_bytes, "", kdp2_valid,
+                                          valid_wire, &error));
+
+    {
+        kindesk::KeyUpdateFrame parsed;
+        std::string parse_error;
+        REQUIRE(kindesk::parseKeyUpdateFrameWire(valid_wire, parsed, &parse_error));
+        CHECK(parsed.target_epoch == 2);
+        CHECK(parsed.recipient_device_id == b_id);
+        CHECK(parsed.sender_ed25519_pub == sender_a.ed25519PublicKey());
+        CHECK(parsed.timestamp_ms == 1760000000000ull);
+        CHECK(parsed.recovery_wrap_cid == wrap_cid);
+        CHECK(parsed.recovery_wrap_bytes == wrap_bytes);
+        CHECK(parsed.kdp2_blob_cid.empty());
+        CHECK(parsed.kdp2_invite == kdp2_valid);
+    }
+
+    // 1. Tampered outer signature.
+    std::vector<std::uint8_t> tampered_wire = valid_wire;
+    tampered_wire.back() ^= 0xff;
+
+    // 2. Wrong topic: validly signed under another topic.
+    const std::string wrong_topic = kindesk::sha256Hex(bytesOf("synthetic-wrong-topic"));
+    std::vector<std::uint8_t> wrong_topic_wire;
+    REQUIRE(kindesk::encodeKeyUpdateFrame(sender_a, authority_seed.view(), wrong_topic, b_id, 2,
+                                          1760000000000ull, wrap_cid, wrap_bytes, "", kdp2_valid,
+                                          wrong_topic_wire, &error));
+
+    // 3. Mismatched inner KDP2 sender (C) vs outer KDK1 sender (A).
+    std::vector<std::uint8_t> kdp2_from_c;
+    REQUIRE(kindesk::sealKeyringInvite(sender_c, b_x_pub, candidate_keyring, topic,
+                                       candidate_roster, kdp2_from_c, &error));
+    std::vector<std::uint8_t> mismatched_wire;
+    REQUIRE(kindesk::encodeKeyUpdateFrame(sender_a, authority_seed.view(), topic, b_id, 2,
+                                          1760000000000ull, wrap_cid, wrap_bytes, "",
+                                          kdp2_from_c, mismatched_wire, &error));
+
+    // 4. Revoked sender cannot pass the active-sender gate.
+    TrustedPeerSet revoked_set;
+    REQUIRE(revoked_set.add(revoked_r.publicPeer(), &error));
+    REQUIRE(revoked_set.revokePeer(revoked_r.ed25519PublicKey(), 1));
+    std::vector<std::uint8_t> revoked_sender_wire;
+    REQUIRE(kindesk::encodeKeyUpdateFrame(revoked_r, authority_seed.view(), topic, b_id, 2,
+                                          1760000000000ull, wrap_cid, wrap_bytes, "", kdp2_valid,
+                                          revoked_sender_wire, &error));
+    {
+        kindesk::KeyUpdateFrame parsed;
+        std::string decode_error;
+        CHECK(!kindesk::decodeAndVerifyKeyUpdateFrame(topic, authority_pub, revoked_set,
+                                                      revoked_sender_wire, parsed,
+                                                      &decode_error));
+        CHECK(!decode_error.empty());
+    }
+
+    // 5. Oversize (>150 KiB) and 6. truncated frames.
+    std::vector<std::uint8_t> oversize_wire = valid_wire;
+    oversize_wire.resize(kindesk::kMaxKeyUpdateFrameBytes + 1, 0xaa);
+    std::vector<std::uint8_t> truncated_wire = valid_wire;
+    truncated_wire.resize(truncated_wire.size() - 10);
+    std::vector<std::uint8_t> huge_kdp2(kindesk::kMaxKeyUpdateFrameBytes, 0);
+    std::memcpy(huge_kdp2.data(), "KDP2", 4);
+    std::vector<std::uint8_t> refused_oversize_wire;
+    CHECK(!kindesk::encodeKeyUpdateFrame(sender_a, authority_seed.view(), topic, b_id, 2,
+                                         1760000000000ull, wrap_cid, wrap_bytes, "", huge_kdp2,
+                                         refused_oversize_wire, &error));
+    CHECK(refused_oversize_wire.empty());
+
+    const std::string state_path = config.state_dir + "/keyring_state.kdl1";
+    std::vector<std::uint8_t> state_before;
+    REQUIRE(readFileBytes(state_path, &state_before));
+
+    const auto rejected_cleanly = [&](const std::vector<std::uint8_t>& wire) {
+        SyncStats stats;
+        std::string reject_error;
+        const bool accepted = engine->handleIncomingKeyUpdateFrame(wire, &stats, reject_error);
+        return !accepted && stats.rejected == 1 && stats.received == 0 &&
+               stats.applied == 0 && !reject_error.empty();
+    };
+    CHECK(rejected_cleanly(tampered_wire));
+    CHECK(rejected_cleanly(wrong_topic_wire));
+    CHECK(rejected_cleanly(mismatched_wire));
+    CHECK(rejected_cleanly(oversize_wire));
+    CHECK(rejected_cleanly(truncated_wire));
+    CHECK(rejected_cleanly(revoked_sender_wire));
+
+    std::vector<std::uint8_t> state_after_invalid;
+    REQUIRE(readFileBytes(state_path, &state_after_invalid));
+    CHECK(state_after_invalid == state_before);
+    CHECK(engine->activeEpoch() == 1);
+    {
+        const std::string status = controller.syncStatusJson();
+        long long epoch_value = 0;
+        long long active = 0;
+        REQUIRE(jsonIntField(status, "active_epoch", &epoch_value));
+        CHECK(epoch_value == 1);
+        REQUIRE(jsonIntField(status, "trusted_peers_active", &active));
+        CHECK(active == 2);
+    }
+
+    // None of the rejected frames advanced the replay cache: the genuine frame
+    // is accepted once and then skipped on replay.
+    {
+        SyncStats stats;
+        std::string valid_error;
+        REQUIRE(engine->handleIncomingKeyUpdateFrame(valid_wire, &stats, valid_error));
+        CHECK(stats.received == 1);
+        CHECK(stats.applied == 1);
+        CHECK(stats.rejected == 0);
+        CHECK(engine->activeEpoch() == 2);
+    }
+    std::vector<std::uint8_t> state_adopted;
+    REQUIRE(readFileBytes(state_path, &state_adopted));
+    CHECK(state_adopted != state_before);
+    {
+        SyncStats stats;
+        std::string replay_error;
+        REQUIRE(engine->handleIncomingKeyUpdateFrame(valid_wire, &stats, replay_error));
+        CHECK(stats.skipped == 1);
+        CHECK(stats.received == 0);
+        CHECK(stats.applied == 0);
+        CHECK(stats.rejected == 0);
+    }
+    std::vector<std::uint8_t> state_after_replay;
+    REQUIRE(readFileBytes(state_path, &state_after_replay));
+    CHECK(state_after_replay == state_adopted);
+    {
+        const std::string status = controller.syncStatusJson();
+        long long epoch_value = 0;
+        REQUIRE(jsonIntField(status, "active_epoch", &epoch_value));
+        CHECK(epoch_value == 2);
+    }
+
+    kindesk::wipeString(recovery_phrase);
+    kindesk::wipeString(token);
+}
+
+
+// ------------------------- 10. live bridges: delivery thread-safe inbox -----
+
+void test_logos_delivery_bridge_threadsafe_inbox_dedup_and_fallback() {
+    TempDir scratch("/tmp/kd-1b-delivery-XXXXXX");
+    REQUIRE(!scratch.path().empty());
+
+    const std::string topic = syntheticTopicIdHex();
+    const std::string content_topic = kindesk::formatDeliveryContentTopic(topic);
+    CHECK(content_topic == "/kindesk/1/" + topic + "/proto");
+    CHECK(kindesk::formatDeliveryContentTopic("").empty());
+    CHECK(kindesk::formatDeliveryContentTopic("not-a-topic").empty());
+    CHECK(kindesk::formatDeliveryContentTopic(std::string(64, 'A')).empty());
+
+    std::string parsed_topic = "stale";
+    CHECK(kindesk::parseDeliveryContentTopic(content_topic, parsed_topic));
+    CHECK(parsed_topic == topic);
+    parsed_topic = "stale";
+    CHECK(!kindesk::parseDeliveryContentTopic("/kindesk/1/" + std::string(64, 'A') + "/proto",
+                                              parsed_topic));
+    CHECK(parsed_topic.empty());
+    parsed_topic = "stale";
+    CHECK(!kindesk::parseDeliveryContentTopic("/kindesk/1/" + topic + "/proto2", parsed_topic));
+    CHECK(parsed_topic.empty());
+    parsed_topic = "stale";
+    CHECK(!kindesk::parseDeliveryContentTopic(topic, parsed_topic));
+    CHECK(parsed_topic.empty());
+
+    struct DeliveryFake {
+        std::mutex mu;
+        bool available = true;
+        bool send_ok = true;
+        std::vector<std::string> sent_topics;
+        std::vector<std::vector<std::uint8_t>> sent_payloads;
+        std::vector<std::string> subscribed_topics;
+    } fake;
+
+    auto send_fn = [&fake](const std::string& ct, std::span<const std::uint8_t> payload,
+                           std::string& error_out) {
+        std::lock_guard<std::mutex> lock(fake.mu);
+        if (!fake.send_ok) {
+            error_out = "synthetic delivery send failure";
+            return false;
+        }
+        fake.sent_topics.push_back(ct);
+        fake.sent_payloads.emplace_back(payload.begin(), payload.end());
+        return true;
+    };
+    auto subscribe_fn = [&fake](const std::string& ct, std::string& error_out) {
+        (void)error_out;
+        std::lock_guard<std::mutex> lock(fake.mu);
+        fake.subscribed_topics.push_back(ct);
+        return true;
+    };
+    auto available_fn = [&fake]() {
+        std::lock_guard<std::mutex> lock(fake.mu);
+        return fake.available;
+    };
+
+    const std::string spool_dir = scratch.path() + "/spool";
+    kindesk::LogosDeliveryTransportBridge bridge(
+        send_fn, subscribe_fn, available_fn,
+        std::make_unique<SharedDirMessagingTransport>(spool_dir, "bridge-peer"),
+        kindesk::DeliveryTransportMode::Auto);
+
+    std::vector<std::vector<std::uint8_t>> delivered;
+    bridge.subscribe(topic, [&delivered](std::span<const std::uint8_t> wire) {
+        delivered.emplace_back(wire.begin(), wire.end());
+    });
+    bridge.subscribe("not-a-topic", [](std::span<const std::uint8_t>) {});
+    {
+        std::lock_guard<std::mutex> lock(fake.mu);
+        REQUIRE(!fake.subscribed_topics.empty());
+        CHECK(fake.subscribed_topics.back() == content_topic);
+    }
+    const std::string second_topic = kindesk::sha256Hex(bytesOf("synthetic-phase4a-topic-2"));
+    const std::string second_content_topic =
+        kindesk::formatDeliveryContentTopic(second_topic);
+    bridge.subscribe(second_topic, [](std::span<const std::uint8_t>) {});
+    {
+        const auto status = bridge.status();
+        CHECK(status.effective_mode == "delivery");
+        CHECK(status.delivery_available);
+        CHECK(status.tx_frames == 0);
+        CHECK(status.rx_frames == 0);
+        CHECK(status.dedup_dropped == 0);
+        CHECK(status.queued_inbound == 0);
+    }
+
+    // Foreign threads enqueue concurrently: every unique message hash lands
+    // once, the shared hash only once, and malformed/oversize frames are
+    // ignored before they reach the queue.
+    const std::vector<std::uint8_t> frame = bytesOf("KDS1-synthetic-delivery-frame");
+    constexpr int kThreads = 4;
+    constexpr int kPerThread = 8;
+    std::vector<std::thread> workers;
+    for (int thread_index = 0; thread_index < kThreads; ++thread_index) {
+        workers.emplace_back([&bridge, &content_topic, &frame, thread_index]() {
+            for (int item = 0; item < kPerThread; ++item) {
+                bridge.onIncomingDeliveryMessage("synthetic-shared-hash", content_topic, frame);
+                const std::string unique_hash =
+                    "synthetic-unique-" + std::to_string(thread_index) + "-" +
+                    std::to_string(item);
+                bridge.onIncomingDeliveryMessage(unique_hash, content_topic, frame);
+            }
+        });
+    }
+    for (std::thread& worker : workers) {
+        worker.join();
+    }
+    bridge.onIncomingDeliveryMessage("bad-topic", "not-a-topic", frame);
+    bridge.onIncomingDeliveryMessage("empty-payload", content_topic,
+                                     std::span<const std::uint8_t>());
+    const std::vector<std::uint8_t> oversize(kindesk::kMaxDeliveryMessageBytes + 1, 0x41);
+    bridge.onIncomingDeliveryMessage("oversize", content_topic, oversize);
+    {
+        const auto status = bridge.status();
+        CHECK(status.rx_frames == 33);
+        CHECK(status.dedup_dropped == 31);
+        CHECK(status.queued_inbound == 33);
+    }
+
+    // Empty message hash dedups by SHA-256(payload).
+    bridge.onIncomingDeliveryMessage("", content_topic, frame);
+    bridge.onIncomingDeliveryMessage("", content_topic, frame);
+    {
+        const auto status = bridge.status();
+        CHECK(status.rx_frames == 34);
+        CHECK(status.dedup_dropped == 32);
+        CHECK(status.queued_inbound == 34);
+    }
+
+    std::string poll_error;
+    CHECK(bridge.drainIncoming(&poll_error) == 34);
+    REQUIRE(delivered.size() == 34);
+    CHECK(delivered[0] == frame);
+    CHECK(bridge.status().queued_inbound == 0);
+
+    // The inbound queue is bounded: the oldest entries are dropped rather than
+    // letting a hostile publisher grow memory without bound.
+    delivered.clear();
+    const std::size_t overflow = kindesk::LogosDeliveryTransportBridge::kMaxQueuedInboundFrames + 8;
+    for (std::size_t i = 0; i < overflow; ++i) {
+        bridge.onIncomingDeliveryMessage("bound-" + std::to_string(i), content_topic, frame);
+    }
+    CHECK(bridge.status().queued_inbound ==
+          kindesk::LogosDeliveryTransportBridge::kMaxQueuedInboundFrames);
+    CHECK(bridge.drainIncoming(&poll_error) ==
+          kindesk::LogosDeliveryTransportBridge::kMaxQueuedInboundFrames);
+    CHECK(delivered.size() == kindesk::LogosDeliveryTransportBridge::kMaxQueuedInboundFrames);
+
+    // Live Delivery publish uses the content topic and enforces the 150 KiB cap.
+    std::string error;
+    const std::vector<std::uint8_t> wire = bytesOf("KDS1-outbound-delivery-frame");
+    CHECK(bridge.publish(topic, wire, error));
+    CHECK(error.empty());
+    {
+        std::lock_guard<std::mutex> lock(fake.mu);
+        REQUIRE(!fake.sent_topics.empty());
+        CHECK(fake.sent_topics.back() == content_topic);
+        CHECK(fake.sent_payloads.back() == wire);
+    }
+    CHECK(bridge.status().tx_frames == 1);
+    CHECK(!bridge.publish("not-a-topic", wire, error));
+    CHECK(!bridge.publish(topic, oversize, error));
+
+    // Spool fallback: a metadata refresh that requested spool fallback, then
+    // send-failure fallback in Auto.
+    SharedDirMessagingTransport other_spool(spool_dir, "other-spool-peer");
+    std::vector<std::vector<std::uint8_t>> spool_delivered;
+    other_spool.subscribe(topic, [&spool_delivered](std::span<const std::uint8_t> bytes) {
+        spool_delivered.emplace_back(bytes.begin(), bytes.end());
+    });
+    {
+        std::lock_guard<std::mutex> lock(fake.mu);
+        fake.available = false;
+    }
+    const std::vector<std::uint8_t> unavailable_wire = bytesOf("KDS1-spool-unavailable");
+    CHECK(bridge.publish(topic, unavailable_wire, error));
+    CHECK(!bridge.isDeliveryAvailable());
+    CHECK(bridge.status().effective_mode == "shared_dir_fallback");
+    CHECK(other_spool.pollIncoming(&poll_error) == 1);
+    REQUIRE(spool_delivered.size() == 1);
+    CHECK(spool_delivered[0] == unavailable_wire);
+
+    {
+        std::lock_guard<std::mutex> lock(fake.mu);
+        fake.available = true;
+        fake.send_ok = false;
+    }
+    const std::vector<std::uint8_t> failed_send_wire = bytesOf("KDS1-spool-send-failed");
+    CHECK(bridge.publish(topic, failed_send_wire, error));
+    CHECK(other_spool.pollIncoming(&poll_error) == 1);
+    REQUIRE(spool_delivered.size() == 2);
+    CHECK(spool_delivered[1] == failed_send_wire);
+    CHECK(bridge.status().tx_frames == 1);
+
+    // Inbound frames written by another spool peer are delivered by the same
+    // drain call on the controller thread.
+    REQUIRE(other_spool.publish(topic, bytesOf("KDS1-from-spool-peer"), error));
+    delivered.clear();
+    CHECK(bridge.drainIncoming(&poll_error) == 1);
+    REQUIRE(delivered.size() == 1);
+    CHECK(delivered[0] == bytesOf("KDS1-from-spool-peer"));
+
+    // M4: after a Delivery module restart (available: true -> false -> true),
+    // markDeliveryResubscribeNeeded forces every subscribed topic to be
+    // re-subscribed on the next drain/publish.
+    {
+        std::size_t subscribed_before_restart = 0;
+        {
+            std::lock_guard<std::mutex> lock(fake.mu);
+            subscribed_before_restart = fake.subscribed_topics.size();
+            fake.available = false;
+        }
+        CHECK(!bridge.isDeliveryAvailable());
+        {
+            std::lock_guard<std::mutex> lock(fake.mu);
+            fake.available = true;
+        }
+        bridge.markDeliveryResubscribeNeeded();
+        std::string resub_error;
+        (void)bridge.drainIncoming(&resub_error);
+        std::lock_guard<std::mutex> lock(fake.mu);
+        CHECK(fake.subscribed_topics.size() == subscribed_before_restart + 2);
+        CHECK(std::count(fake.subscribed_topics.begin(), fake.subscribed_topics.end(),
+                         content_topic) >= 2);
+        CHECK(std::count(fake.subscribed_topics.begin(), fake.subscribed_topics.end(),
+                         second_content_topic) >= 1);
+    }
+
+    // DeliveryOnly fails closed when delivery is unavailable or the send fails.
+    {
+        DeliveryFake only_fake;
+        std::mutex only_mu;
+        auto only_available = [&]() {
+            std::lock_guard<std::mutex> lock(only_mu);
+            return only_fake.available;
+        };
+        auto only_send = [&](const std::string& ct, std::span<const std::uint8_t> payload,
+                             std::string& error_out) {
+            (void)ct;
+            (void)payload;
+            std::lock_guard<std::mutex> lock(only_mu);
+            if (!only_fake.send_ok) {
+                error_out = "synthetic send failure";
+                return false;
+            }
+            return true;
+        };
+        kindesk::LogosDeliveryTransportBridge delivery_only(
+            only_send, subscribe_fn, only_available, nullptr,
+            kindesk::DeliveryTransportMode::DeliveryOnly);
+        std::string only_error;
+        {
+            std::lock_guard<std::mutex> lock(only_mu);
+            only_fake.send_ok = true;
+            only_fake.available = true;
+        }
+        CHECK(delivery_only.publish(topic, wire, only_error));
+        {
+            std::lock_guard<std::mutex> lock(only_mu);
+            only_fake.send_ok = false;
+        }
+        only_error.clear();
+        CHECK(!delivery_only.publish(topic, wire, only_error));
+        CHECK(!only_error.empty());
+        only_error.clear();
+        {
+            std::lock_guard<std::mutex> lock(only_mu);
+            only_fake.available = false;
+        }
+        CHECK(!delivery_only.publish(topic, wire, only_error));
+        CHECK(!only_error.empty());
+        CHECK(delivery_only.status().effective_mode == "offline");
+    }
+
+    // SpoolOnly never touches live Delivery and publishes to the spool.
+    {
+        const std::string only_topic =
+            kindesk::sha256Hex(bytesOf("synthetic-1b-spool-only-topic"));
+        SharedDirMessagingTransport receiver(spool_dir, "spool-only-receiver");
+        std::vector<std::vector<std::uint8_t>> received;
+        receiver.subscribe(only_topic, [&received](std::span<const std::uint8_t> bytes) {
+            received.emplace_back(bytes.begin(), bytes.end());
+        });
+        auto unused_send = [](const std::string&, std::span<const std::uint8_t>,
+                              std::string&) { return false; };
+        auto unused_subscribe = [](const std::string&, std::string&) { return false; };
+        auto unused_available = []() { return true; };
+        kindesk::LogosDeliveryTransportBridge spool_only(
+            unused_send, unused_subscribe, unused_available,
+            std::make_unique<SharedDirMessagingTransport>(spool_dir, "spool-only-publisher"),
+            kindesk::DeliveryTransportMode::SpoolOnly);
+        spool_only.subscribe(only_topic, [](std::span<const std::uint8_t>) {});
+        const std::vector<std::uint8_t> spool_wire = bytesOf("KDS1-spool-only-frame");
+        std::string spool_error;
+        CHECK(spool_only.publish(only_topic, spool_wire, spool_error));
+        CHECK(spool_only.status().effective_mode == "shared_dir_fallback");
+        CHECK(!spool_only.isDeliveryAvailable());
+        CHECK(receiver.pollIncoming(&poll_error) == 1);
+        REQUIRE(received.size() == 1);
+        CHECK(received[0] == spool_wire);
+    }
+}
+
+// ------------------------- 11. live bridges: storage write-through --------
+
+void test_logos_storage_bridge_write_through_cross_device_and_tamper() {
+    TempDir scratch("/tmp/kd-1b-storage-XXXXXX");
+    REQUIRE(!scratch.path().empty());
+
+    struct RemoteFake {
+        std::mutex mu;
+        std::map<std::string, std::vector<std::uint8_t>> blobs;
+        std::size_t upload_calls = 0;
+        std::size_t download_calls = 0;
+    } remote;
+    std::atomic<bool> available{true};
+
+    auto make_upload = [&remote](int device) {
+        return [&remote, device](const std::string& file_path, std::string& remote_cid_out,
+                                 std::string& error_out) {
+            std::vector<std::uint8_t> bytes;
+            if (!readFileBytes(file_path, &bytes)) {
+                error_out = "cannot read upload file";
+                return false;
+            }
+            std::lock_guard<std::mutex> lock(remote.mu);
+            ++remote.upload_calls;
+            remote_cid_out = "rem" + std::to_string(device) + "-" +
+                             std::to_string(remote.upload_calls);
+            remote.blobs[remote_cid_out] = std::move(bytes);
+            return true;
+        };
+    };
+    auto make_download = [&remote]() {
+        return [&remote](const std::string& remote_cid, const std::string& dest_path,
+                         std::string& error_out) {
+            std::vector<std::uint8_t> bytes;
+            {
+                std::lock_guard<std::mutex> lock(remote.mu);
+                ++remote.download_calls;
+                const auto found = remote.blobs.find(remote_cid);
+                if (found == remote.blobs.end()) {
+                    error_out = "remote blob not found";
+                    return false;
+                }
+                bytes = found->second;
+            }
+            if (!writePrivateFile(dest_path, bytes)) {
+                error_out = "cannot write download destination";
+                return false;
+            }
+            return true;
+        };
+    };
+    auto available_fn = [&available]() { return available.load(); };
+
+    kindesk::LogosStorageBridge bridge_a(scratch.path() + "/cache-a", make_upload(1),
+                                         make_download(), available_fn,
+                                         kindesk::StorageBridgeMode::Auto);
+    kindesk::LogosStorageBridge bridge_b(scratch.path() + "/cache-b", make_upload(2),
+                                         make_download(), available_fn,
+                                         kindesk::StorageBridgeMode::Auto);
+    kindesk::LogosStorageBridge bridge_c(scratch.path() + "/cache-c", make_upload(3),
+                                         make_download(), available_fn,
+                                         kindesk::StorageBridgeMode::Auto);
+
+    const std::vector<std::uint8_t> payload = bytesOf("synthetic-sealed-storage-blob-1b");
+    const std::string expected_cid =
+        std::string(kindesk::kCidPrefix) +
+        kindesk::sha256Hex(std::span<const std::uint8_t>(payload.data(), payload.size()));
+    const std::string blob_path = bridge_a.localCache().blobPathForCid(expected_cid);
+    CHECK(blob_path.find(expected_cid) != std::string::npos);
+    CHECK(bridge_a.localCache().blobPathForCid("").empty());
+    CHECK(bridge_a.localCache().blobPathForCid("not-a-cid").empty());
+    CHECK(bridge_a.localCache().blobPathForCid("kdc1_" + std::string(63, 'a')).empty());
+
+    std::string locator;
+    std::string error;
+    REQUIRE(bridge_a.adapter().putBlob(payload, locator, error));
+    CHECK(kindesk::isValidStorageLocator(locator));
+    CHECK(locator.find('@') != std::string::npos);
+    std::string local_cid;
+    std::string remote_cid;
+    REQUIRE(kindesk::splitStorageLocator(locator, local_cid, remote_cid));
+    CHECK(local_cid == expected_cid);
+    CHECK(locator == expected_cid + "@" + remote_cid);
+    CHECK(bridge_a.localCache().hasBlob(local_cid));
+    {
+        const auto status = bridge_a.status();
+        CHECK(status.effective_mode == "logos_storage");
+        CHECK(status.storage_available);
+        CHECK(status.uploads_ok == 1);
+        CHECK(status.uploads_fallback == 0);
+        CHECK(status.downloads_ok == 0);
+    }
+    {
+        std::lock_guard<std::mutex> lock(remote.mu);
+        CHECK(remote.upload_calls == 1);
+        REQUIRE(remote.blobs.count(remote_cid) == 1);
+        CHECK(remote.blobs[remote_cid] == payload);
+    }
+
+    std::vector<std::uint8_t> got_a;
+    REQUIRE(bridge_a.adapter().getBlob(locator, got_a, error));
+    CHECK(got_a == payload);
+    CHECK(bridge_a.status().downloads_ok == 0);
+
+    std::vector<std::uint8_t> got_b;
+    REQUIRE(bridge_b.adapter().getBlob(locator, got_b, error));
+    CHECK(got_b == payload);
+    CHECK(bridge_b.localCache().hasBlob(local_cid));
+    CHECK(bridge_b.localCache().hasBlob(locator));
+    CHECK(bridge_b.adapter().hasBlob(locator));
+    CHECK(bridge_b.status().downloads_ok == 1);
+    CHECK(bridge_b.adapter().verifyBlob(locator));
+    CHECK(bridge_b.status().downloads_ok == 1);
+    {
+        std::error_code ec;
+        for (const auto& entry :
+             std::filesystem::directory_iterator(bridge_b.localCache().rootDir(), ec)) {
+            CHECK(entry.path().filename().string().rfind(".dl-", 0) != 0);
+        }
+    }
+
+    // Tampered remote bytes must never reach the local cache or the caller.
+    {
+        std::lock_guard<std::mutex> lock(remote.mu);
+        remote.blobs[remote_cid] = bytesOf("SYNTHETIC-TAMPERED-STORAGE-BLOB");
+    }
+    std::vector<std::uint8_t> got_c;
+    CHECK(!bridge_c.adapter().getBlob(locator, got_c, error));
+    CHECK(!error.empty());
+    CHECK(got_c.empty());
+    CHECK(!bridge_c.localCache().hasBlob(local_cid));
+    CHECK(bridge_c.status().downloads_ok == 0);
+    {
+        std::error_code ec;
+        for (const auto& entry :
+             std::filesystem::directory_iterator(bridge_c.localCache().rootDir(), ec)) {
+            CHECK(entry.path().filename().string().rfind(".dl-", 0) != 0);
+        }
+    }
+
+    // Auto falls back to the local cache when Logos Storage is unavailable.
+    available.store(false);
+    kindesk::LogosStorageBridge offline_auto(scratch.path() + "/cache-d", make_upload(4),
+                                             make_download(), available_fn,
+                                             kindesk::StorageBridgeMode::Auto);
+    const std::vector<std::uint8_t> offline_payload = bytesOf("synthetic-offline-blob-1b");
+    std::string offline_locator;
+    std::string offline_error;
+    REQUIRE(offline_auto.adapter().putBlob(offline_payload, offline_locator, offline_error));
+    std::string offline_local;
+    std::string offline_remote;
+    REQUIRE(kindesk::splitStorageLocator(offline_locator, offline_local, offline_remote));
+    CHECK(offline_remote.empty());
+    CHECK(offline_locator == offline_local);
+    {
+        const auto status = offline_auto.status();
+        CHECK(status.effective_mode == "local_only");
+        CHECK(!status.storage_available);
+        CHECK(status.uploads_ok == 0);
+        CHECK(status.uploads_fallback == 1);
+    }
+
+    // LogosOnly fails closed when the module is unavailable.
+    kindesk::LogosStorageBridge logos_only(scratch.path() + "/cache-e", make_upload(5),
+                                           make_download(), available_fn,
+                                           kindesk::StorageBridgeMode::LogosOnly);
+    std::string rejected_locator;
+    std::string rejected_error;
+    CHECK(!logos_only.adapter().putBlob(offline_payload, rejected_locator, rejected_error));
+    CHECK(!rejected_error.empty());
+    CHECK(rejected_error.find("not available") != std::string::npos);
+    CHECK(!logos_only.status().storage_available);
+    CHECK(logos_only.status().effective_mode == "logos_storage");
+
+    // LocalOnly never calls the remote uploader, even when it is available.
+    available.store(true);
+    kindesk::LogosStorageBridge local_only(scratch.path() + "/cache-f", make_upload(6),
+                                           make_download(), available_fn,
+                                           kindesk::StorageBridgeMode::LocalOnly);
+    std::string local_locator;
+    std::string local_only_error;
+    REQUIRE(local_only.adapter().putBlob(offline_payload, local_locator, local_only_error));
+    std::string local_only_local;
+    std::string local_only_remote;
+    REQUIRE(kindesk::splitStorageLocator(local_locator, local_only_local, local_only_remote));
+    CHECK(local_only_remote.empty());
+    CHECK(local_only.status().effective_mode == "local_only");
+    CHECK(local_only.status().uploads_ok == 0);
+    {
+        std::lock_guard<std::mutex> lock(remote.mu);
+        CHECK(remote.blobs.size() == 1);
+    }
+
+    // A malformed remote CID is a hard error in LogosOnly and falls back in Auto.
+    auto malformed_upload = [](const std::string&, std::string& remote_out,
+                               std::string&) {
+        remote_out = "bad/remote cid";
+        return true;
+    };
+    kindesk::LogosStorageBridge malformed_only(
+        scratch.path() + "/cache-g", malformed_upload, make_download(), available_fn,
+        kindesk::StorageBridgeMode::LogosOnly);
+    std::string malformed_locator;
+    std::string malformed_error;
+    CHECK(!malformed_only.adapter().putBlob(offline_payload, malformed_locator,
+                                            malformed_error));
+    CHECK(!malformed_error.empty());
+    kindesk::LogosStorageBridge malformed_auto(
+        scratch.path() + "/cache-h", malformed_upload, make_download(), available_fn,
+        kindesk::StorageBridgeMode::Auto);
+    std::string auto_locator;
+    std::string auto_error;
+    REQUIRE(malformed_auto.adapter().putBlob(offline_payload, auto_locator, auto_error));
+    std::string auto_local;
+    std::string auto_remote;
+    REQUIRE(kindesk::splitStorageLocator(auto_locator, auto_local, auto_remote));
+    CHECK(auto_remote.empty());
+    CHECK(malformed_auto.status().uploads_fallback == 1);
+}
+
+// ------------------------- 12. live bridges end-to-end KDK1 + offload -----
+
+void test_logos_live_bridges_end_to_end_kdk1_and_offload() {
+    TempDir scratch("/tmp/kd-1b-e2e-XXXXXX");
+    REQUIRE(!scratch.path().empty());
+
+    const std::string passphrase = kSyntheticPassphrase;
+
+    struct E2ENetwork {
+        std::mutex mu;
+        std::map<std::string, std::vector<kindesk::LogosDeliveryTransportBridge*>> subscribers;
+        std::map<std::string, std::vector<std::uint8_t>> storage;
+        std::size_t upload_counter = 0;
+        std::size_t message_counter = 0;
+    } network;
+    struct DeliveryEndpoint {
+        kindesk::LogosDeliveryTransportBridge* bridge = nullptr;
+    };
+    auto endpoint_a = std::make_shared<DeliveryEndpoint>();
+    auto endpoint_b = std::make_shared<DeliveryEndpoint>();
+
+    auto make_send_fn = [&network](std::shared_ptr<DeliveryEndpoint> endpoint) {
+        return [&network, endpoint](const std::string& content_topic,
+                                    std::span<const std::uint8_t> payload,
+                                    std::string& error_out) {
+            (void)error_out;
+            std::vector<kindesk::LogosDeliveryTransportBridge*> targets;
+            std::string message_hash;
+            {
+                std::lock_guard<std::mutex> lock(network.mu);
+                const auto found = network.subscribers.find(content_topic);
+                if (found != network.subscribers.end()) {
+                    for (kindesk::LogosDeliveryTransportBridge* candidate : found->second) {
+                        if (candidate != endpoint->bridge) {
+                            targets.push_back(candidate);
+                        }
+                    }
+                }
+                message_hash = "synthetic-msg-" + std::to_string(++network.message_counter);
+            }
+            for (kindesk::LogosDeliveryTransportBridge* target : targets) {
+                target->onIncomingDeliveryMessage(message_hash, content_topic, payload);
+            }
+            return true;
+        };
+    };
+    auto make_subscribe_fn = [&network](std::shared_ptr<DeliveryEndpoint> endpoint) {
+        return [&network, endpoint](const std::string& content_topic, std::string& error_out) {
+            (void)error_out;
+            std::lock_guard<std::mutex> lock(network.mu);
+            std::vector<kindesk::LogosDeliveryTransportBridge*>& list =
+                network.subscribers[content_topic];
+            for (kindesk::LogosDeliveryTransportBridge* existing : list) {
+                if (existing == endpoint->bridge) {
+                    return true;
+                }
+            }
+            list.push_back(endpoint->bridge);
+            return true;
+        };
+    };
+    auto available_fn = []() { return true; };
+
+    auto delivery_a = std::make_shared<kindesk::LogosDeliveryTransportBridge>(
+        make_send_fn(endpoint_a), make_subscribe_fn(endpoint_a), available_fn,
+        std::make_unique<SharedDirMessagingTransport>(scratch.path() + "/spool-a", "peer-a"),
+        kindesk::DeliveryTransportMode::Auto);
+    endpoint_a->bridge = delivery_a.get();
+    auto delivery_b = std::make_shared<kindesk::LogosDeliveryTransportBridge>(
+        make_send_fn(endpoint_b), make_subscribe_fn(endpoint_b), available_fn,
+        std::make_unique<SharedDirMessagingTransport>(scratch.path() + "/spool-b", "peer-b"),
+        kindesk::DeliveryTransportMode::Auto);
+    endpoint_b->bridge = delivery_b.get();
+
+    auto upload_fn = [&network](const std::string& file_path, std::string& remote_cid_out,
+                                std::string& error_out) {
+        std::vector<std::uint8_t> bytes;
+        if (!readFileBytes(file_path, &bytes)) {
+            error_out = "cannot read upload file";
+            return false;
+        }
+        std::lock_guard<std::mutex> lock(network.mu);
+        const std::string remote_cid = "e2erem" + std::to_string(++network.upload_counter);
+        network.storage[remote_cid] = std::move(bytes);
+        remote_cid_out = remote_cid;
+        return true;
+    };
+    auto download_fn = [&network](const std::string& remote_cid, const std::string& dest_path,
+                                  std::string& error_out) {
+        std::vector<std::uint8_t> bytes;
+        {
+            std::lock_guard<std::mutex> lock(network.mu);
+            const auto found = network.storage.find(remote_cid);
+            if (found == network.storage.end()) {
+                error_out = "remote blob not found";
+                return false;
+            }
+            bytes = found->second;
+        }
+        if (!writePrivateFile(dest_path, bytes)) {
+            error_out = "cannot write download destination";
+            return false;
+        }
+        return true;
+    };
+    auto storage_available = []() { return true; };
+
+    auto storage_a = std::make_shared<kindesk::LogosStorageBridge>(
+        scratch.path() + "/cache-a", upload_fn, download_fn, storage_available,
+        kindesk::StorageBridgeMode::Auto);
+    auto storage_b = std::make_shared<kindesk::LogosStorageBridge>(
+        scratch.path() + "/cache-b", upload_fn, download_fn, storage_available,
+        kindesk::StorageBridgeMode::Auto);
+
+    const auto make_config = [&](const std::string& name) {
+        HouseholdControllerConfig config;
+        config.state_dir = scratch.path() + "/state-" + name;
+        config.storage_dir = scratch.path() + "/cache-" + name;
+        config.transport_dir = scratch.path() + "/spool-" + name;
+        config.kdf_iterations = kindesk::kMinPassphraseKdfIterations;
+        config.session_idle_timeout_ms = 3'600'000;
+        return config;
+    };
+    HouseholdController controller_a(make_config("a"), nullptr, &storage_a->adapter(),
+                                     delivery_a.get());
+    HouseholdController controller_b(make_config("b"), nullptr, &storage_b->adapter(),
+                                     delivery_b.get());
+
+    std::string token_a;
+    std::string recovery_phrase;
+    std::string wrap_a;
+    std::string error;
+    REQUIRE(controller_a.initializeHousehold(passphrase, token_a, recovery_phrase, wrap_a, error));
+    std::string token_b;
+    REQUIRE(controller_b.prepareJoinerIdentity(passphrase, token_b, error));
+
+    std::string a_id;
+    std::string a_ed;
+    std::string a_x;
+    std::string b_id;
+    std::string b_ed;
+    std::string b_x;
+    REQUIRE(controller_a.getDevicePublicIdentity(token_a, a_id, a_ed, a_x, error));
+    REQUIRE(controller_b.getDevicePublicIdentity(token_b, b_id, b_ed, b_x, error));
+    REQUIRE(controller_a.addTrustedPeer(token_a, b_ed, b_x, error));
+    std::string invite;
+    std::string sender_ed;
+    REQUIRE(controller_a.createPairingInvite(token_a, b_x, invite, sender_ed, error));
+    REQUIRE(controller_b.acceptPairingInvite(token_b, sender_ed, invite, error));
+
+    std::uint32_t new_epoch = 0;
+    std::string wrap_epoch2;
+    std::size_t peers_pushed = 0;
+    std::size_t peers_pending = 0;
+    REQUIRE(controller_a.rotateEpoch(token_a, recovery_phrase, "", new_epoch, wrap_epoch2,
+                                     peers_pushed, peers_pending, error));
+    CHECK(new_epoch == 2);
+    CHECK(peers_pushed == 1);
+    CHECK(peers_pending == 0);
+    CHECK(delivery_b->status().queued_inbound >= 1);
+
+    std::string drain_error;
+    CHECK(delivery_b->drainIncoming(&drain_error) >= 1);
+    {
+        long long epoch_b = 0;
+        REQUIRE(jsonIntField(controller_b.syncStatusJson(), "active_epoch", &epoch_b));
+        CHECK(epoch_b == 2);
+    }
+
+    const std::vector<std::string> canaries = {kCanaryPatient, kCanaryBiomarker, kCanaryNote};
+    const std::string event_id = "1b-offload-evt-0001";
+    const std::string hlc = "0001766000000000-000001-device-a";
+    const std::string big_json = buildEventJson(event_id, hlc, 200000u, canaries);
+    REQUIRE(!big_json.empty());
+
+    SyncEngine* engine_a = controller_a.syncEngineForTesting();
+    SyncEngine* engine_b = controller_b.syncEngineForTesting();
+    REQUIRE(engine_a != nullptr);
+    REQUIRE(engine_b != nullptr);
+    const std::string topic = engine_a->topicIdHex();
+    CHECK(topic == engine_b->topicIdHex());
+    SignedSealedEvent signed_event;
+    std::vector<std::uint8_t> wire;
+    bool offloaded = false;
+    REQUIRE(engine_a->sealAndSignEventJson(event_id, hlc, big_json, signed_event, wire,
+                                           &offloaded, error));
+    CHECK(offloaded);
+    CHECK(wire.size() <= kindesk::kMaxDeliveryMessageBytes);
+    for (const std::string& canary : canaries) {
+        CHECK(!containsBytes(wire, canary));
+    }
+    CHECK(storage_a->status().uploads_ok > 0);
+    CHECK(!storage_a->localCache().listAllCids().empty());
+
+    REQUIRE(delivery_a->publish(topic, wire, error));
+    CHECK(delivery_b->status().queued_inbound >= 1);
+    drain_error.clear();
+    CHECK(delivery_b->drainIncoming(&drain_error) >= 1);
+    CHECK(storage_b->status().downloads_ok > 0);
+    CHECK(engine_b->store().hasEventId(event_id));
+    CHECK(delivery_a->status().effective_mode == "delivery");
+    CHECK(delivery_a->status().delivery_available);
+    CHECK(delivery_a->status().tx_frames > 0);
+    CHECK(delivery_b->status().rx_frames > 0);
+    CHECK(storage_a->status().effective_mode == "logos_storage");
+    CHECK(storage_b->status().effective_mode == "logos_storage");
+
+    // The wire, remote blobs and local caches are all sealed ciphertext: no
+    // synthetic plaintext canary crosses any seam.
+    {
+        std::lock_guard<std::mutex> lock(network.mu);
+        for (const auto& entry : network.storage) {
+            for (const std::string& canary : canaries) {
+                CHECK(!containsBytes(entry.second, canary));
+            }
+        }
+    }
+    for (const std::string& canary : canaries) {
+        CHECK(!directoryContains(scratch.path() + "/cache-a", canary));
+        CHECK(!directoryContains(scratch.path() + "/cache-b", canary));
+        CHECK(!directoryContains(scratch.path() + "/state-a", canary));
+        CHECK(!directoryContains(scratch.path() + "/state-b", canary));
+    }
+
+    kindesk::wipeString(recovery_phrase);
+    kindesk::wipeString(token_a);
+    kindesk::wipeString(token_b);
+}
+
+// ------------------------- 13. Spec 1C regression: authority on KDK1 --------
+
+void test_kdk1_compromised_peer_cannot_forge_rotation_or_revocation() {
+    TempDir scratch("/tmp/kd-1c-forge-XXXXXX");
+    REQUIRE(!scratch.path().empty());
+
+    const std::string passphrase = kSyntheticPassphrase;
+    kindesk::InMemoryMessagingBus bus;
+    auto transport_a = bus.attachPeer("peer-a");
+    auto transport_b = bus.attachPeer("peer-b");
+    LocalDirStorageAdapter storage(scratch.path() + "/storage");
+
+    const auto make_config = [&](const std::string& name) {
+        HouseholdControllerConfig config;
+        config.state_dir = scratch.path() + "/state-" + name;
+        config.kdf_iterations = kindesk::kMinPassphraseKdfIterations;
+        config.session_idle_timeout_ms = 3'600'000;
+        return config;
+    };
+    HouseholdController controller_a(make_config("a"), nullptr, &storage, transport_a.get());
+    HouseholdController controller_b(make_config("b"), nullptr, &storage, transport_b.get());
+
+    std::string token_a;
+    std::string recovery_phrase;
+    std::string wrap_a;
+    std::string error;
+    REQUIRE(controller_a.initializeHousehold(passphrase, token_a, recovery_phrase, wrap_a, error));
+    std::string token_b;
+    REQUIRE(controller_b.prepareJoinerIdentity(passphrase, token_b, error));
+
+    std::string a_id;
+    std::string a_ed;
+    std::string a_x;
+    std::string b_id;
+    std::string b_ed;
+    std::string b_x;
+    REQUIRE(controller_a.getDevicePublicIdentity(token_a, a_id, a_ed, a_x, error));
+    REQUIRE(controller_b.getDevicePublicIdentity(token_b, b_id, b_ed, b_x, error));
+
+    // A trusted, currently active peer C whose signing key we hold (so the test
+    // can craft a frame with a genuine outer device signature).
+    DeviceIdentity attacker_c;
+    REQUIRE(DeviceIdentity::generate(attacker_c, &error));
+    const DeviceIdentity::PublicPeer c_peer = attacker_c.publicPeer();
+    const std::string c_ed_hex = kindesk::toHex(
+        std::span<const std::uint8_t>(c_peer.ed25519_pub.data(), c_peer.ed25519_pub.size()));
+    const std::string c_x_hex = kindesk::toHex(
+        std::span<const std::uint8_t>(c_peer.x25519_pub.data(), c_peer.x25519_pub.size()));
+    REQUIRE(controller_a.addTrustedPeer(token_a, b_ed, b_x, error));
+    REQUIRE(controller_a.addTrustedPeer(token_a, c_ed_hex, c_x_hex, error));
+    std::string invite_b;
+    std::string sender_ed_hex;
+    REQUIRE(controller_a.createPairingInvite(token_a, b_x, invite_b, sender_ed_hex, error));
+    REQUIRE(controller_b.acceptPairingInvite(token_b, sender_ed_hex, invite_b, error));
+
+    SyncEngine* engine_b = controller_b.syncEngineForTesting();
+    REQUIRE(engine_b != nullptr);
+    const std::string topic = engine_b->topicIdHex();
+    REQUIRE(topic.size() == 64);
+    {
+        const std::string status_b = controller_b.syncStatusJson();
+        long long active = 0;
+        long long revoked = 0;
+        REQUIRE(jsonIntField(status_b, "trusted_peers_active", &active));
+        CHECK(active == 3);
+        REQUIRE(jsonIntField(status_b, "trusted_peers_revoked", &revoked));
+        CHECK(revoked == 0);
+    }
+
+    kindesk::HouseholdRootKey authority_root;
+    REQUIRE(kindesk::HouseholdRootKey::fromRecoveryPhrase(recovery_phrase, authority_root,
+                                                          &error));
+    kindesk::SecretKey32 authority_seed;
+    REQUIRE(kindesk::deriveHouseholdAuthoritySeed(authority_root, authority_seed, &error));
+    std::array<std::uint8_t, 32> authority_pub{};
+    REQUIRE(kindesk::deriveEd25519PublicKeyFromSeed(authority_seed.view(), authority_pub,
+                                                    &error));
+    std::array<std::uint8_t, 32> wrong_seed{};
+    REQUIRE(kindesk::randomBytes(wrong_seed.data(), wrong_seed.size(), &error));
+
+    std::vector<std::uint8_t> a_ed_bytes;
+    std::vector<std::uint8_t> a_x_bytes;
+    std::vector<std::uint8_t> b_ed_bytes;
+    std::vector<std::uint8_t> b_x_bytes;
+    REQUIRE(kindesk::fromHex(a_ed, a_ed_bytes));
+    REQUIRE(kindesk::fromHex(a_x, a_x_bytes));
+    REQUIRE(kindesk::fromHex(b_ed, b_ed_bytes));
+    REQUIRE(kindesk::fromHex(b_x, b_x_bytes));
+    REQUIRE(a_ed_bytes.size() == 32);
+    REQUIRE(a_x_bytes.size() == 32);
+    REQUIRE(b_ed_bytes.size() == 32);
+    REQUIRE(b_x_bytes.size() == 32);
+    DeviceIdentity::PublicPeer a_peer;
+    a_peer.device_id_hex = a_id;
+    std::memcpy(a_peer.ed25519_pub.data(), a_ed_bytes.data(), 32);
+    std::memcpy(a_peer.x25519_pub.data(), a_x_bytes.data(), 32);
+    DeviceIdentity::PublicPeer b_peer;
+    b_peer.device_id_hex = b_id;
+    std::memcpy(b_peer.ed25519_pub.data(), b_ed_bytes.data(), 32);
+    std::memcpy(b_peer.x25519_pub.data(), b_x_bytes.data(), 32);
+    std::array<std::uint8_t, 32> b_x_pub{};
+    std::memcpy(b_x_pub.data(), b_x_bytes.data(), 32);
+
+    // C forges a rotation to epoch 2 that revokes honest A, with a valid outer
+    // device signature and a valid KDP2, but without the 24-word authority.
+    EpochKey epoch2;
+    REQUIRE(makeEpochKey(2, epoch2));
+    EpochKeyring forged_keyring;
+    REQUIRE(forged_keyring.addEpochKey(cloneEpochKey(epoch2)));
+    TrustedPeerSet forged_roster;
+    REQUIRE(forged_roster.add(a_peer, &error));
+    REQUIRE(forged_roster.add(b_peer, &error));
+    REQUIRE(forged_roster.add(c_peer, &error));
+    REQUIRE(forged_roster.revokePeer(a_peer.ed25519_pub, 2));
+    std::vector<std::uint8_t> forged_kdp2;
+    REQUIRE(kindesk::sealKeyringInvite(attacker_c, b_x_pub, forged_keyring, topic,
+                                       forged_roster, forged_kdp2, &error));
+    const std::vector<std::uint8_t> forged_wrap_bytes = bytesOf("forged-wrap");
+    const std::string forged_wrap_cid =
+        std::string(kindesk::kCidPrefix) + kindesk::sha256Hex(forged_wrap_bytes);
+    std::vector<std::uint8_t> forged_wire;
+    REQUIRE(kindesk::encodeKeyUpdateFrame(attacker_c, wrong_seed, topic, b_id, 2,
+                                          1760000000000ull, forged_wrap_cid, forged_wrap_bytes,
+                                          "", forged_kdp2, forged_wire, &error));
+
+    const std::string state_path = scratch.path() + "/state-b/keyring_state.kdl1";
+    std::vector<std::uint8_t> state_before;
+    REQUIRE(readFileBytes(state_path, &state_before));
+    {
+        SyncStats stats;
+        std::string reject_error;
+        CHECK(!engine_b->handleIncomingKeyUpdateFrame(forged_wire, &stats, reject_error));
+        CHECK(stats.rejected == 1);
+        CHECK(stats.applied == 0);
+        CHECK(!reject_error.empty());
+    }
+    CHECK(engine_b->activeEpoch() == 1);
+    {
+        const std::string status_b = controller_b.syncStatusJson();
+        long long epoch_value = 0;
+        long long active = 0;
+        long long revoked = 0;
+        REQUIRE(jsonIntField(status_b, "active_epoch", &epoch_value));
+        CHECK(epoch_value == 1);
+        REQUIRE(jsonIntField(status_b, "trusted_peers_active", &active));
+        CHECK(active == 3);
+        REQUIRE(jsonIntField(status_b, "trusted_peers_revoked", &revoked));
+        CHECK(revoked == 0);
+    }
+    {
+        std::vector<std::uint8_t> state_after;
+        REQUIRE(readFileBytes(state_path, &state_after));
+        CHECK(state_after == state_before);
+    }
+
+    // A's legitimate rotation with the real 24-word phrase revoking C.
+    std::uint32_t new_epoch = 0;
+    std::string wrap_epoch2;
+    std::size_t peers_pushed = 0;
+    std::size_t peers_pending = 0;
+    REQUIRE(controller_a.rotateEpoch(token_a, recovery_phrase, c_ed_hex, new_epoch, wrap_epoch2,
+                                     peers_pushed, peers_pending, error));
+    CHECK(new_epoch == 2);
+    CHECK(kindesk::isValidStorageLocator(wrap_epoch2));
+    CHECK(engine_b->activeEpoch() == 2);
+    {
+        const std::string status_b = controller_b.syncStatusJson();
+        long long epoch_value = 0;
+        long long active = 0;
+        long long revoked = 0;
+        REQUIRE(jsonIntField(status_b, "active_epoch", &epoch_value));
+        CHECK(epoch_value == 2);
+        REQUIRE(jsonIntField(status_b, "trusted_peers_active", &active));
+        CHECK(active == 2);
+        REQUIRE(jsonIntField(status_b, "trusted_peers_revoked", &revoked));
+        CHECK(revoked == 1);
+    }
+    std::map<std::uint32_t, std::string> wraps_b;
+    REQUIRE(controller_b.getRecoveryWrapCids(token_b, wraps_b, error));
+    REQUIRE(wraps_b.count(2) == 1);
+    CHECK(wraps_b[2] == wrap_epoch2);
+
+    kindesk::wipeString(recovery_phrase);
+    kindesk::wipeString(token_a);
+    kindesk::wipeString(token_b);
+}
+
+// ------------------------- 14. Spec 1C regression: adopter backup/restore ---
+
+void test_kdk1_adopter_can_immediately_create_backup_and_restore() {
+    const std::string python = resolveConfigured("KINDESK_PYTHON_BIN", KINDESK_PYTHON_BIN);
+    const std::string repo = resolveConfigured("KINDESK_REPO_ROOT", KINDESK_REPO_ROOT);
+    if (python.empty() || repo.empty()) {
+        reportFailure(__FILE__, __LINE__,
+                      "KINDESK_PYTHON_BIN / KINDESK_REPO_ROOT are unset; configure them with "
+                      "-DKINDESK_PYTHON_BIN=... -DKINDESK_REPO_ROOT=...");
+        return;
+    }
+
+    TempDir scratch("/tmp/kd-1c-adopt-backup-XXXXXX");
+    REQUIRE(!scratch.path().empty());
+    const std::string passphrase = kSyntheticPassphrase;
+    const std::string vault_b = scratch.path() + "/vault-b";
+    const std::string scripts_dir = scratch.path() + "/scripts";
+    REQUIRE(::mkdir(scripts_dir.c_str(), 0700) == 0);
+    const std::string helper = scripts_dir + "/gate_helper.py";
+    REQUIRE(writePrivateFile(helper, bytesOf(kGateHelperScript)));
+
+    std::string error;
+    std::string output;
+    REQUIRE(runCommand(python, {"-c", "import backend"}, repo, &output, &error));
+
+    std::uint16_t port_b = 0;
+    REQUIRE(pickFreeLoopbackPort(&port_b));
+    kindesk::EngineConfig engine_config;
+    engine_config.python_executable = python;
+    engine_config.working_dir = repo;
+    engine_config.data_dir = vault_b;
+    engine_config.uds_path = vault_b + "/run/control.sock";
+    engine_config.port = port_b;
+    engine_config.auth_passphrase = passphrase;
+    engine_config.startup_timeout_ms = 60000;
+    engine_config.shutdown_timeout_ms = 20000;
+    kindesk::EngineSupervisor supervisor_b(engine_config);
+    struct StopGuard {
+        kindesk::EngineSupervisor& supervisor;
+        ~StopGuard() { supervisor.stop(); }
+    } stop_guard{supervisor_b};
+
+    kindesk::InMemoryMessagingBus bus;
+    auto transport_a = bus.attachPeer("peer-a");
+    auto transport_b = bus.attachPeer("peer-b");
+    // Separate local stores: B must receive the epoch-2 wrap bytes inside the
+    // KDK1 itself when A rotates offline, then persist them locally.
+    LocalDirStorageAdapter storage_a(scratch.path() + "/storage-a");
+    LocalDirStorageAdapter storage_b(scratch.path() + "/storage-b");
+    const auto make_config = [&](const std::string& name) {
+        HouseholdControllerConfig config;
+        config.state_dir = scratch.path() + "/state-" + name;
+        config.kdf_iterations = kindesk::kMinPassphraseKdfIterations;
+        config.session_idle_timeout_ms = 3'600'000;
+        return config;
+    };
+    HouseholdController controller_a(make_config("a"), nullptr, &storage_a, transport_a.get());
+    HouseholdController controller_b(make_config("b"), &supervisor_b, &storage_b,
+                                     transport_b.get());
+
+    std::string token_a;
+    std::string recovery_phrase;
+    std::string wrap_a;
+    REQUIRE(controller_a.initializeHousehold(passphrase, token_a, recovery_phrase, wrap_a, error));
+    std::string token_b;
+    REQUIRE(controller_b.prepareJoinerIdentity(passphrase, token_b, error));
+    std::string a_id;
+    std::string a_ed;
+    std::string a_x;
+    std::string b_id;
+    std::string b_ed;
+    std::string b_x;
+    REQUIRE(controller_a.getDevicePublicIdentity(token_a, a_id, a_ed, a_x, error));
+    REQUIRE(controller_b.getDevicePublicIdentity(token_b, b_id, b_ed, b_x, error));
+    REQUIRE(controller_a.addTrustedPeer(token_a, b_ed, b_x, error));
+    std::string invite_b;
+    std::string sender_ed;
+    REQUIRE(controller_a.createPairingInvite(token_a, b_x, invite_b, sender_ed, error));
+    REQUIRE(controller_b.acceptPairingInvite(token_b, sender_ed, invite_b, error));
+
+    std::uint32_t new_epoch = 0;
+    std::string wrap_epoch2;
+    std::size_t peers_pushed = 0;
+    std::size_t peers_pending = 0;
+    REQUIRE(controller_a.rotateEpoch(token_a, recovery_phrase, "", new_epoch, wrap_epoch2,
+                                     peers_pushed, peers_pending, error));
+    CHECK(new_epoch == 2);
+    CHECK(kindesk::isValidCid(wrap_epoch2));
+    CHECK(wrap_epoch2.find('@') == std::string::npos);
+
+    SyncEngine* engine_b = controller_b.syncEngineForTesting();
+    REQUIRE(engine_b != nullptr);
+    CHECK(engine_b->activeEpoch() == 2);
+    std::map<std::uint32_t, std::string> wraps_b;
+    REQUIRE(controller_b.getRecoveryWrapCids(token_b, wraps_b, error));
+    REQUIRE(wraps_b.count(2) == 1);
+    CHECK(wraps_b[2] == wrap_epoch2);
+
+    REQUIRE(supervisor_b.start(error));
+    REQUIRE(runCommand(python, {helper, "seed", vault_b}, repo, &output, &error));
+
+    BackupResult backup_result;
+    std::string backup_wrap_cid;
+    REQUIRE(controller_b.createBackup(token_b, backup_result, backup_wrap_cid, error));
+    CHECK(backup_result.epoch == 2);
+    CHECK(kindesk::isValidStorageLocator(backup_result.manifest_cid));
+    CHECK(backup_wrap_cid == wrap_epoch2);
+    CHECK(backup_result.files_count > 0);
+
+    // A fresh device restores solely from B's backup plus the 24-word phrase
+    // and the epoch-2 recovery wrap recorded by KDP2/KDK1.
+    HouseholdController fresh(make_config("fresh"), nullptr, &storage_b, nullptr);
+    std::string token_fresh;
+    REQUIRE(fresh.prepareJoinerIdentity(passphrase, token_fresh, error));
+    const std::string restore_target = scratch.path() + "/restored";
+    RestoreResult restore_result;
+    REQUIRE(fresh.restoreFromRecoveryPhrase(token_fresh, backup_result.manifest_cid,
+                                            {backup_wrap_cid}, recovery_phrase, 2, restore_target,
+                                            restore_result, error));
+    CHECK(restore_result.epoch == 2);
+    CHECK(restore_result.db_size > 0);
+    CHECK(restore_result.files_restored > 0);
+    std::vector<std::uint8_t> restored_db;
+    REQUIRE(readFileBytes(restore_target + "/kindesk.db", &restored_db));
+    CHECK(!restored_db.empty());
+    CHECK(std::filesystem::exists(restore_target + "/files/synthetic-extra/note.txt"));
+
+    // If B's local copy of the active wrap disappears, createBackup fails
+    // closed instead of silently emitting an unusable wrap CID.
+    {
+        std::string wrap_local_cid;
+        std::string wrap_remote_cid;
+        REQUIRE(kindesk::splitStorageLocator(backup_wrap_cid, wrap_local_cid, wrap_remote_cid));
+        const std::string wrap_path = storage_b.blobPathForCid(wrap_local_cid);
+        CHECK(!wrap_path.empty());
+        CHECK(std::filesystem::exists(wrap_path));
+        REQUIRE(std::filesystem::remove(wrap_path));
+        BackupResult failed_backup;
+        std::string failed_wrap_cid;
+        std::string fail_error;
+        CHECK(!controller_b.createBackup(token_b, failed_backup, failed_wrap_cid, fail_error));
+        CHECK(fail_error.find("recovery wrap") != std::string::npos);
+    }
+
+    kindesk::wipeString(recovery_phrase);
+    kindesk::wipeString(token_a);
+    kindesk::wipeString(token_b);
+    kindesk::wipeString(token_fresh);
+}
+
+// ---------- 14b. Spec 1D M1: large roster offloads KDP2 to Storage ----------
+
+void test_kdk1_large_revocation_roster_5000_digests_offloads_to_storage() {
+    TempDir scratch("/tmp/kd-1d-large-roster-XXXXXX");
+    REQUIRE(!scratch.path().empty());
+
+    std::string error;
+    const std::string topic = syntheticTopicIdHex();
+    DeviceIdentity sender_a;
+    DeviceIdentity recipient_b;
+    DeviceIdentity revoked_c;
+    REQUIRE(DeviceIdentity::generate(sender_a, &error));
+    REQUIRE(DeviceIdentity::generate(recipient_b, &error));
+    REQUIRE(DeviceIdentity::generate(revoked_c, &error));
+
+    EpochKey epoch1;
+    REQUIRE(makeEpochKey(1, epoch1));
+    EpochKeyring keyring_a;
+    EpochKeyring keyring_b;
+    REQUIRE(keyring_a.addEpochKey(cloneEpochKey(epoch1)));
+    REQUIRE(keyring_b.addEpochKey(cloneEpochKey(epoch1)));
+
+    TrustedPeerSet roster_a;
+    TrustedPeerSet roster_b;
+    REQUIRE(roster_a.add(sender_a.publicPeer(), &error));
+    REQUIRE(roster_a.add(recipient_b.publicPeer(), &error));
+    REQUIRE(roster_a.add(revoked_c.publicPeer(), &error));
+    REQUIRE(roster_b.add(sender_a.publicPeer(), &error));
+    REQUIRE(roster_b.add(recipient_b.publicPeer(), &error));
+    REQUIRE(roster_b.add(revoked_c.publicPeer(), &error));
+
+    kindesk::HouseholdRootKey authority_root;
+    REQUIRE(kindesk::HouseholdRootKey::generate(authority_root, &error));
+    kindesk::SecretKey32 authority_seed;
+    REQUIRE(kindesk::deriveHouseholdAuthoritySeed(authority_root, authority_seed, &error));
+    std::array<std::uint8_t, 32> authority_pub{};
+    REQUIRE(kindesk::deriveEd25519PublicKeyFromSeed(authority_seed.view(), authority_pub,
+                                                    &error));
+
+    SealedEventStore store_a;
+    SealedEventStore store_b;
+    constexpr std::size_t kFrozenDigestCount = 5000;
+    for (std::size_t index = 0; index < kFrozenDigestCount; ++index) {
+        SignedSealedEvent ev;
+        ev.event_id = "c-frozen-evt-" + paddedIndex(index);
+        ev.hlc = "0001766000000000-" + paddedIndex(index) + "-device-c";
+        ev.epoch = 1;
+        ev.signer_ed25519_pub = revoked_c.ed25519PublicKey();
+        ev.sealed_envelope = bytesOf("SYNTHETIC_SEALED_ENVELOPE_ONLY");
+        REQUIRE(store_a.put(ev, &error));
+    }
+
+    LocalDirStorageAdapter storage(scratch.path() + "/storage");
+    kindesk::InMemoryMessagingBus bus;
+    auto transport_a = bus.attachPeer("peer-a");
+    auto transport_b = bus.attachPeer("peer-b");
+
+    SyncEngine engine_a(nullptr, sender_a, roster_a, keyring_a, 1, topic, store_a, storage,
+                        *transport_a);
+    SyncEngine engine_b(nullptr, recipient_b, roster_b, keyring_b, 1, topic, store_b, storage,
+                        *transport_b);
+    engine_a.setHouseholdAuthorityPublicKey(authority_pub);
+    engine_b.setHouseholdAuthorityPublicKey(authority_pub);
+
+    const std::vector<std::uint8_t> wrap_bytes =
+        bytesOf("SYNTHETIC_KDL1_EPOCH2_RECOVERY_WRAP_5000");
+    const std::string wrap_cid =
+        std::string(kindesk::kCidPrefix) + kindesk::sha256Hex(wrap_bytes);
+    std::string stored_wrap_cid;
+    REQUIRE(storage.putBlob(wrap_bytes, stored_wrap_cid, error));
+    CHECK(stored_wrap_cid == wrap_cid);
+
+    bool callback_adopted = false;
+    engine_b.setKeyUpdateCallback([&](const kindesk::KeyUpdateFrame& frame,
+                                      std::string& callback_error) -> bool {
+        if (frame.recovery_wrap_bytes != wrap_bytes) {
+            callback_error = "wrap bytes did not survive KDK1";
+            return false;
+        }
+        EpochKeyring candidate_keyring;
+        for (const std::uint32_t epoch : keyring_b.epochs()) {
+            const EpochKey* held = keyring_b.find(epoch);
+            if (held == nullptr) {
+                continue;
+            }
+            EpochKey copy;
+            copy.epoch = held->epoch;
+            copy.secret = held->secret.clone();
+            if (!candidate_keyring.addEpochKey(std::move(copy))) {
+                callback_error = "failed to snapshot B keyring";
+                return false;
+            }
+        }
+        TrustedPeerSet candidate_roster = roster_b;
+        std::string invite_topic;
+        std::array<std::uint8_t, 32> candidate_authority{};
+        if (!kindesk::unsealKeyringInvite(
+                recipient_b, frame.sender_ed25519_pub, frame.kdp2_invite, candidate_keyring,
+                invite_topic, candidate_roster, &callback_error, &candidate_authority)) {
+            return false;
+        }
+        if (invite_topic != topic || candidate_authority != authority_pub) {
+            callback_error = "key update invite binding mismatch";
+            return false;
+        }
+        if (!candidate_roster.contains(recipient_b.ed25519PublicKey()) &&
+            !candidate_roster.add(recipient_b.publicPeer(), &callback_error)) {
+            return false;
+        }
+        keyring_b = std::move(candidate_keyring);
+        roster_b = std::move(candidate_roster);
+        if (!engine_b.adoptActiveEpoch(frame.target_epoch, callback_error)) {
+            return false;
+        }
+        callback_adopted = true;
+        return true;
+    });
+
+    EpochKey epoch2;
+    REQUIRE(makeEpochKey(2, epoch2));
+    REQUIRE(engine_a.rotateActiveEpoch(std::move(epoch2),
+                                       &revoked_c.ed25519PublicKey(), error));
+    {
+        const std::vector<DeviceIdentity::PublicPeer> peers_a = roster_a.list();
+        const auto found = std::find_if(
+            peers_a.begin(), peers_a.end(),
+            [&](const DeviceIdentity::PublicPeer& peer) {
+                return peer.ed25519_pub == revoked_c.ed25519PublicKey();
+            });
+        REQUIRE(found != peers_a.end());
+        CHECK(found->revoked_at_epoch == 2);
+        CHECK(found->frozen_frame_digests.size() == kFrozenDigestCount);
+    }
+
+    std::size_t peers_pushed = 0;
+    std::size_t peers_pending = 0;
+    std::size_t peers_failed = 0;
+    REQUIRE(engine_a.distributeEpochKeyUpdates(authority_seed, wrap_cid, wrap_bytes,
+                                               peers_pushed, peers_pending, peers_failed,
+                                               error));
+    CHECK(peers_pushed == 1);
+    CHECK(peers_pending == 0);
+    CHECK(peers_failed == 0);
+    CHECK(callback_adopted);
+    CHECK(engine_b.activeEpoch() == 2);
+    CHECK(keyring_b.find(2) != nullptr);
+    {
+        const std::vector<DeviceIdentity::PublicPeer> peers_b = roster_b.list();
+        const auto found = std::find_if(
+            peers_b.begin(), peers_b.end(),
+            [&](const DeviceIdentity::PublicPeer& peer) {
+                return peer.ed25519_pub == revoked_c.ed25519PublicKey();
+            });
+        REQUIRE(found != peers_b.end());
+        CHECK(found->revoked_at_epoch == 2);
+        CHECK(found->frozen_frame_digests.size() == kFrozenDigestCount);
+        CHECK(!roster_b.isCurrentlyActive(revoked_c.ed25519PublicKey()));
+    }
+
+    std::vector<std::uint8_t> kdk_wire;
+    bool saw_kdk1 = false;
+    for (const auto& message : bus.capturedMessages()) {
+        if (!hasMagic(message.wire_bytes, "KDK1")) {
+            continue;
+        }
+        saw_kdk1 = true;
+        kdk_wire = message.wire_bytes;
+        CHECK(message.wire_bytes.size() < 8u * 1024u);
+        CHECK(message.wire_bytes.size() <= kindesk::kMaxKeyUpdateFrameBytes);
+        kindesk::KeyUpdateFrame frame;
+        std::string parse_error;
+        REQUIRE(kindesk::parseKeyUpdateFrameWire(message.wire_bytes, frame, &parse_error));
+        CHECK(frame.kdp2_invite.empty());
+        CHECK(!frame.kdp2_blob_cid.empty());
+        CHECK(kindesk::isValidStorageLocator(frame.kdp2_blob_cid));
+        CHECK(frame.recovery_wrap_cid == wrap_cid);
+        CHECK(frame.recovery_wrap_bytes == wrap_bytes);
+        std::vector<std::uint8_t> blob;
+        REQUIRE(storage.getBlob(frame.kdp2_blob_cid, blob, parse_error));
+        std::string blob_local_cid;
+        std::string blob_remote_cid;
+        REQUIRE(kindesk::splitStorageLocator(frame.kdp2_blob_cid, blob_local_cid,
+                                             blob_remote_cid));
+        CHECK(std::string(kindesk::kCidPrefix) + kindesk::sha256Hex(blob) == blob_local_cid);
+        CHECK(blob.size() > 140u * 1024u);
+        CHECK(blob.size() >= 4 && std::memcmp(blob.data(), "KDP2", 4) == 0);
+    }
+    CHECK(saw_kdk1);
+    REQUIRE(!kdk_wire.empty());
+    CHECK(engine_a.store().keyUpdateCount() == 1);
+    CHECK(engine_a.store().findKeyUpdate(recipient_b.deviceIdHex()) != nullptr);
+
+    // A stale rotation update at or below the active epoch is skipped quietly.
+    {
+        SyncStats stale_stats;
+        std::string stale_error;
+        REQUIRE(engine_b.handleIncomingKeyUpdateFrame(kdk_wire, &stale_stats, stale_error));
+        CHECK(stale_stats.skipped == 1);
+        CHECK(stale_stats.rejected == 0);
+    }
+
+    // B's epoch-2 KDS1 frame proves adoption and auto-retires A's stored KDK1.
+    const std::string event_json =
+        buildEventJson("b-epoch2-evt-0001", "0001766000000001-000001-device-b", 512u, {});
+    REQUIRE(!event_json.empty());
+    SignedSealedEvent signed_b;
+    std::vector<std::uint8_t> wire_b;
+    bool offloaded_b = false;
+    REQUIRE(engine_b.sealAndSignEventJson("b-epoch2-evt-0001",
+                                          "0001766000000001-000001-device-b", event_json,
+                                          signed_b, wire_b, &offloaded_b, error));
+    REQUIRE(transport_b->publish(topic, wire_b, error));
+    CHECK(engine_a.store().keyUpdateCount() == 0);
+    CHECK(engine_a.store().findKeyUpdate(recipient_b.deviceIdHex()) == nullptr);
+    CHECK(store_a.hasEventId("b-epoch2-evt-0001"));
+}
+
+// ------------------------- 15. Spec 1C regression: storage promotion --------
+
+void test_storage_bridge_promotes_local_fallback_chunks_when_online() {
+    TempDir scratch("/tmp/kd-1c-promote-XXXXXX");
+    REQUIRE(!scratch.path().empty());
+
+    struct RemoteFake {
+        std::mutex mu;
+        std::map<std::string, std::vector<std::uint8_t>> blobs;
+        std::size_t upload_calls = 0;
+        std::size_t download_calls = 0;
+    } remote;
+    std::atomic<bool> available{false};
+
+    auto make_upload = [&remote](int device) {
+        return [&remote, device](const std::string& file_path, std::string& remote_cid_out,
+                                 std::string& error_out) {
+            std::vector<std::uint8_t> bytes;
+            if (!readFileBytes(file_path, &bytes)) {
+                error_out = "cannot read upload file";
+                return false;
+            }
+            std::lock_guard<std::mutex> lock(remote.mu);
+            ++remote.upload_calls;
+            remote_cid_out = "rem" + std::to_string(device) + "-" +
+                             std::to_string(remote.upload_calls);
+            remote.blobs[remote_cid_out] = std::move(bytes);
+            return true;
+        };
+    };
+    auto make_download = [&remote]() {
+        return [&remote](const std::string& remote_cid, const std::string& dest_path,
+                         std::string& error_out) {
+            std::vector<std::uint8_t> bytes;
+            {
+                std::lock_guard<std::mutex> lock(remote.mu);
+                ++remote.download_calls;
+                const auto found = remote.blobs.find(remote_cid);
+                if (found == remote.blobs.end()) {
+                    error_out = "remote blob not found";
+                    return false;
+                }
+                bytes = found->second;
+            }
+            if (!writePrivateFile(dest_path, bytes)) {
+                error_out = "cannot write download destination";
+                return false;
+            }
+            return true;
+        };
+    };
+    auto available_fn = [&available]() { return available.load(); };
+
+    const std::string backup_data_dir = scratch.path() + "/vault";
+    const std::string snapshot_id = "0123456789abcdef0123456789abcdef";
+    const std::string db_relpath = "tmp/snapshots/" + snapshot_id + "/kindesk.db";
+    std::vector<std::uint8_t> db_bytes(4096u, 0x5a);
+    const std::vector<std::uint8_t> file_bytes = bytesOf("SYNTH_PROMOTE_BACKUP_PAYLOAD");
+    REQUIRE(writePrivateFile(backup_data_dir + "/" + db_relpath, db_bytes));
+    REQUIRE(writePrivateFile(backup_data_dir + "/files/synthetic/note.txt", file_bytes));
+    const std::string db_sha = kindesk::sha256Hex(
+        std::span<const std::uint8_t>(db_bytes.data(), db_bytes.size()));
+    const std::string file_sha = kindesk::sha256Hex(
+        std::span<const std::uint8_t>(file_bytes.data(), file_bytes.size()));
+    std::string snapshot_json = "{\"snapshot_id\":\"" + snapshot_id + "\"";
+    snapshot_json += ",\"created_at\":\"2026-01-01T00:00:00+00:00\"";
+    snapshot_json += ",\"db_relpath\":\"" + db_relpath + "\"";
+    snapshot_json += ",\"db_size\":" + std::to_string(db_bytes.size());
+    snapshot_json += ",\"db_sha256\":\"" + db_sha + "\"";
+    snapshot_json += ",\"files\":[{\"relpath\":\"synthetic/note.txt\",\"size\":" +
+                     std::to_string(file_bytes.size()) + ",\"sha256\":\"" + file_sha + "\"}]}";
+
+    kindesk::HouseholdRootKey root;
+    std::string error;
+    REQUIRE(kindesk::HouseholdRootKey::generate(root, &error));
+
+    kindesk::LogosStorageBridge bridge_a(scratch.path() + "/cache-a", make_upload(1),
+                                         make_download(), available_fn,
+                                         kindesk::StorageBridgeMode::Auto);
+    kindesk::BackupManager offline_manager(bridge_a.adapter(), root, 1, 1024);
+    BackupResult backup1;
+    REQUIRE(offline_manager.createBackupFromSnapshotJson(snapshot_json, backup_data_dir,
+                                                         backup1, error));
+    CHECK(kindesk::isValidStorageLocator(backup1.manifest_cid));
+    CHECK(backup1.manifest_cid.find('@') == std::string::npos);
+    CHECK(bridge_a.status().uploads_fallback > 0);
+    CHECK(bridge_a.status().uploads_ok == 0);
+    {
+        std::lock_guard<std::mutex> lock(remote.mu);
+        CHECK(remote.blobs.empty());
+    }
+
+    available.store(true);
+    kindesk::BackupManager online_manager(bridge_a.adapter(), root, 1, 1024);
+    REQUIRE(online_manager.loadDedupFromManifest(backup1.manifest_cid, error));
+    BackupResult backup2;
+    REQUIRE(online_manager.createBackupFromSnapshotJson(snapshot_json, backup_data_dir, backup2,
+                                                        error));
+    CHECK(kindesk::isValidStorageLocator(backup2.manifest_cid));
+    CHECK(backup2.manifest_cid.find('@') != std::string::npos);
+    CHECK(backup2.chunks_uploaded > 0);
+    CHECK(backup2.chunks_reused == 0);
+    CHECK(bridge_a.status().uploads_ok > 0);
+    {
+        std::lock_guard<std::mutex> lock(remote.mu);
+        CHECK(!remote.blobs.empty());
+    }
+
+    kindesk::LogosStorageBridge bridge_b(scratch.path() + "/cache-b", make_upload(2),
+                                         make_download(), available_fn,
+                                         kindesk::StorageBridgeMode::Auto);
+    kindesk::BackupManager restore_manager(bridge_b.adapter(), root, 1, 1024);
+    const std::string restore_target = scratch.path() + "/restored";
+    RestoreResult restore_result;
+    REQUIRE(restore_manager.restoreBackupToDir(backup2.manifest_cid, restore_target, 1,
+                                               restore_result, error));
+    CHECK(restore_result.epoch == 1);
+    CHECK(restore_result.db_size == db_bytes.size());
+    std::vector<std::uint8_t> restored_db;
+    REQUIRE(readFileBytes(restore_target + "/kindesk.db", &restored_db));
+    CHECK(restored_db == db_bytes);
+    std::vector<std::uint8_t> restored_file;
+    REQUIRE(readFileBytes(restore_target + "/files/synthetic/note.txt", &restored_file));
+    CHECK(restored_file == file_bytes);
+    CHECK(bridge_b.status().downloads_ok > 0);
+}
+
+// ------------------------- 16. Spec 1C regression: delivery hardening ------
+
+void test_delivery_bridge_tail_drop_and_magic_prefilter() {
+    TempDir scratch("/tmp/kd-1c-delivery-XXXXXX");
+    REQUIRE(!scratch.path().empty());
+
+    const std::string topic = syntheticTopicIdHex();
+    const std::string content_topic = kindesk::formatDeliveryContentTopic(topic);
+    auto send_fn = [](const std::string&, std::span<const std::uint8_t>, std::string&) {
+        return true;
+    };
+    auto subscribe_fn = [](const std::string&, std::string&) { return true; };
+    auto available_fn = []() { return true; };
+    kindesk::LogosDeliveryTransportBridge bridge(
+        send_fn, subscribe_fn, available_fn, nullptr,
+        kindesk::DeliveryTransportMode::DeliveryOnly);
+
+    std::vector<std::vector<std::uint8_t>> delivered;
+    bridge.subscribe(topic, [&delivered](std::span<const std::uint8_t> wire) {
+        delivered.emplace_back(wire.begin(), wire.end());
+    });
+
+    // Garbage that is not KDS1/KDR1/KDK1 is dropped before dedup/allocation.
+    for (std::size_t i = 0; i < 200; ++i) {
+        const std::string payload = "NOPE-" + paddedIndex(i) + std::string(64, 'x');
+        bridge.onIncomingDeliveryMessage("garbage-" + std::to_string(i), content_topic,
+                                         std::span<const std::uint8_t>(
+                                             reinterpret_cast<const std::uint8_t*>(payload.data()),
+                                             payload.size()));
+    }
+    bridge.onIncomingDeliveryMessage("short", content_topic, bytesOf("KD"));
+    {
+        const auto status = bridge.status();
+        CHECK(status.rx_frames == 0);
+        CHECK(status.queued_inbound == 0);
+        CHECK(status.dedup_dropped == 0);
+        CHECK(status.overflow_dropped == 0);
+    }
+
+    std::vector<std::vector<std::uint8_t>> sent;
+    const std::size_t total = kindesk::LogosDeliveryTransportBridge::kMaxQueuedInboundFrames + 37;
+    for (std::size_t i = 0; i < total; ++i) {
+        sent.push_back(bytesOf("KDS1-frame-" + paddedIndex(i) + std::string(16, 'a')));
+        bridge.onIncomingDeliveryMessage("legit-" + std::to_string(i), content_topic, sent.back());
+    }
+    {
+        const auto status = bridge.status();
+        CHECK(status.queued_inbound ==
+              kindesk::LogosDeliveryTransportBridge::kMaxQueuedInboundFrames);
+        CHECK(status.rx_frames ==
+              kindesk::LogosDeliveryTransportBridge::kMaxQueuedInboundFrames);
+        CHECK(status.dedup_dropped == 0);
+        CHECK(status.overflow_dropped == 37);
+    }
+    std::string poll_error;
+    CHECK(bridge.pollIncoming(&poll_error) ==
+          kindesk::LogosDeliveryTransportBridge::kMaxQueuedInboundFrames);
+    CHECK(delivered.size() ==
+          kindesk::LogosDeliveryTransportBridge::kMaxQueuedInboundFrames);
+    CHECK(delivered.front() == sent.front());
+    CHECK(delivered.back() == sent[kindesk::LogosDeliveryTransportBridge::kMaxQueuedInboundFrames -
+                                    1]);
+    CHECK(delivered.back() != sent.back());
+    CHECK(bridge.status().queued_inbound == 0);
+
+    // Byte cap: a few 140 KiB frames exhaust the 8 MiB budget; the rest are
+    // tail-dropped and memory stays bounded by the byte ceiling.
+    delivered.clear();
+    const std::size_t big_frame_size = 140u * 1024u;
+    std::vector<std::uint8_t> big_frame(big_frame_size, 'b');
+    std::memcpy(big_frame.data(), "KDS1", 4);
+    const std::size_t byte_capacity =
+        kindesk::LogosDeliveryTransportBridge::kMaxQueuedInboundBytes / big_frame_size;
+    const std::size_t big_send_count = byte_capacity + 5;
+    for (std::size_t i = 0; i < big_send_count; ++i) {
+        bridge.onIncomingDeliveryMessage("big-" + std::to_string(i), content_topic, big_frame);
+    }
+    {
+        const auto status = bridge.status();
+        CHECK(status.queued_inbound == byte_capacity);
+        CHECK(status.queued_inbound <=
+              kindesk::LogosDeliveryTransportBridge::kMaxQueuedInboundFrames);
+        CHECK(status.overflow_dropped == 37 + (big_send_count - byte_capacity));
+    }
+    poll_error.clear();
+    CHECK(bridge.drainIncoming(&poll_error) == byte_capacity);
+    CHECK(delivered.size() == byte_capacity);
+    CHECK(bridge.status().queued_inbound == 0);
+}
+
 struct TestCase {
     const char* name;
     void (*fn)();
@@ -2115,6 +4525,30 @@ const TestCase kTests[] = {
      &test_bad_invite_on_joined_device_preserves_state_and_unlock},
     {"test_idle_expiry_clears_keys_on_status_and_allows_reunlock",
      &test_idle_expiry_clears_keys_on_status_and_allows_reunlock},
+    {"test_dual_cid_storage_locator_and_tamper_verification",
+     &test_dual_cid_storage_locator_and_tamper_verification},
+    {"test_kdk1_online_epoch_rotation_auto_distributes_to_active_peers",
+     &test_kdk1_online_epoch_rotation_auto_distributes_to_active_peers},
+    {"test_kdk1_offline_peer_catches_up_on_reconnect",
+     &test_kdk1_offline_peer_catches_up_on_reconnect},
+    {"test_kdk1_rejects_revoked_sender_and_wrong_topic_and_forged_sig",
+     &test_kdk1_rejects_revoked_sender_and_wrong_topic_and_forged_sig},
+    {"test_logos_delivery_bridge_threadsafe_inbox_dedup_and_fallback",
+     &test_logos_delivery_bridge_threadsafe_inbox_dedup_and_fallback},
+    {"test_logos_storage_bridge_write_through_cross_device_and_tamper",
+     &test_logos_storage_bridge_write_through_cross_device_and_tamper},
+    {"test_logos_live_bridges_end_to_end_kdk1_and_offload",
+     &test_logos_live_bridges_end_to_end_kdk1_and_offload},
+    {"test_kdk1_compromised_peer_cannot_forge_rotation_or_revocation",
+     &test_kdk1_compromised_peer_cannot_forge_rotation_or_revocation},
+    {"test_kdk1_adopter_can_immediately_create_backup_and_restore",
+     &test_kdk1_adopter_can_immediately_create_backup_and_restore},
+    {"test_kdk1_large_revocation_roster_5000_digests_offloads_to_storage",
+     &test_kdk1_large_revocation_roster_5000_digests_offloads_to_storage},
+    {"test_storage_bridge_promotes_local_fallback_chunks_when_online",
+     &test_storage_bridge_promotes_local_fallback_chunks_when_online},
+    {"test_delivery_bridge_tail_drop_and_magic_prefilter",
+     &test_delivery_bridge_tail_drop_and_magic_prefilter},
 };
 
 }  // namespace

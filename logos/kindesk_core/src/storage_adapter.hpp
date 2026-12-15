@@ -17,9 +17,28 @@ constexpr const char* kCidPrefix = "kdc1_";
 constexpr std::size_t kCidPrefixLength = 5;
 constexpr std::size_t kCidHexLength = 64;
 constexpr std::size_t kCidLength = kCidPrefixLength + kCidHexLength;
+/// Longest accepted remote storage-provider CID.
+constexpr std::size_t kMaxRemoteStorageCidLength = 128;
 
 /// True only for exactly `"kdc1_"` followed by 64 lowercase hex characters.
 bool isValidCid(const std::string& cid);
+
+/// True for 1..128 ASCII characters of [A-Za-z0-9_-] (no whitespace, '/', '.', '@').
+bool isValidRemoteStorageCid(const std::string& remote_cid);
+
+/// True for either a plain `kdc1_<64hex>` CID or a paired locator
+/// `kdc1_<64hex>@<remote_cid>`.
+bool isValidStorageLocator(const std::string& locator);
+
+/// Splits a valid locator into its mandatory `kdc1_<64hex>` local CID and
+/// optional `remote_cid` (empty for plain `kdc1_...`). Fails closed on any
+/// malformed input, clearing both outputs.
+bool splitStorageLocator(const std::string& locator, std::string& local_cid_out,
+                         std::string& remote_cid_out);
+
+/// Formats `local_cid` (when `remote_cid` is empty) or
+/// `local_cid + "@" + remote_cid`. Returns empty string if either is invalid.
+std::string formatStorageLocator(const std::string& local_cid, const std::string& remote_cid);
 
 class StorageAdapter {
 public:
@@ -56,6 +75,10 @@ public:
     /// Every valid CID currently stored, sorted. For tests and audit.
     std::vector<std::string> listAllCids() const;
     const std::string& rootDir() const { return root_dir_; }
+
+    /// Filesystem path of `cid` inside this adapter, or empty when `cid` is
+    /// not a valid `kdc1_<64hex>` CID.
+    std::string blobPathForCid(const std::string& cid) const;
 
     /// Optional local "latest manifest" pointer. A manual CID paste never needs
     /// it: restore takes a CID directly.

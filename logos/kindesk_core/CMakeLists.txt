@@ -200,6 +200,28 @@ add_test(NAME test_idle_expiry_clears_keys_on_status_and_allows_reunlock
 set_tests_properties(test_idle_expiry_clears_keys_on_status_and_allows_reunlock
                      PROPERTIES TIMEOUT 120)
 
+add_test(NAME test_dual_cid_storage_locator_and_tamper_verification
+         COMMAND test_phase4_gate test_dual_cid_storage_locator_and_tamper_verification)
+set_tests_properties(test_dual_cid_storage_locator_and_tamper_verification
+                     PROPERTIES TIMEOUT 120)
+
+add_test(NAME test_kdk1_online_epoch_rotation_auto_distributes_to_active_peers
+         COMMAND test_phase4_gate
+                 test_kdk1_online_epoch_rotation_auto_distributes_to_active_peers)
+set_tests_properties(test_kdk1_online_epoch_rotation_auto_distributes_to_active_peers
+                     PROPERTIES TIMEOUT 120)
+
+add_test(NAME test_kdk1_offline_peer_catches_up_on_reconnect
+         COMMAND test_phase4_gate test_kdk1_offline_peer_catches_up_on_reconnect)
+set_tests_properties(test_kdk1_offline_peer_catches_up_on_reconnect
+                     PROPERTIES TIMEOUT 120)
+
+add_test(NAME test_kdk1_rejects_revoked_sender_and_wrong_topic_and_forged_sig
+         COMMAND test_phase4_gate
+                 test_kdk1_rejects_revoked_sender_and_wrong_topic_and_forged_sig)
+set_tests_properties(test_kdk1_rejects_revoked_sender_and_wrong_topic_and_forged_sig
+                     PROPERTIES TIMEOUT 120)
+
 if(KINDESK_ENABLE_E2E_TESTS)
   add_test(NAME test_household_kdp2_pairing_rotation_and_recovery_restore_e2e
            COMMAND test_phase4_gate
@@ -207,3 +229,47 @@ if(KINDESK_ENABLE_E2E_TESTS)
   set_tests_properties(test_household_kdp2_pairing_rotation_and_recovery_restore_e2e
                        PROPERTIES TIMEOUT 600)
 endif()
+
+add_test(NAME test_logos_delivery_bridge_threadsafe_inbox_dedup_and_fallback
+         COMMAND test_phase4_gate test_logos_delivery_bridge_threadsafe_inbox_dedup_and_fallback)
+set_tests_properties(test_logos_delivery_bridge_threadsafe_inbox_dedup_and_fallback
+                     PROPERTIES TIMEOUT 180)
+
+add_test(NAME test_logos_storage_bridge_write_through_cross_device_and_tamper
+         COMMAND test_phase4_gate test_logos_storage_bridge_write_through_cross_device_and_tamper)
+set_tests_properties(test_logos_storage_bridge_write_through_cross_device_and_tamper
+                     PROPERTIES TIMEOUT 180)
+
+add_test(NAME test_logos_live_bridges_end_to_end_kdk1_and_offload
+         COMMAND test_phase4_gate test_logos_live_bridges_end_to_end_kdk1_and_offload)
+set_tests_properties(test_logos_live_bridges_end_to_end_kdk1_and_offload
+                     PROPERTIES TIMEOUT 180)
+
+add_test(NAME test_kdk1_compromised_peer_cannot_forge_rotation_or_revocation
+         COMMAND test_phase4_gate
+                 test_kdk1_compromised_peer_cannot_forge_rotation_or_revocation)
+set_tests_properties(test_kdk1_compromised_peer_cannot_forge_rotation_or_revocation
+                     PROPERTIES TIMEOUT 120)
+
+add_test(NAME test_kdk1_adopter_can_immediately_create_backup_and_restore
+         COMMAND test_phase4_gate
+                 test_kdk1_adopter_can_immediately_create_backup_and_restore)
+set_tests_properties(test_kdk1_adopter_can_immediately_create_backup_and_restore
+                     PROPERTIES TIMEOUT 300)
+
+add_test(NAME test_kdk1_large_revocation_roster_5000_digests_offloads_to_storage
+         COMMAND test_phase4_gate
+                 test_kdk1_large_revocation_roster_5000_digests_offloads_to_storage)
+set_tests_properties(test_kdk1_large_revocation_roster_5000_digests_offloads_to_storage
+                     PROPERTIES TIMEOUT 180)
+
+add_test(NAME test_storage_bridge_promotes_local_fallback_chunks_when_online
+         COMMAND test_phase4_gate
+                 test_storage_bridge_promotes_local_fallback_chunks_when_online)
+set_tests_properties(test_storage_bridge_promotes_local_fallback_chunks_when_online
+                     PROPERTIES TIMEOUT 180)
+
+add_test(NAME test_delivery_bridge_tail_drop_and_magic_prefilter
+         COMMAND test_phase4_gate test_delivery_bridge_tail_drop_and_magic_prefilter)
+set_tests_properties(test_delivery_bridge_tail_drop_and_magic_prefilter
+                     PROPERTIES TIMEOUT 180)

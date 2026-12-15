@@ -77,6 +77,13 @@ public:
     virtual bool publish(const std::string& topic_hex, std::span<const std::uint8_t> wire_bytes,
                          std::string& error_out) = 0;
     virtual void subscribe(const std::string& topic_hex, MessageCallback cb) = 0;
+    /// Drains any transport-internal inbound queue. The built-in spool and the
+    /// live Delivery bridge override this; callback-only transports inherit a
+    /// no-op.
+    virtual std::size_t pollIncoming(std::string* error_out = nullptr) {
+        (void)error_out;
+        return 0;
+    }
 };
 
 /// One published wire message, kept verbatim for egress audits.
@@ -311,6 +318,43 @@ public:
         max_rbsr_replies_per_window_ = max_replies;
     }
 
+    /// Callback invoked for an authenticated `KDK1` frame addressed to this
+    /// device. Returns false to reject the frame without recording it in the
+    /// replay cache.
+    using KeyUpdateCallback = std::function<bool(const KeyUpdateFrame&, std::string& error_out)>;
+    void setKeyUpdateCallback(KeyUpdateCallback cb);
+
+    /// Moves this engine to `epoch` after a validated keyring update made the
+    /// key available. Requires `epoch > active_epoch_`.
+    bool adoptActiveEpoch(std::uint32_t epoch, std::string& error_out);
+
+    /// Installs the household's offline-authority public key used to verify
+    /// `KDK1` rotation attestations.
+    void setHouseholdAuthorityPublicKey(const std::array<std::uint8_t, 32>& authority_pub) {
+        authority_pub_ = authority_pub;
+    }
+
+    /// Handles one inbound `KDK1` frame: verifies the outer and authority
+    /// signatures, drops frames for other devices, drops revoked/non-active
+    /// senders, de-duplicates and hands the payload to the key-update callback.
+    bool handleIncomingKeyUpdateFrame(std::span<const std::uint8_t> wire, SyncStats* stats_out,
+                                      std::string& error_out);
+
+    /// Seals and publishes a `KDK1` update for every currently-active peer
+    /// (never a revoked one), persisting each frame for offline catch-up.
+    ///
+    /// An over-size `KDP2` (large revocation roster) is offloaded to Storage
+    /// as an already-sealed blob and referenced from the frame instead of
+    /// failing the rotation. `peers_pushed_out` counts immediate publishes,
+    /// `peers_pending_out` frames persisted for offline catch-up, and
+    /// `peers_failed_out` peers that could not be sealed/offloaded/persisted.
+    bool distributeEpochKeyUpdates(const SecretKey32& authority_seed,
+                                   const std::string& recovery_wrap_cid,
+                                   std::span<const std::uint8_t> recovery_wrap_bytes,
+                                   std::size_t& peers_pushed_out,
+                                   std::size_t& peers_pending_out,
+                                   std::size_t& peers_failed_out, std::string& error_out);
+
     std::uint32_t activeEpoch() const { return active_epoch_; }
     const std::string& topicIdHex() const { return topic_id_hex_; }
     const SealedEventStore& store() const { return store_; }
@@ -371,6 +415,13 @@ private:
     const std::array<std::uint8_t, 32>* rbsr_reply_signer_ = nullptr;
     /// Stats sink for the inbound frame currently being handled.
     SyncStats* active_stats_ = nullptr;
+    /// Key-update adoption sink, installed by the household controller.
+    KeyUpdateCallback key_update_callback_;
+    /// Household rotation-authority Ed25519 public key (`KDP2` v2 / `KDK1` v2).
+    std::array<std::uint8_t, 32> authority_pub_{};
+    /// Bounded FIFO replay cache over `SHA-256(raw KDK1 wire)`.
+    std::deque<std::array<std::uint8_t, 32>> kdk_replay_order_;
+    std::set<std::array<std::uint8_t, 32>> kdk_replay_seen_;
 };
 
 }  // namespace kindesk

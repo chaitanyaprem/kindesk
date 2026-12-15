@@ -1,12 +1,22 @@
 #include "kindesk_core_impl.h"
 
+#include <algorithm>
+#include <array>
+#include <atomic>
 #include <cerrno>
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <map>
+#include <memory>
 #include <mutex>
+#include <span>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -16,9 +26,13 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "crypto.hpp"
 #include "engine_supervisor.hpp"
 #include "household_controller.hpp"
+#include "json_min.hpp"
 #include "kindesk_core_module.hpp"
+#include "logos_adapters.hpp"
+#include "logos_sdk.h"
 #include "secret_wipe.hpp"
 #include "storage_adapter.hpp"
 
@@ -159,27 +173,135 @@ EnvPath readEnvPath(const char* name, std::size_t max_bytes, std::string& out,
     return EnvPath::Valid;
 }
 
-bool readHostFile(const std::string& path, std::string& python, std::string& repo,
-                  std::string& error) {
+bool defaultUserHostPathsFile(std::string& path_out, std::string& error) {
+    path_out.clear();
+#if defined(__APPLE__)
+    const char* home = std::getenv("HOME");
+    if (home == nullptr || home[0] == '\0') {
+        error = "HOME is not set";
+        return false;
+    }
+    std::string home_str(home);
+    if (!checkAbsoluteNoDotDot(home_str, "HOME", error)) {
+        return false;
+    }
+    path_out = trimTrailingSlash(home_str) + "/Library/Application Support/KinDesk/host-paths.txt";
+#else
+    const char* xdg = std::getenv("XDG_CONFIG_HOME");
+    if (xdg != nullptr && xdg[0] != '\0') {
+        std::string xdg_str(xdg);
+        if (isAbsolute(xdg_str) && xdg_str.find('\0') == std::string::npos &&
+            !hasDotDot(xdg_str)) {
+            path_out = trimTrailingSlash(xdg_str) + "/kindesk/host-paths.txt";
+            return true;
+        }
+        // Match XDG Base Directory Spec and lgx_install.py: a relative or
+        // `..`-bearing XDG_CONFIG_HOME is ignored in favor of ~/.config.
+    }
+    const char* home = std::getenv("HOME");
+    if (home == nullptr || home[0] == '\0') {
+        error = "HOME is not set";
+        return false;
+    }
+    std::string home_str(home);
+    if (!checkAbsoluteNoDotDot(home_str, "HOME", error)) {
+        return false;
+    }
+    path_out = trimTrailingSlash(home_str) + "/.config/kindesk/host-paths.txt";
+#endif
+    return true;
+}
+
+bool readHostFile(const std::string& path, bool require_strict_perms, std::string& python,
+                  std::string& repo, std::string& error, bool* missing_out = nullptr) {
+    if (missing_out != nullptr) {
+        *missing_out = false;
+    }
     const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) {
-        error = "host-paths.txt is missing next to the kindesk_core plugin";
+        if (errno == ENOENT) {
+            if (missing_out != nullptr) {
+                *missing_out = true;
+            }
+            error = "host-paths.txt is missing";
+            return false;
+        }
+        error = "host-paths.txt could not be opened securely";
         return false;
     }
     struct stat st {};
-    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || st.st_size > 8192) {
+    if (::fstat(fd, &st) != 0) {
         ::close(fd);
-        error = "host-paths.txt is missing next to the kindesk_core plugin";
+        error = "could not inspect host-paths.txt";
         return false;
+    }
+    if (!S_ISREG(st.st_mode) || st.st_size < 0 || st.st_size > 8192) {
+        ::close(fd);
+        error = "host-paths.txt must be a regular file of at most 8192 bytes";
+        return false;
+    }
+    if (require_strict_perms) {
+        if (st.st_uid != ::geteuid()) {
+            ::close(fd);
+            error = "host-paths.txt must be owned by this user";
+            return false;
+        }
+        if ((st.st_mode & 0077) != 0) {
+            ::close(fd);
+            error = "host-paths.txt must not be accessible to other users";
+            return false;
+        }
+        const std::size_t slash = path.find_last_of('/');
+        const std::string parent = slash == std::string::npos
+                                       ? std::string(".")
+                                       : (slash == 0 ? std::string("/") : path.substr(0, slash));
+        const int dir_fd = ::open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (dir_fd < 0) {
+            ::close(fd);
+            error = "host-paths.txt directory could not be opened securely";
+            return false;
+        }
+        struct stat dir_st {};
+        const bool dir_stat_ok = ::fstat(dir_fd, &dir_st) == 0;
+        ::close(dir_fd);
+        if (!dir_stat_ok || !S_ISDIR(dir_st.st_mode) || dir_st.st_uid != ::geteuid() ||
+            (dir_st.st_mode & 0077) != 0) {
+            ::close(fd);
+            error = "host-paths.txt directory must be owned by this user with mode 0700";
+            return false;
+        }
+    } else {
+        if (st.st_uid != ::geteuid()) {
+            ::close(fd);
+            error = "host-paths.txt must be owned by this user";
+            return false;
+        }
+        if ((st.st_mode & 0022) != 0) {
+            ::close(fd);
+            error = "host-paths.txt must not be writable by other users";
+            return false;
+        }
     }
     std::string body(static_cast<std::size_t>(st.st_size), '\0');
-    const ssize_t n = ::read(fd, body.data(), body.size());
-    ::close(fd);
-    if (n < 0) {
-        error = "host-paths.txt is missing next to the kindesk_core plugin";
+    std::size_t filled = 0;
+    while (filled < body.size()) {
+        const ssize_t n = ::read(fd, body.data() + filled, body.size() - filled);
+        if (n > 0) {
+            filled += static_cast<std::size_t>(n);
+            continue;
+        }
+        if (n == 0) {
+            break;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        ::close(fd);
+        error = "could not read host-paths.txt";
         return false;
     }
-    body.resize(static_cast<std::size_t>(n));
+    ::close(fd);
+    body.resize(filled);
     std::size_t pos = 0;
     while (pos < body.size()) {
         std::size_t end = body.find('\n', pos);
@@ -227,12 +349,24 @@ bool loadPaths(const std::string& module_path, std::string& python, std::string&
         python = env_python;
         repo = env_repo;
     } else {
-        if (module_path.empty()) {
-            error = "host-paths.txt is missing next to the kindesk_core plugin";
+        std::string user_host_paths;
+        if (!defaultUserHostPathsFile(user_host_paths, error)) {
             return false;
         }
-        if (!readHostFile(module_path + "/host-paths.txt", python, repo, error)) {
-            return false;
+        bool missing = false;
+        if (!readHostFile(user_host_paths, true, python, repo, error, &missing)) {
+            if (!missing) {
+                // The user config file exists but is unsafe or malformed:
+                // fail closed instead of silently falling back.
+                return false;
+            }
+            if (module_path.empty()) {
+                error = "host-paths.txt is missing";
+                return false;
+            }
+            if (!readHostFile(module_path + "/host-paths.txt", false, python, repo, error)) {
+                return false;
+            }
         }
     }
     if (!checkAbsoluteNoDotDot(python, "python", error) ||
@@ -333,7 +467,7 @@ bool parseCidList(const std::string& csv, std::vector<std::string>& cids, std::s
         if (token.empty()) {
             return true;
         }
-        if (!kindesk::isValidCid(token)) {
+        if (!kindesk::isValidStorageLocator(token)) {
             error = "malformed recovery wrap CID";
             return false;
         }
@@ -468,20 +602,339 @@ bool spawnBrowser(const std::string& url, std::string& error) {
     return true;
 }
 
+class StorageWaiterTable {
+public:
+    struct Completion {
+        bool success = false;
+        std::string cid;
+        std::string error;
+    };
+
+    void cancelAllUnconditional() {
+        std::lock_guard<std::mutex> lock(mu_);
+        cancelled_ = true;
+        cv_.notify_all();
+    }
+
+    void resetForGeneration(std::uint64_t gen) {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (gen >= active_gen_) {
+            active_gen_ = gen;
+            cancelled_ = false;
+        }
+    }
+
+    void cancelGeneration(std::uint64_t gen) {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (gen == active_gen_) {
+            cancelled_ = true;
+            cv_.notify_all();
+        }
+    }
+
+    bool isCancelledForGeneration(std::uint64_t gen) const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return cancelled_ || gen != active_gen_;
+    }
+
+    void onUploadDoneJson(const std::string& payload) { onDoneJson("u:", payload); }
+    void onDownloadDoneJson(const std::string& payload) { onDoneJson("d:", payload); }
+
+    bool waitForUpload(const std::string& session_id, std::chrono::milliseconds timeout,
+                       Completion& out) {
+        return waitFor("u:" + session_id, timeout, out);
+    }
+
+    bool waitForDownload(const std::string& session_id, std::chrono::milliseconds timeout,
+                         Completion& out) {
+        return waitFor("d:" + session_id, timeout, out);
+    }
+
+    bool waitFor(const std::string& key, std::chrono::milliseconds timeout,
+                 Completion& out) {
+        out = Completion{};
+        if (key.size() <= 2) {
+            return false;
+        }
+        std::unique_lock<std::mutex> lock(mu_);
+        const auto extract = [&]() -> bool {
+            const auto found = completed_.find(key);
+            if (found == completed_.end()) {
+                return false;
+            }
+            out = found->second;
+            completed_.erase(found);
+            for (auto it = order_.begin(); it != order_.end(); ++it) {
+                if (*it == key) {
+                    order_.erase(it);
+                    break;
+                }
+            }
+            return true;
+        };
+        if (extract()) {
+            return true;
+        }
+        if (cancelled_) {
+            return false;
+        }
+        const bool woke = cv_.wait_for(lock, timeout, [&]() {
+            return completed_.find(key) != completed_.end() || cancelled_;
+        });
+        if (cancelled_) {
+            return false;
+        }
+        if (!woke) {
+            return false;
+        }
+        return extract();
+    }
+
+private:
+    void onDoneJson(const char* prefix, const std::string& payload) {
+        kindesk::JsonValue root;
+        std::string parse_error;
+        if (!kindesk::JsonParser(payload).parse(root, parse_error)) {
+            return;
+        }
+        if (root.type != kindesk::JsonValue::Type::Object) {
+            return;
+        }
+        std::string session_id;
+        if (!kindesk::jsonString(root, "sessionId", &session_id) || session_id.empty() ||
+            session_id.size() > 256) {
+            return;
+        }
+        const std::string key = std::string(prefix) + session_id;
+        Completion completion;
+        if (const kindesk::JsonValue* success = kindesk::findMember(root, "success");
+            success != nullptr && success->type == kindesk::JsonValue::Type::Bool) {
+            completion.success = success->boolean;
+        }
+        (void)kindesk::jsonString(root, "cid", &completion.cid);
+        (void)kindesk::jsonString(root, "error", &completion.error);
+
+        std::lock_guard<std::mutex> lock(mu_);
+        const auto found = completed_.find(key);
+        if (found != completed_.end()) {
+            found->second = std::move(completion);
+        } else {
+            while (completed_.size() >= kMaxCompletedEntries) {
+                if (order_.empty()) {
+                    break;
+                }
+                const std::string oldest = order_.front();
+                order_.pop_front();
+                completed_.erase(oldest);
+            }
+            completed_.emplace(key, std::move(completion));
+            order_.push_back(key);
+        }
+        cv_.notify_all();
+    }
+
+    static constexpr std::size_t kMaxCompletedEntries = 128;
+    mutable std::mutex mu_;
+    std::condition_variable cv_;
+    std::uint64_t active_gen_ = 0;
+    bool cancelled_ = false;
+    std::unordered_map<std::string, Completion> completed_;
+    std::deque<std::string> order_;
+};
+
+struct InitStorageGuard {
+    std::atomic<bool>& flag;
+    explicit InitStorageGuard(std::atomic<bool>& f) : flag(f) {
+        flag.store(true, std::memory_order_release);
+    }
+    ~InitStorageGuard() { flag.store(false, std::memory_order_release); }
+    InitStorageGuard(const InitStorageGuard&) = delete;
+    InitStorageGuard& operator=(const InitStorageGuard&) = delete;
+};
+
+std::uint64_t steadyNowMs() {
+    const auto now = std::chrono::steady_clock::now().time_since_epoch();
+    return static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(now).count());
+}
+
 }  // namespace
 
 struct KinDeskCoreImpl::Host {
     ~Host() {
+        if (storage_waiters) {
+            storage_waiters->cancelAllUnconditional();
+        }
+        {
+            std::lock_guard<std::mutex> lock(sdk_sub_mu_);
+            if (delivery_events_armed) {
+                cancelHandle(delivery_sub);
+                delivery_events_armed = false;
+            }
+            if (storage_events_armed) {
+                cancelHandle(storage_upload_sub);
+                cancelHandle(storage_download_sub);
+                storage_events_armed = false;
+            }
+        }
         if (controller) {
             controller->forceLock();
         }
         module.stopEngine();
     }
 
+    static void cancelHandle(logos::SubHandle& handle) {
+        try {
+            if (static_cast<bool>(handle)) {
+                (void)handle.cancel();
+            }
+        } catch (...) {
+        }
+    }
+
+    void ensureSdkSubscriptions(KinDeskCoreImpl* self, bool force_delivery_rearm,
+                                bool force_storage_rearm) {
+        if (!self->isContextReady()) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(sdk_sub_mu_);
+        if (force_delivery_rearm || !delivery_events_armed) {
+            if (delivery_events_armed) {
+                cancelHandle(delivery_sub);
+                delivery_events_armed = false;
+            }
+            try {
+                auto bridge = delivery_bridge;
+                if (bridge) {
+                    delivery_sub = self->modules().delivery_module.onMessageReceived(
+                        [bridge](const std::string& message_hash,
+                                 const std::string& content_topic,
+                                 const std::vector<std::uint8_t>& payload,
+                                 const std::string& /*source*/, int64_t /*timestamp*/) {
+                            try {
+                                bridge->onIncomingDeliveryMessage(
+                                    message_hash, content_topic,
+                                    std::span<const std::uint8_t>(payload.data(), payload.size()));
+                            } catch (...) {
+                            }
+                        });
+                    delivery_events_armed = static_cast<bool>(delivery_sub);
+                }
+            } catch (...) {
+                delivery_events_armed = false;
+            }
+        }
+        if (force_storage_rearm || !storage_events_armed) {
+            if (storage_events_armed) {
+                cancelHandle(storage_upload_sub);
+                cancelHandle(storage_download_sub);
+                storage_events_armed = false;
+            }
+            try {
+                auto waiters = storage_waiters;
+                storage_upload_sub = self->modules().storage_module.onStorageUploadDone(
+                    [waiters](const std::string& payload) {
+                        try {
+                            waiters->onUploadDoneJson(payload);
+                        } catch (...) {
+                        }
+                    });
+                storage_download_sub = self->modules().storage_module.onStorageDownloadDone(
+                    [waiters](const std::string& payload) {
+                        try {
+                            waiters->onDownloadDoneJson(payload);
+                        } catch (...) {
+                        }
+                    });
+                const bool both = static_cast<bool>(storage_upload_sub) &&
+                                  static_cast<bool>(storage_download_sub);
+                if (!both) {
+                    cancelHandle(storage_upload_sub);
+                    cancelHandle(storage_download_sub);
+                    storage_events_armed = false;
+                } else {
+                    storage_events_armed = true;
+                }
+            } catch (...) {
+                cancelHandle(storage_upload_sub);
+                cancelHandle(storage_download_sub);
+                storage_events_armed = false;
+            }
+        }
+    }
+
+    void refreshAvailabilityUnlocked(KinDeskCoreImpl* self, bool force) {
+        if (!configured.load(std::memory_order_acquire)) {
+            return;
+        }
+        const std::uint64_t now = steadyNowMs();
+        std::uint64_t last = last_probe_ms.load(std::memory_order_relaxed);
+        if (!force && last != 0 && now >= last && (now - last) < 5000) {
+            return;
+        }
+        std::lock_guard<std::mutex> probe_lock(probe_mu_);
+        last = last_probe_ms.load(std::memory_order_relaxed);
+        if (!force && last != 0 && now >= last && (now - last) < 5000) {
+            return;
+        }
+        bool probed_delivery = false;
+        bool probed_storage = false;
+        if (self->isContextReady()) {
+            try {
+                logos::CallError call_err;
+                auto result =
+                    self->modules().delivery_module.getConnectionStatus(&call_err, 1500);
+                if (call_err.ok() && result.success && result.value.is_string()) {
+                    const std::string status = result.value.get<std::string>();
+                    probed_delivery =
+                        (status == "Connected" || status == "PartiallyConnected");
+                }
+            } catch (...) {
+                probed_delivery = false;
+            }
+            try {
+                logos::CallError call_err;
+                const bool running =
+                    self->modules().storage_module.isRunning(&call_err, 1500);
+                probed_storage = call_err.ok() && running;
+            } catch (...) {
+                probed_storage = false;
+            }
+        }
+        const bool old_delivery =
+            cached_delivery_available.load(std::memory_order_relaxed);
+        const bool old_storage = cached_storage_available.load(std::memory_order_relaxed);
+        const bool delivery_rose = probed_delivery && !old_delivery;
+        const bool storage_rose = probed_storage && !old_storage;
+        if (delivery_rose || storage_rose) {
+            ensureSdkSubscriptions(self, delivery_rose, storage_rose);
+            if (delivery_rose && delivery_bridge) {
+                delivery_bridge->markDeliveryResubscribeNeeded();
+            }
+        }
+        bool delivery_armed = false;
+        bool storage_armed = false;
+        {
+            std::lock_guard<std::mutex> sub_lock(sdk_sub_mu_);
+            delivery_armed = delivery_events_armed;
+            storage_armed = storage_events_armed;
+        }
+        cached_delivery_available.store(probed_delivery && delivery_armed,
+                                        std::memory_order_release);
+        cached_storage_available.store(probed_storage && storage_armed,
+                                       std::memory_order_release);
+        last_probe_ms.store(steadyNowMs(), std::memory_order_relaxed);
+    }
+
     kindesk::KinDeskCoreModule module;
+    std::shared_ptr<StorageWaiterTable> storage_waiters;
+    std::shared_ptr<kindesk::LogosStorageBridge> storage_bridge;
+    std::shared_ptr<kindesk::LogosDeliveryTransportBridge> delivery_bridge;
     std::unique_ptr<kindesk::HouseholdController> controller;
+    std::atomic<bool> configured{false};
+    std::atomic<bool> controller_ready{false};
+    std::atomic<bool> allow_init_storage{false};
     std::mutex mu;
-    bool configured = false;
     bool engine_configured = false;
     std::string persistence;
     std::string vault_dir;
@@ -491,6 +944,18 @@ struct KinDeskCoreImpl::Host {
     std::string uds_path;
     std::string python;
     std::string repo;
+
+    std::mutex probe_mu_;
+    std::atomic<bool> cached_delivery_available{false};
+    std::atomic<bool> cached_storage_available{false};
+    std::atomic<std::uint64_t> last_probe_ms{0};
+
+    std::mutex sdk_sub_mu_;
+    bool delivery_events_armed = false;
+    bool storage_events_armed = false;
+    logos::SubHandle delivery_sub;
+    logos::SubHandle storage_upload_sub;
+    logos::SubHandle storage_download_sub;
 
     /// Strips every host path from an error before it crosses the Logos API.
     std::string redactError(std::string error) const {
@@ -523,7 +988,7 @@ KinDeskCoreImpl::KinDeskCoreImpl() : host_(std::make_unique<Host>()) {}
 KinDeskCoreImpl::~KinDeskCoreImpl() = default;
 
 bool KinDeskCoreImpl::ensureConfiguredLocked(std::string& error) {
-    if (host_->configured) {
+    if (host_->configured.load(std::memory_order_acquire)) {
         return true;
     }
     const std::string persistence = trimTrailingSlash(instancePersistencePath());
@@ -562,6 +1027,56 @@ bool KinDeskCoreImpl::ensureConfiguredLocked(std::string& error) {
         return false;
     }
 
+    kindesk::DeliveryTransportMode transport_mode = kindesk::DeliveryTransportMode::Auto;
+    const char* transport_raw = std::getenv("KINDESK_TRANSPORT_MODE");
+    if (transport_raw != nullptr && transport_raw[0] != '\0') {
+        const std::string value(transport_raw);
+        if (value == "auto") {
+            transport_mode = kindesk::DeliveryTransportMode::Auto;
+        } else if (value == "delivery") {
+            transport_mode = kindesk::DeliveryTransportMode::DeliveryOnly;
+        } else if (value == "spool") {
+            transport_mode = kindesk::DeliveryTransportMode::SpoolOnly;
+        } else {
+            error = "KINDESK_TRANSPORT_MODE must be one of auto, delivery, spool";
+            return false;
+        }
+    }
+    kindesk::StorageBridgeMode storage_mode = kindesk::StorageBridgeMode::Auto;
+    const char* storage_mode_raw = std::getenv("KINDESK_STORAGE_MODE");
+    if (storage_mode_raw != nullptr && storage_mode_raw[0] != '\0') {
+        const std::string value(storage_mode_raw);
+        if (value == "auto") {
+            storage_mode = kindesk::StorageBridgeMode::Auto;
+        } else if (value == "logos") {
+            storage_mode = kindesk::StorageBridgeMode::LogosOnly;
+        } else if (value == "local") {
+            storage_mode = kindesk::StorageBridgeMode::LocalOnly;
+        } else {
+            error = "KINDESK_STORAGE_MODE must be one of auto, logos, local";
+            return false;
+        }
+    }
+
+    std::string peer_id;
+    {
+        const std::string instance = instanceId();
+        if (!instance.empty()) {
+            const std::string digest = kindesk::sha256Hex(std::span<const std::uint8_t>(
+                reinterpret_cast<const std::uint8_t*>(instance.data()), instance.size()));
+            peer_id = "bc-" + digest.substr(0, 16);
+        } else {
+            std::array<std::uint8_t, 8> peer_bytes{};
+            std::string peer_error;
+            if (!kindesk::randomBytes(peer_bytes.data(), peer_bytes.size(), &peer_error)) {
+                error = "could not generate a transport peer id";
+                return false;
+            }
+            peer_id = "bc-" + kindesk::toHex(
+                std::span<const std::uint8_t>(peer_bytes.data(), peer_bytes.size()));
+        }
+    }
+
     host_->persistence = persistence;
     host_->vault_dir = vault_dir;
     host_->state_dir = persistence + "/household-state";
@@ -571,13 +1086,234 @@ bool KinDeskCoreImpl::ensureConfiguredLocked(std::string& error) {
     host_->python = python;
     host_->repo = repo;
 
+    auto waiters = std::make_shared<StorageWaiterTable>();
+    host_->storage_waiters = waiters;
+
+    auto storage_available_fn = [this]() -> bool {
+        if (!host_) {
+            return false;
+        }
+        return host_->cached_storage_available.load(std::memory_order_acquire);
+    };
+    auto upload_file_fn = [this, waiters](const std::string& file_path,
+                                          std::string& remote_cid_out,
+                                          std::string& error_out) -> bool {
+        try {
+            if (!isContextReady()) {
+                error_out = "Logos storage module is not available";
+                return false;
+            }
+            if (!host_->controller_ready.load(std::memory_order_acquire) ||
+                !host_->controller) {
+                error_out = "household controller is not ready";
+                return false;
+            }
+            const bool allow_init =
+                host_->allow_init_storage.load(std::memory_order_acquire);
+            const auto base_timeout = std::chrono::milliseconds(30000);
+            auto timeout = base_timeout;
+            std::uint64_t op_gen = 0;
+            if (!allow_init) {
+                op_gen = host_->controller->currentSessionGenerationFast();
+                const std::uint64_t remaining_idle =
+                    host_->controller->remainingSessionIdleMsFast();
+                if (remaining_idle == 0) {
+                    error_out = "session expired";
+                    return false;
+                }
+                timeout = std::chrono::milliseconds(static_cast<std::int64_t>(
+                    std::min<std::uint64_t>(
+                        static_cast<std::uint64_t>(base_timeout.count()), remaining_idle)));
+            }
+            if (waiters->isCancelledForGeneration(op_gen)) {
+                error_out = "storage upload cancelled";
+                return false;
+            }
+            logos::CallError call_err;
+            auto result = modules().storage_module.uploadUrl(file_path, 65536, true, &call_err, 5000);
+            if (!call_err.ok() || !result.success) {
+                error_out = !result.error.empty()
+                                ? result.error
+                                : (call_err.message.empty() ? std::string("storage upload failed")
+                                                            : call_err.message);
+                return false;
+            }
+            if (!result.value.is_string()) {
+                error_out = "storage upload returned no session id";
+                return false;
+            }
+            const std::string session_id = result.value.get<std::string>();
+            if (session_id.empty()) {
+                error_out = "storage upload returned an empty session id";
+                return false;
+            }
+            StorageWaiterTable::Completion completion;
+            if (!waiters->waitForUpload(session_id, timeout, completion)) {
+                try {
+                    logos::CallError cancel_err;
+                    (void)modules().storage_module.uploadCancel(session_id, &cancel_err, 2000);
+                } catch (...) {
+                }
+                error_out = "storage upload timed out";
+                return false;
+            }
+            if (!completion.success) {
+                error_out = completion.error.empty() ? std::string("storage upload failed")
+                                                     : completion.error;
+                return false;
+            }
+            remote_cid_out = completion.cid;
+            return true;
+        } catch (...) {
+            error_out = "storage upload failed";
+            return false;
+        }
+    };
+    auto download_file_fn = [this, waiters](const std::string& remote_cid,
+                                            const std::string& dest_file_path,
+                                            std::string& error_out) -> bool {
+        try {
+            if (!isContextReady()) {
+                error_out = "Logos storage module is not available";
+                return false;
+            }
+            if (!host_->controller_ready.load(std::memory_order_acquire) ||
+                !host_->controller) {
+                error_out = "household controller is not ready";
+                return false;
+            }
+            const std::uint64_t op_gen = host_->controller->currentSessionGenerationFast();
+            const std::uint64_t remaining_idle =
+                host_->controller->remainingSessionIdleMsFast();
+            if (remaining_idle == 0) {
+                error_out = "session expired";
+                return false;
+            }
+            const auto base_timeout = std::chrono::milliseconds(60000);
+            const auto timeout = std::chrono::milliseconds(static_cast<std::int64_t>(
+                std::min<std::uint64_t>(static_cast<std::uint64_t>(base_timeout.count()),
+                                        remaining_idle)));
+            if (waiters->isCancelledForGeneration(op_gen)) {
+                error_out = "storage download cancelled";
+                return false;
+            }
+            logos::CallError call_err;
+            auto result = modules().storage_module.downloadToUrl(
+                remote_cid, dest_file_path, false, 65536, false, false, &call_err, 5000);
+            if (!call_err.ok() || !result.success) {
+                error_out = !result.error.empty()
+                                ? result.error
+                                : (call_err.message.empty() ? std::string("storage download failed")
+                                                            : call_err.message);
+                return false;
+            }
+            if (!result.value.is_string()) {
+                error_out = "storage download returned no session id";
+                return false;
+            }
+            const std::string session_id = result.value.get<std::string>();
+            if (session_id.empty()) {
+                error_out = "storage download returned an empty session id";
+                return false;
+            }
+            StorageWaiterTable::Completion completion;
+            if (!waiters->waitForDownload(session_id, timeout, completion)) {
+                try {
+                    logos::CallError cancel_err;
+                    (void)modules().storage_module.downloadCancel(session_id, &cancel_err, 2000);
+                } catch (...) {
+                }
+                error_out = "storage download timed out";
+                return false;
+            }
+            if (!completion.success) {
+                error_out = completion.error.empty() ? std::string("storage download failed")
+                                                     : completion.error;
+                return false;
+            }
+            return true;
+        } catch (...) {
+            error_out = "storage download failed";
+            return false;
+        }
+    };
+
+    host_->storage_bridge = std::make_shared<kindesk::LogosStorageBridge>(
+        host_->storage_dir, upload_file_fn, download_file_fn, storage_available_fn, storage_mode);
+
+    auto delivery_available_fn = [this]() -> bool {
+        if (!host_) {
+            return false;
+        }
+        return host_->cached_delivery_available.load(std::memory_order_acquire);
+    };
+    auto delivery_send_fn = [this](const std::string& content_topic,
+                                   std::span<const std::uint8_t> payload,
+                                   std::string& error_out) -> bool {
+        try {
+            if (!isContextReady()) {
+                error_out = "delivery module is not available";
+                return false;
+            }
+            std::vector<std::uint8_t> bytes(payload.begin(), payload.end());
+            logos::CallError call_err;
+            auto result = modules().delivery_module.send(content_topic, bytes, &call_err, 5000);
+            if (!call_err.ok() || !result.success) {
+                error_out = !result.error.empty()
+                                ? result.error
+                                : (call_err.message.empty() ? std::string("delivery send failed")
+                                                            : call_err.message);
+                return false;
+            }
+            return true;
+        } catch (...) {
+            error_out = "delivery send failed";
+            return false;
+        }
+    };
+    auto delivery_subscribe_fn = [this](const std::string& content_topic,
+                                        std::string& error_out) -> bool {
+        try {
+            if (!isContextReady()) {
+                error_out = "delivery module is not available";
+                return false;
+            }
+            logos::CallError call_err;
+            auto result = modules().delivery_module.subscribe(content_topic, &call_err, 5000);
+            if (!call_err.ok() || !result.success) {
+                error_out = !result.error.empty()
+                                ? result.error
+                                : (call_err.message.empty()
+                                       ? std::string("delivery subscribe failed")
+                                       : call_err.message);
+                return false;
+            }
+            return true;
+        } catch (...) {
+            error_out = "delivery subscribe failed";
+            return false;
+        }
+    };
+
+    host_->delivery_bridge = std::make_shared<kindesk::LogosDeliveryTransportBridge>(
+        delivery_send_fn, delivery_subscribe_fn, delivery_available_fn,
+        std::make_unique<kindesk::SharedDirMessagingTransport>(host_->spool_dir, peer_id),
+        transport_mode);
+
     kindesk::HouseholdControllerConfig config;
     config.state_dir = host_->state_dir;
     config.storage_dir = host_->storage_dir;
     config.transport_dir = host_->spool_dir;
     host_->controller = std::make_unique<kindesk::HouseholdController>(
-        std::move(config), &host_->module.hostEngine());
-    host_->configured = true;
+        std::move(config), &host_->module.hostEngine(), &host_->storage_bridge->adapter(),
+        host_->delivery_bridge.get());
+    host_->controller_ready.store(true, std::memory_order_release);
+
+    // Optional modules may be absent or unloaded; retryable subscriptions are
+    // re-armed whenever the availability probe later observes them come up.
+    host_->ensureSdkSubscriptions(this, false, false);
+
+    host_->configured.store(true, std::memory_order_release);
     return true;
 }
 
@@ -692,9 +1428,13 @@ bool KinDeskCoreImpl::validateEngineInputsLocked(const std::string& passphrase,
 }
 
 void KinDeskCoreImpl::onContextReady() {
-    std::lock_guard<std::mutex> lock(host_->mu);
-    std::string error;
-    (void)ensureConfiguredLocked(error);
+    host_->refreshAvailabilityUnlocked(this, true);
+    {
+        std::lock_guard<std::mutex> lock(host_->mu);
+        std::string error;
+        (void)ensureConfiguredLocked(error);
+    }
+    host_->refreshAvailabilityUnlocked(this, true);
 }
 
 std::string KinDeskCoreImpl::statusJson(const std::string& request) {
@@ -734,16 +1474,56 @@ std::string KinDeskCoreImpl::authStatusJson(const std::string& request) {
 
 std::string KinDeskCoreImpl::syncStatusJson(const std::string& request) {
     touch(request);
+    host_->refreshAvailabilityUnlocked(this, false);
     std::lock_guard<std::mutex> lock(host_->mu);
     std::string error;
     if (!ensureConfiguredLocked(error)) {
         return failJson(error);
     }
     reconcileLockStateLocked();
-    return wrapOk(host_->controller->syncStatusJson());
+    std::string document = host_->controller->syncStatusJson();
+    if (document.size() < 2 || document.back() != '}') {
+        return failJson("status unavailable");
+    }
+    document.pop_back();
+    kindesk::DeliveryBridgeStatus delivery_status;
+    delivery_status.effective_mode = "offline";
+    if (host_->delivery_bridge) {
+        delivery_status = host_->delivery_bridge->status();
+    }
+    kindesk::StorageBridgeStatus storage_status;
+    storage_status.effective_mode = "local_only";
+    if (host_->storage_bridge) {
+        storage_status = host_->storage_bridge->status();
+    }
+    document += ",\"transport_mode\":\"" + jsonEscape(delivery_status.effective_mode) + "\"";
+    document += ",\"delivery_available\":";
+    document += delivery_status.delivery_available ? "true" : "false";
+    document += ",\"storage_mode\":\"" + jsonEscape(storage_status.effective_mode) + "\"";
+    document += ",\"storage_available\":";
+    document += storage_status.storage_available ? "true" : "false";
+    document += ",\"storage_uploads_fallback\":";
+    document += std::to_string(storage_status.uploads_fallback);
+    document += ",\"storage_uploads_ok\":";
+    document += std::to_string(storage_status.uploads_ok);
+    document += ",\"storage_downloads_ok\":";
+    document += std::to_string(storage_status.downloads_ok);
+    document += "}";
+    return wrapOk(document);
 }
 
 std::string KinDeskCoreImpl::initializeHousehold(const std::string& passphrase) {
+    // First-ever initialization may not have been configured yet; ensure the
+    // bridge exists and probe availability before taking Host::mu so the very
+    // first recovery-wrap upload can use live Storage.
+    if (!host_->configured.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> setup_lock(host_->mu);
+        std::string setup_error;
+        if (!ensureConfiguredLocked(setup_error)) {
+            return failJson(setup_error);
+        }
+    }
+    host_->refreshAvailabilityUnlocked(this, true);
     std::lock_guard<std::mutex> lock(host_->mu);
     std::string error;
     if (!ensureConfiguredLocked(error)) {
@@ -757,12 +1537,25 @@ std::string KinDeskCoreImpl::initializeHousehold(const std::string& passphrase) 
     if (!validateEngineInputsLocked(pass, error)) {
         return failJson(error);
     }
+    if (host_->storage_waiters) {
+        host_->storage_waiters->resetForGeneration(0);
+    }
     std::string session_token;
     std::string recovery_phrase;
     std::string recovery_wrap_cid;
-    if (!host_->controller->initializeHousehold(pass, session_token, recovery_phrase,
-                                                recovery_wrap_cid, error)) {
+    bool initialized = false;
+    {
+        InitStorageGuard init_guard(host_->allow_init_storage);
+        initialized = host_->controller->initializeHousehold(pass, session_token,
+                                                             recovery_phrase,
+                                                             recovery_wrap_cid, error);
+    }
+    if (!initialized) {
         return failJson(host_->redactError(error));
+    }
+    if (host_->storage_waiters) {
+        host_->storage_waiters->resetForGeneration(
+            host_->controller->currentSessionGenerationFast());
     }
     WipeString wipe_token{session_token};
     WipeString wipe_phrase{recovery_phrase};
@@ -807,6 +1600,10 @@ std::string KinDeskCoreImpl::prepareJoinerIdentity(const std::string& passphrase
     if (!host_->controller->prepareJoinerIdentity(pass, session_token, error)) {
         return failJson(host_->redactError(error));
     }
+    if (host_->storage_waiters) {
+        host_->storage_waiters->resetForGeneration(
+            host_->controller->currentSessionGenerationFast());
+    }
     WipeString wipe_token{session_token};
     bool engine_configured = false;
     std::string engine_error;
@@ -839,6 +1636,10 @@ std::string KinDeskCoreImpl::unlockSession(const std::string& passphrase) {
     if (!host_->controller->unlockSession(pass, session_token, error)) {
         return failJson(host_->redactError(error));
     }
+    if (host_->storage_waiters) {
+        host_->storage_waiters->resetForGeneration(
+            host_->controller->currentSessionGenerationFast());
+    }
     WipeString wipe_token{session_token};
     // Reconfiguring the engine is best effort: a session that unlocked must
     // never be thrown away because the engine could not be reconfigured.
@@ -859,6 +1660,18 @@ std::string KinDeskCoreImpl::unlockSession(const std::string& passphrase) {
 }
 
 std::string KinDeskCoreImpl::lockSession(const std::string& session_token) {
+    // Interrupt any in-flight Storage wait BEFORE taking Host::mu, but only for
+    // a caller that presents the live session token: an unauthenticated caller
+    // must not be able to cancel a legitimate backup/restore. Cancellation is
+    // scoped to the token's exact session generation so a late lock from an
+    // older session can never cancel a newer session's storage operations.
+    std::uint64_t session_gen = 0;
+    if (host_->controller_ready.load(std::memory_order_acquire) && host_->controller &&
+        host_->controller->verifySessionTokenFast(session_token, &session_gen)) {
+        if (host_->storage_waiters) {
+            host_->storage_waiters->cancelGeneration(session_gen);
+        }
+    }
     std::lock_guard<std::mutex> lock(host_->mu);
     std::string error;
     if (!ensureConfiguredLocked(error)) {
@@ -945,6 +1758,7 @@ std::string KinDeskCoreImpl::openKinDeskInBrowser(const std::string& session_tok
 }
 
 std::string KinDeskCoreImpl::createBackup(const std::string& session_token) {
+    host_->refreshAvailabilityUnlocked(this, false);
     std::lock_guard<std::mutex> lock(host_->mu);
     std::string error;
     if (!ensureConfiguredLocked(error)) {
@@ -1012,6 +1826,7 @@ std::string KinDeskCoreImpl::restoreBackup(const std::string& session_token,
                                            const std::string& recovery_wrap_cids_csv,
                                            const std::string& recovery_phrase,
                                            const std::string& target_dir) {
+    host_->refreshAvailabilityUnlocked(this, false);
     std::lock_guard<std::mutex> lock(host_->mu);
     std::string error;
     if (!ensureConfiguredLocked(error)) {
@@ -1020,7 +1835,7 @@ std::string KinDeskCoreImpl::restoreBackup(const std::string& session_token,
     if (!authorizeLocked(session_token, error)) {
         return failJson(host_->redactError(error));
     }
-    if (!kindesk::isValidCid(manifest_cid)) {
+    if (!kindesk::isValidStorageLocator(manifest_cid)) {
         return failJson("malformed manifest CID");
     }
     std::vector<std::string> wrap_cids;
@@ -1050,6 +1865,7 @@ std::string KinDeskCoreImpl::wipeAndRestoreTest(const std::string& session_token
                                                 const std::string& manifest_cid,
                                                 const std::string& recovery_wrap_cids_csv,
                                                 const std::string& recovery_phrase) {
+    host_->refreshAvailabilityUnlocked(this, false);
     std::lock_guard<std::mutex> lock(host_->mu);
     std::string error;
     if (!ensureConfiguredLocked(error)) {
@@ -1069,7 +1885,7 @@ std::string KinDeskCoreImpl::wipeAndRestoreTest(const std::string& session_token
     if (!authorizeLocked(session_token, error)) {
         return failJson(host_->redactError(error));
     }
-    if (!kindesk::isValidCid(manifest_cid)) {
+    if (!kindesk::isValidStorageLocator(manifest_cid)) {
         return failJson("malformed manifest CID");
     }
     std::vector<std::string> wrap_cids;
@@ -1175,6 +1991,7 @@ std::string KinDeskCoreImpl::acceptPairingInvite(const std::string& session_toke
 std::string KinDeskCoreImpl::rotateEpoch(const std::string& session_token,
                                          const std::string& recovery_phrase,
                                          const std::string& revoked_ed25519_pub_hex) {
+    host_->refreshAvailabilityUnlocked(this, false);
     std::lock_guard<std::mutex> lock(host_->mu);
     std::string error;
     if (!ensureConfiguredLocked(error)) {
@@ -1187,19 +2004,30 @@ std::string KinDeskCoreImpl::rotateEpoch(const std::string& session_token,
     WipeString wipe_phrase{phrase};
     std::uint32_t new_epoch = 0;
     std::string recovery_wrap_cid;
+    std::size_t peers_pushed = 0;
+    std::size_t peers_pending = 0;
+    std::size_t peers_failed = 0;
     if (!host_->controller->rotateEpoch(session_token, phrase, revoked_ed25519_pub_hex, new_epoch,
-                                        recovery_wrap_cid, error)) {
+                                        recovery_wrap_cid, peers_pushed, peers_pending,
+                                        peers_failed, error)) {
         return failJson(host_->redactError(error));
     }
     return std::string("{\"ok\":true,\"epoch\":") + std::to_string(new_epoch) +
-           ",\"recovery_wrap_cid\":\"" + jsonEscape(recovery_wrap_cid) + "\"}";
+           ",\"recovery_wrap_cid\":\"" + jsonEscape(recovery_wrap_cid) +
+           "\",\"peers_pushed\":" + std::to_string(peers_pushed) +
+           ",\"peers_pending\":" + std::to_string(peers_pending) +
+           ",\"peers_failed\":" + std::to_string(peers_failed) + "}";
 }
 
 std::string KinDeskCoreImpl::syncNow(const std::string& session_token) {
+    host_->refreshAvailabilityUnlocked(this, false);
     std::lock_guard<std::mutex> lock(host_->mu);
     std::string error;
     if (!ensureConfiguredLocked(error)) {
         return failJson(error);
+    }
+    if (!authorizeLocked(session_token, error)) {
+        return failJson(host_->redactError(error));
     }
     std::size_t polled_before = 0;
     std::size_t polled_after = 0;
@@ -1210,6 +2038,7 @@ std::string KinDeskCoreImpl::syncNow(const std::string& session_token) {
     if (!host_->controller->syncPullAndBroadcast(session_token, stats, error)) {
         return failJson(host_->redactError(error));
     }
+    error.clear();
     if (!host_->controller->syncPollIncoming(session_token, polled_after, error)) {
         return failJson(host_->redactError(error));
     }
@@ -1225,19 +2054,29 @@ std::string KinDeskCoreImpl::syncNow(const std::string& session_token) {
 }
 
 std::string KinDeskCoreImpl::reconcileNow(const std::string& session_token) {
+    host_->refreshAvailabilityUnlocked(this, false);
     std::lock_guard<std::mutex> lock(host_->mu);
     std::string error;
     if (!ensureConfiguredLocked(error)) {
         return failJson(error);
     }
+    if (!authorizeLocked(session_token, error)) {
+        return failJson(host_->redactError(error));
+    }
+    std::size_t polled_before = 0;
+    std::size_t polled_after = 0;
+    if (!host_->controller->syncPollIncoming(session_token, polled_before, error)) {
+        return failJson(host_->redactError(error));
+    }
     if (!host_->controller->syncInitiateCatchup(session_token, error)) {
         return failJson(host_->redactError(error));
     }
-    std::size_t polled_frames = 0;
-    if (!host_->controller->syncPollIncoming(session_token, polled_frames, error)) {
+    error.clear();
+    if (!host_->controller->syncPollIncoming(session_token, polled_after, error)) {
         return failJson(host_->redactError(error));
     }
-    return std::string("{\"ok\":true,\"polled_frames\":") + std::to_string(polled_frames) + "}";
+    return std::string("{\"ok\":true,\"polled_frames\":") +
+           std::to_string(polled_before + polled_after) + "}";
 }
 
 std::string KinDeskCoreImpl::compactSyncStore(const std::string& session_token) {
