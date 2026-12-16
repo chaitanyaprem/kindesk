@@ -8,8 +8,8 @@ This build (v0.3.0) runs KinDesk inside **Logos Basecamp**: a household passphra
 
 Highlights:
 - **One-click Unlock & Open** unlocks the session, starts the local engine if needed, and opens the React SPA in your browser.
-- **Live Logos Delivery & Storage**: sync uses the Logos Delivery and Storage modules when they are available, with automatic fallback to the shared-directory spool and local-only storage when they are offline. The Sync card shows the active transport/storage mode and warns when encrypted blobs fell back to local-only storage.
-- **Automatic encrypted epoch-key distribution**: **Rotate Epoch** pushes the new key to active peers and queues offline peers for catch-up, with a clear notice when peers failed and need a fresh KDP2 invite.
+- **Live Logos Delivery & Storage**: sync uses the Logos Delivery and Storage modules when they are available, with automatic fallback to the shared-directory spool and local-only storage when they are offline. The **Sync & Devices** card shows the active transport/storage mode and warns when encrypted blobs fell back to local-only storage.
+- **Automatic encrypted epoch-key distribution**: **Rotate Encryption Key** pushes the new key to active peers and queues offline peers for catch-up, with a clear notice when peers failed and need a fresh device invite.
 - **Two packages only**: `kindesk_core` and `kindesk_ui`; `kindesk_ui` bundles the stateless `kindesk_ui_backend` and talks to it over a same-user local QtRO channel (restricted to kindesk_ui by Basecamp).
 
 ---
@@ -64,41 +64,41 @@ Highlights:
 
 ## Test walkthrough: one device
 
-Open the **KinDesk** tile (green shield with a leaf). The result of each action appears as a note at the very bottom of the screen.
+Open the **KinDesk** tile (green shield with a leaf). The result of each action appears in the pinned status bar at the very bottom of the screen.
 
-1. **Locked state:** the Session line shows `initialized false`, `unlocked false`. Start Engine, backup, and sync buttons are dimmed.
-2. Type a throwaway passphrase (8+ characters) into **Passphrase** and click **Initialize Household**. The Session line shows `initialized true`, `unlocked true`, and a 24-word recovery phrase appears once.
-3. Click **Copy & Clear Recovery Phrase**. The phrase disappears from the screen and is on your clipboard. Keep it somewhere for steps 7 and 13, and do not share it in feedback.
-4. Click **Start Engine**. The dot turns green with a PID and `health ok`.
+1. **Locked state:** the **Household Vault** card shows status `Not set up yet — create a new household or join an existing one`. Local App, backup, and sync buttons are dimmed.
+2. Type a throwaway passphrase (8+ characters) into **Passphrase** and click **Create Household**. The **Household Vault** card shows `Unlocked · Household active`, and a 24-word recovery phrase appears once.
+3. Click **Copy & Clear Recovery Phrase**. The phrase disappears from the screen and is on your clipboard. Keep it somewhere for steps 7 and 14, and do not share it in feedback.
+4. In the **Local App** card, click **Start Engine**. The status dot turns green and reads `Running · http://… · Ready (PID …)`.
 5. Click **Open KinDesk in Browser**. The browser opens already signed in. Click the gear icon: Settings shows **Logos mode** and **UDS control** badges.
 6. In Settings, click **Reset Demo Family**. The note reads `Seeded synthetic demo family: 2 members · 5 documents · 28 biomarkers`. *(Chat and automatic lab parsing need a local LLM server this test does not set up. Skip them if they say no model is reachable.)*
-7. Back in Basecamp, click **Create Encrypted Backup**. IDs starting with `kdc1_` appear under **Manifest CID** and **Recovery Wrap CIDs**. Paste the 24 words into **Recovery phrase** and click **Wipe & Restore Test**, then click it again to confirm. The note reads `Restore finished. epoch 1, …`.
-8. Click **Start Engine** and open the browser again. The demo family is back.
-9. Click **Sync Now**, **Reconcile Catch-Up**, and **Compact Store**. Each note ends in `finished`. The Sync card shows the live transport and storage line, for example `transport delivery (delivery online)  storage logos_storage (online, 0 up / 0 down / 0 local fallback)`.
-10. Click **Lock Session**, then unlock with your passphrase — or use **Unlock & Open** to unlock, start the engine if needed, and open the browser in one click. Lock again and enter a wrong passphrase five times: the Session line shows `locked out true` and even the right passphrase is refused. After 5 minutes the right passphrase unlocks it again.
+7. Back in Basecamp, in the **Encrypted Backup & Restore** card, click **Create Encrypted Backup**. IDs starting with `kdc1_` appear as **Latest Manifest CID** / **Latest Recovery Wrap CID** (and **Copy Latest Backup CIDs** copies both). Expand **Restore from Backup**, paste the 24 words into **24-word recovery phrase**, then click **Restore from Backup** and click it again to confirm. The note reads `Restore finished. epoch 1, …`.
+8. In **Local App**, click **Start Engine** and open the browser again. The demo family is back.
+9. In **Sync & Devices**, click **Sync Now**, **Reconcile Catch-Up**, and **Compact Store**. Each note ends in `finished`. The card shows the live transport and storage line, for example `Transport: Logos Delivery (online)  ·  Storage: Logos Storage (online, 0 up / 0 down / 0 local fallback)`.
+10. Click **Lock Vault**, then unlock with your passphrase — press Enter or click **Unlock & Open** (or **Unlock Only**) to unlock, start the engine if needed, and open the browser in one step. Lock again and enter a wrong passphrase five times: the **Household Vault** card shows `Locked out (5 failed attempts) — wait 5 minutes before retrying` and even the right passphrase is refused. After 5 minutes the right passphrase unlocks it again.
 
 ## Test walkthrough: two devices
 
 You need two computers with KinDesk installed. Call them **A** (the household) and **B** (the new device).
 
-11. On **B**, type a passphrase and click **Prepare Joiner Identity** (not Initialize). Then click **Show Public Keys** and **Copy Public Keys**, and send the copied block to A.
-12. On **A**, paste B's block into **Invitee public keys** and click **Create KDP2 Invite**. Then click **Copy Invite** and send the copied block to B. On **B**, paste it into **Invite** and click **Accept KDP2 Invite**. Both devices now show `peers 2 active`.
-13. Sync uses the live **Logos Delivery** transport for frames and **Logos Storage** for encrypted blobs when both modules are available. If Delivery is unavailable the Sync card shows `shared_dir_fallback` (spool) and Storage shows `local_only`; in that case sync works through the local spool directory `module_data/kindesk_core/<id>/synthetic-sync-spool` inside Basecamp's data directory (`~/Library/Application Support/Logos/LogosBasecamp` on macOS, `~/.local/share/Logos/LogosBasecamp` on Linux), which you can copy both ways without overwriting or deleting, for example:
+11. On **B**, type a passphrase and click **Join Existing Household** (not Create Household). The **Pair a Device** section opens automatically. Expand it if needed, click **Show Public Keys** and **Copy Public Keys**, and send the copied block to A.
+12. On **A**, expand **Pair a Device**, paste B's block into **New device's public keys** and click **Create Device Invite**. Then click **Copy Invite** and send the copied block to B. On **B**, paste it into **Invite block** and click **Accept Invite**. Both devices now show two active devices in **Sync & Devices**.
+13. Sync uses the live **Logos Delivery** transport for frames and **Logos Storage** for encrypted blobs when both modules are available. If Delivery is unavailable the **Sync & Devices** card shows `shared_dir_fallback` (spool) and Storage shows `local_only`; in that case sync works through the local spool directory `module_data/kindesk_core/<id>/synthetic-sync-spool` inside Basecamp's data directory (`~/Library/Application Support/Logos/LogosBasecamp` on macOS, `~/.local/share/Logos/LogosBasecamp` on Linux), which you can copy both ways without overwriting or deleting, for example:
 
     ```bash
     rsync -rt --perms --ignore-existing --exclude '.*' "$A_SPOOL/" "b-host:$B_SPOOL/"
     rsync -rt --perms --ignore-existing --exclude '.*' "b-host:$B_SPOOL/" "$A_SPOOL/"
     ```
 
-    Add a member with a made-up name in A's browser, click **Sync Now** on A, then **Sync Now** on B. The member appears in B's browser. Do the same the other way round. The demo family never syncs: it stays on the device that seeded it. If Storage was offline and the Sync card warns that encrypted blobs fell back to local-only storage, create a fresh backup once Storage is online so another device can restore it.
-14. On **A**, paste the 24 words into **Epoch rotation → Recovery phrase** and click **Rotate Epoch**. A shows `epoch 2` and the note reports how many peers were pushed, pending, or failed. Active peers adopt epoch 2 automatically; offline peers are queued and catch up on **Reconcile Catch-Up**, or can be re-paired with **Create KDP2 Invite → Accept KDP2 Invite**. Any failed peer gets an amber notice telling you to re-pair. Click **Create Encrypted Backup** on A: the note ends in `epoch 2`.
+    Add a member with a made-up name in A's browser, click **Sync Now** on A, then **Sync Now** on B. The member appears in B's browser. Do the same the other way round. The demo family never syncs: it stays on the device that seeded it. If Storage was offline and **Sync & Devices** warns that encrypted blobs fell back to local-only storage, create a fresh backup once Storage is online so another device can restore it.
+14. On **A**, expand **Rotate Encryption Key (Advanced)** in **Sync & Devices**, paste the 24 words into **24-word recovery phrase**, and click **Rotate Encryption Key**. A shows `Epoch 2` and the note reports how many peers were pushed, pending, or failed. Active peers adopt epoch 2 automatically; offline peers are queued and catch up on **Reconcile Catch-Up**, or can be re-paired with **Create Device Invite → Accept Invite**. Any failed peer gets an amber notice telling you to re-pair. Click **Create Encrypted Backup** on A: the note ends in `epoch 2`.
 
 ---
 
 ## Troubleshooting
 
 - **Tile will not open, or Basecamp says files changed after install:** quit Basecamp, run `install.sh` again, and reopen Basecamp.
-- **Tile shows "Connecting to kindesk_ui_backend...":** wait a moment for the bundled backend to load; if it stays there, quit Basecamp completely and reopen it.
+- **Tile shows "Connecting to KinDesk background service...":** wait a moment for the bundled backend to load; if it stays there, quit Basecamp completely and reopen it.
 - **Linux, Open KinDesk in Browser fails:** install `xdg-utils` and click the button again.
 - **The session locks itself:** it times out when idle. Unlock again with your passphrase.
 

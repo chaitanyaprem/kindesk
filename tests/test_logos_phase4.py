@@ -11,6 +11,7 @@ import io
 import json
 import os
 import platform
+import re
 import stat
 import subprocess
 import sys
@@ -1121,6 +1122,16 @@ def test_basecamp_qml_uses_module_backend_without_deprecated_calls() -> None:
     qml = (ui_dir / "src" / "qml" / "Main.qml").read_text()
     assert "logos.callModule" not in qml
     assert "logos.callModuleAsync" not in qml
+    assert "console." not in qml
+    for internal_label in ("Phase 0", "Phase 1", "Phase 3", "Wipe & Restore Test"):
+        assert internal_label not in qml, internal_label
+    for heading in ("Household Vault", "Local App", "Sync & Devices", "Encrypted Backup & Restore"):
+        assert heading in qml, heading
+    text_blocks = re.findall(r"\b(?:Text|TextEdit)\s*\{([^{}]*)\}", qml)
+    assert text_blocks
+    assert len(text_blocks) == len(re.findall(r"\b(?:Text|TextEdit)\s*\{", qml))
+    for block in text_blocks:
+        assert "textFormat: Text.PlainText" in block, block
     assert 'logos.module("kindesk_ui")' in qml
     assert "onViewModuleReadyChanged" in qml
     assert "viewInstanceId" in qml
