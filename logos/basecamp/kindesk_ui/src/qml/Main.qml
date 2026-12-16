@@ -62,6 +62,13 @@ Item {
     // never destroy the synthetic vault.
     property bool confirmWipeArmed: false
 
+    // Collapsible UI-only sections for infrequent / advanced forms.
+    property bool showPairing: false
+    property bool showRotation: false
+    property bool showRestore: false
+    property string latestBackupManifestCid: ""
+    property string latestBackupWrapCid: ""
+
     property string publicKeysText: ""
     property string inviteOutText: ""
 
@@ -191,6 +198,8 @@ Item {
         root.rotationNotice = ""
         root.rotationHasWarning = false
         root.confirmWipeArmed = false
+        root.latestBackupManifestCid = ""
+        root.latestBackupWrapCid = ""
         passphraseInput.text = ""
         phraseInput.text = ""
         inviteInput.text = ""
@@ -357,6 +366,9 @@ Item {
                 wrapCidInput.text = String(obj.recovery_wrap_cid)
             }
             root.refreshDeviceId()
+            if (method === "prepareJoinerIdentity") {
+                root.showPairing = true
+            }
             if (obj.engine_configured === false) {
                 root.lastNote = "Session open, but the engine could not be configured: "
                         + String(obj.engine_error || "unknown error")
@@ -396,7 +408,7 @@ Item {
             } else if (!root.unlocked && root.sessionToken.length === 0) {
                 root.lastNote = "Session locked"
             } else {
-                root.lastNote = "Lock failed: " + (obj && obj.error ? String(obj.error) : "kindesk_core did not confirm lock — click Lock Session again")
+                root.lastNote = "Lock failed: " + (obj && obj.error ? String(obj.error) : "kindesk_core did not confirm lock — click Lock Vault again")
             }
             root.refresh()
         }, 60000)
@@ -433,8 +445,12 @@ Item {
     }
 
     Flickable {
-        anchors.fill: parent
+        anchors.top: parent.top
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.bottom: statusBar.top
         anchors.margins: 20
+        anchors.bottomMargin: 10
         contentWidth: width
         contentHeight: column.height
         clip: true
@@ -454,7 +470,7 @@ Item {
             }
             Text {
                 width: parent.width
-                text: "Household vault console: unlock your session, launch KinDesk in your browser, manage encrypted backups, pair devices, and monitor Logos sync. Vault medical records never appear on this screen."
+                text: "Household vault console — unlock your vault, open KinDesk in your browser, sync across devices, and manage encrypted backups. Medical records never appear on this screen."
                 color: "#b7c4bc"
                 wrapMode: Text.WordWrap
                 textFormat: Text.PlainText
@@ -462,7 +478,7 @@ Item {
             Text {
                 width: parent.width
                 visible: !root.backendReady
-                text: "Connecting to kindesk_ui_backend..."
+                text: "Connecting to KinDesk background service..."
                 color: "#e0b15a"
                 wrapMode: Text.WordWrap
                 textFormat: Text.PlainText
@@ -480,25 +496,38 @@ Item {
                     width: parent.width - 28
                     spacing: 8
                     Text {
-                        text: "Session"
+                        text: "Household Vault"
                         color: "#f4f7f5"
                         font.pixelSize: 16
                         font.bold: true
                         textFormat: Text.PlainText
                     }
-                    Text {
+                    Row {
                         width: parent.width
-                        text: "initialized " + root.initialized
-                              + "  joined " + root.joined
-                              + "  unlocked " + root.unlocked
-                              + "  locked out " + root.lockedOut
-                              + "  failed attempts " + root.failedAttempts
-                        color: "#d5e2da"
-                        wrapMode: Text.WordWrap
-                        textFormat: Text.PlainText
+                        spacing: 8
+                        Rectangle {
+                            width: 10
+                            height: 10
+                            radius: 5
+                            anchors.verticalCenter: parent.verticalCenter
+                            color: root.lockedOut ? "#e05a5a" : (root.unlocked ? "#3ddc97" : "#6d7a74")
+                        }
+                        Text {
+                            width: parent.width - 18
+                            text: root.lockedOut
+                                  ? "Locked out (" + root.failedAttempts + " failed attempts) — wait 5 minutes before retrying"
+                                  : (!root.initialized
+                                     ? "Not set up yet — create a new household or join an existing one"
+                                     : (root.unlocked
+                                        ? "Unlocked" + (root.joined ? " · Household active" : " · Waiting to accept device invite")
+                                        : "Locked" + (root.failedAttempts > 0 ? " · " + root.failedAttempts + " failed attempt" + (root.failedAttempts === 1 ? "" : "s") : "")))
+                            color: "#d5e2da"
+                            wrapMode: Text.WordWrap
+                            textFormat: Text.PlainText
+                        }
                     }
                     Text {
-                        text: "Passphrase"
+                        text: root.initialized ? "Passphrase" : "Passphrase (at least 8 characters)"
                         color: "#b7c4bc"
                         textFormat: Text.PlainText
                     }
@@ -517,27 +546,33 @@ Item {
                             clip: true
                             selectByMouse: true
                             font.pixelSize: 13
+                            onAccepted: {
+                                if (root.backendReady && !root.busy && !root.lockBusy && root.initialized && !root.unlocked) {
+                                    root.submitAuth("unlockSession", true)
+                                }
+                            }
                         }
                     }
                     Row {
                         spacing: 8
+                        visible: !root.initialized
                         Rectangle {
                             width: initLabel.implicitWidth + 22
                             height: 34
                             radius: 6
                             color: initArea.pressed ? "#1f6f4a" : "#2f9e6b"
-                            opacity: root.busy || root.initialized ? 0.45 : 1
+                            opacity: !root.backendReady || root.busy || root.lockBusy ? 0.45 : 1
                             Text {
                                 id: initLabel
                                 anchors.centerIn: parent
-                                text: "Initialize Household"
+                                text: "Create Household"
                                 color: "#f4f7f5"
                                 textFormat: Text.PlainText
                             }
                             MouseArea {
                                 id: initArea
                                 anchors.fill: parent
-                                enabled: !root.busy && !root.initialized
+                                enabled: root.backendReady && !root.busy && !root.lockBusy && !root.initialized
                                 onClicked: root.submitAuth("initializeHousehold")
                             }
                         }
@@ -545,28 +580,32 @@ Item {
                             width: joinLabel.implicitWidth + 22
                             height: 34
                             radius: 6
-                            color: joinArea.pressed ? "#1f6f4a" : "#2f9e6b"
-                            opacity: root.busy || root.initialized ? 0.45 : 1
+                            color: joinArea.pressed ? "#1f6f4a" : "#244235"
+                            opacity: !root.backendReady || root.busy || root.lockBusy ? 0.45 : 1
                             Text {
                                 id: joinLabel
                                 anchors.centerIn: parent
-                                text: "Prepare Joiner Identity"
+                                text: "Join Existing Household"
                                 color: "#f4f7f5"
                                 textFormat: Text.PlainText
                             }
                             MouseArea {
                                 id: joinArea
                                 anchors.fill: parent
-                                enabled: !root.busy && !root.initialized
+                                enabled: root.backendReady && !root.busy && !root.lockBusy && !root.initialized
                                 onClicked: root.submitAuth("prepareJoinerIdentity")
                             }
                         }
+                    }
+                    Row {
+                        spacing: 8
+                        visible: root.initialized
                         Rectangle {
                             width: unlockOpenLabel.implicitWidth + 22
                             height: 34
                             radius: 6
                             color: unlockOpenArea.pressed ? "#1f6f4a" : "#2f9e6b"
-                            opacity: (!root.backendReady || root.busy || root.lockBusy || !root.initialized || root.unlocked) ? 0.45 : 1
+                            opacity: (!root.backendReady || root.busy || root.lockBusy || root.unlocked) ? 0.45 : 1
                             Text {
                                 id: unlockOpenLabel
                                 anchors.centerIn: parent
@@ -585,12 +624,12 @@ Item {
                             width: unlockLabel.implicitWidth + 22
                             height: 34
                             radius: 6
-                            color: unlockArea.pressed ? "#1f6f4a" : "#2f9e6b"
-                            opacity: !root.backendReady || root.busy || root.lockBusy || !root.initialized || root.unlocked ? 0.45 : 1
+                            color: unlockArea.pressed ? "#1f6f4a" : "#244235"
+                            opacity: (!root.backendReady || root.busy || root.lockBusy || root.unlocked) ? 0.45 : 1
                             Text {
                                 id: unlockLabel
                                 anchors.centerIn: parent
-                                text: "Unlock Session"
+                                text: "Unlock Only"
                                 color: "#f4f7f5"
                                 textFormat: Text.PlainText
                             }
@@ -610,7 +649,7 @@ Item {
                             Text {
                                 id: lockLabel
                                 anchors.centerIn: parent
-                                text: "Lock Session"
+                                text: "Lock Vault"
                                 color: "#f4f7f5"
                                 textFormat: Text.PlainText
                             }
@@ -658,38 +697,41 @@ Item {
 
             Rectangle {
                 width: parent.width
-                height: phase0.height + 28
+                height: localAppCard.height + 28
                 radius: 8
                 color: "#1b2420"
                 Column {
-                    id: phase0
+                    id: localAppCard
                     x: 14
                     y: 14
                     width: parent.width - 28
                     spacing: 8
                     Text {
-                        text: "Phase 0"
+                        text: "Local App"
                         color: "#f4f7f5"
                         font.pixelSize: 16
                         font.bold: true
                         textFormat: Text.PlainText
                     }
                     Row {
+                        width: parent.width
                         spacing: 8
                         Rectangle {
-                            width: 12
-                            height: 12
-                            radius: 6
+                            width: 10
+                            height: 10
+                            radius: 5
                             anchors.verticalCenter: parent.verticalCenter
                             color: root.running && root.healthOk ? "#3ddc97" : (root.running ? "#e0b15a" : "#6d7a74")
                         }
                         Text {
-                            text: (root.running ? "running" : "stopped")
-                                  + "  pid " + root.enginePid
-                                  + "  " + root.engineHost + ":" + root.enginePort
-                                  + "  health " + (root.healthOk ? "ok" : "down")
-                                  + "  last exit " + root.lastExit
+                            width: parent.width - 18
+                            text: root.running && root.healthOk
+                                  ? "Running · http://" + root.engineHost + ":" + root.enginePort + " · Ready (PID " + root.enginePid + ")"
+                                  : (root.running
+                                     ? "Starting · http://" + root.engineHost + ":" + root.enginePort + " (PID " + root.enginePid + ")"
+                                     : "Stopped" + (root.lastExit !== "none" && root.lastExit.length > 0 ? " · Last exit: " + root.lastExit : ""))
                             color: "#d5e2da"
+                            wrapMode: Text.WordWrap
                             textFormat: Text.PlainText
                         }
                     }
@@ -697,16 +739,16 @@ Item {
                         spacing: 8
                         Repeater {
                             model: [
-                                { label: "Start Engine", method: "startEngine", ms: 30000 },
-                                { label: "Stop Engine", method: "stopEngine", ms: 20000 },
-                                { label: "Open KinDesk in Browser", method: "openKinDeskInBrowser", ms: 20000 }
+                                { label: "Open KinDesk in Browser", method: "openKinDeskInBrowser", ms: 20000, primary: true },
+                                { label: "Start Engine", method: "startEngine", ms: 30000, primary: false },
+                                { label: "Stop Engine", method: "stopEngine", ms: 20000, primary: false }
                             ]
                             delegate: Rectangle {
                                 required property var modelData
                                 width: labelText.implicitWidth + 22
                                 height: 34
                                 radius: 6
-                                color: area.pressed ? "#1f6f4a" : "#2f9e6b"
+                                color: area.pressed ? "#1f6f4a" : (modelData.primary ? "#2f9e6b" : "#244235")
                                 opacity: root.busy || root.lockBusy || !root.unlocked ? 0.45 : 1
                                 Text {
                                     id: labelText
@@ -734,153 +776,6 @@ Item {
 
             Rectangle {
                 width: parent.width
-                height: phase1.height + 28
-                radius: 8
-                color: "#1b2420"
-                Column {
-                    id: phase1
-                    x: 14
-                    y: 14
-                    width: parent.width - 28
-                    spacing: 8
-                    Text {
-                        text: "Phase 1"
-                        color: "#f4f7f5"
-                        font.pixelSize: 16
-                        font.bold: true
-                        textFormat: Text.PlainText
-                    }
-                    Rectangle {
-                        width: labelBackup.implicitWidth + 22
-                        height: 34
-                        radius: 6
-                        color: backupArea.pressed ? "#1f6f4a" : "#2f9e6b"
-                        opacity: root.busy || root.lockBusy || !root.unlocked ? 0.45 : 1
-                        Text {
-                            id: labelBackup
-                            anchors.centerIn: parent
-                            text: "Create Encrypted Backup"
-                            color: "#f4f7f5"
-                            textFormat: Text.PlainText
-                        }
-                        MouseArea {
-                            id: backupArea
-                            anchors.fill: parent
-                            enabled: !root.busy && !root.lockBusy && root.unlocked
-                            onClicked: root.actAuthed("createBackup", [], 120000, function (obj) {
-                                cidInput.text = String(obj.manifest_cid || "")
-                                wrapCidInput.text = String(obj.recovery_wrap_cid || "")
-                                root.lastNote = "Backup stored. files " + obj.files_count
-                                        + ", uploaded " + obj.chunks_uploaded
-                                        + ", reused " + obj.chunks_reused
-                                        + ", epoch " + obj.epoch
-                            })
-                        }
-                    }
-                    Text {
-                        text: "Manifest CID"
-                        color: "#b7c4bc"
-                        textFormat: Text.PlainText
-                    }
-                    Rectangle {
-                        width: parent.width
-                        height: 32
-                        radius: 4
-                        color: "#0e1411"
-                        border.color: "#3d4a44"
-                        TextInput {
-                            id: cidInput
-                            anchors.fill: parent
-                            anchors.margins: 6
-                            color: "#f4f7f5"
-                            clip: true
-                            selectByMouse: true
-                            font.pixelSize: 13
-                        }
-                    }
-                    Text {
-                        text: "Recovery Wrap CIDs (comma separated)"
-                        color: "#b7c4bc"
-                        textFormat: Text.PlainText
-                    }
-                    Rectangle {
-                        width: parent.width
-                        height: 32
-                        radius: 4
-                        color: "#0e1411"
-                        border.color: "#3d4a44"
-                        TextInput {
-                            id: wrapCidInput
-                            anchors.fill: parent
-                            anchors.margins: 6
-                            color: "#f4f7f5"
-                            clip: true
-                            selectByMouse: true
-                            font.pixelSize: 13
-                        }
-                    }
-                    Text {
-                        text: "Recovery phrase"
-                        color: "#b7c4bc"
-                        textFormat: Text.PlainText
-                    }
-                    Rectangle {
-                        width: parent.width
-                        height: 64
-                        radius: 4
-                        color: "#0e1411"
-                        border.color: "#3d4a44"
-                        TextInput {
-                            id: phraseInput
-                            anchors.fill: parent
-                            anchors.margins: 6
-                            color: "#f4f7f5"
-                            echoMode: TextInput.Password
-                            wrapMode: TextInput.WordWrap
-                            clip: true
-                            selectByMouse: true
-                            font.pixelSize: 13
-                        }
-                    }
-                    Rectangle {
-                        width: labelRestore.implicitWidth + 22
-                        height: 34
-                        radius: 6
-                        color: restoreArea.pressed ? "#7a3b34" : "#a4503f"
-                        opacity: root.busy || root.lockBusy || !root.unlocked ? 0.45 : 1
-                        Text {
-                            id: labelRestore
-                            anchors.centerIn: parent
-                            text: root.confirmWipeArmed ? "Click again to confirm wipe" : "Wipe & Restore Test"
-                            color: "#f4f7f5"
-                            textFormat: Text.PlainText
-                        }
-                        MouseArea {
-                            id: restoreArea
-                            anchors.fill: parent
-                            enabled: !root.busy && !root.lockBusy && root.unlocked
-                            onClicked: {
-                                if (!root.confirmWipeArmed) {
-                                    root.confirmWipeArmed = true
-                                    root.lastNote = "Click again to wipe the synthetic vault and restore it"
-                                    return
-                                }
-                                root.confirmWipeArmed = false
-                                var phrase = phraseInput.text
-                                phraseInput.text = ""
-                                root.actAuthed("wipeAndRestoreTest", [cidInput.text, wrapCidInput.text, phrase], 180000, function (obj) {
-                                    root.lastNote = "Restore finished. epoch " + obj.epoch
-                                            + ", database bytes " + obj.db_size
-                                            + ", files " + obj.files_restored
-                                })
-                            }
-                        }
-                    }
-                }
-            }
-
-            Rectangle {
-                width: parent.width
                 height: syncCard.height + 28
                 radius: 8
                 color: "#1b2420"
@@ -891,7 +786,7 @@ Item {
                     width: parent.width - 28
                     spacing: 8
                     Text {
-                        text: "Phase 3 / 4 Sync & Pairing"
+                        text: "Sync & Devices"
                         color: "#f4f7f5"
                         font.pixelSize: 16
                         font.bold: true
@@ -899,22 +794,19 @@ Item {
                     }
                     Text {
                         width: parent.width
-                        text: "device " + (root.syncDeviceId.length === 0 ? "(locked)" : root.syncDeviceId)
-                              + "  epoch " + root.syncEpoch
-                              + "  peers " + root.peersActive + " active / " + root.peersRevoked + " revoked"
-                              + "  frames " + root.storedFrames
-                              + "  purged " + root.purgedIds
-                              + "  last pulled seq " + root.lastPulledSeq
+                        text: "Epoch " + root.syncEpoch
+                              + " · " + root.peersActive + " active device" + (root.peersActive === 1 ? "" : "s")
+                              + (root.peersRevoked > 0 ? " (" + root.peersRevoked + " revoked)" : "")
+                              + " · " + root.storedFrames + " synced frame" + (root.storedFrames === 1 ? "" : "s")
+                              + (root.syncDeviceId.length > 0 ? " · Device " + root.syncDeviceId : " · Vault locked")
                         color: "#d5e2da"
                         wrapMode: Text.WordWrap
                         textFormat: Text.PlainText
                     }
                     Text {
                         width: parent.width
-                        text: "transport " + root.transportMode
-                              + " (delivery " + (root.deliveryAvailable ? "online" : "offline") + ")"
-                              + "  storage " + root.storageMode
-                              + " (" + (root.storageAvailable ? "online" : "offline")
+                        text: "Transport: " + (root.deliveryAvailable ? "Logos Delivery (online)" : root.transportMode + " (Delivery offline)")
+                              + "  ·  Storage: " + (root.storageAvailable ? "Logos Storage (online" : root.storageMode + " (offline")
                               + ", " + root.storageUploadsOk + " up / "
                               + root.storageDownloadsOk + " down / "
                               + root.storageUploadsFallback + " local fallback)"
@@ -965,6 +857,49 @@ Item {
                                 }
                             }
                         }
+                    }
+                    Text {
+                        width: parent.width
+                        visible: root.rotationNotice.length > 0
+                        text: root.rotationNotice
+                        color: root.rotationHasWarning ? "#e0b15a" : "#d5e2da"
+                        wrapMode: Text.WordWrap
+                        textFormat: Text.PlainText
+                    }
+
+                    Rectangle {
+                        width: parent.width
+                        height: pairToggle.implicitHeight + 10
+                        color: "transparent"
+                        Text {
+                            id: pairToggle
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: (root.showPairing ? "− " : "+ ") + "Pair a Device"
+                            color: "#f4f7f5"
+                            font.pixelSize: 14
+                            font.bold: true
+                            textFormat: Text.PlainText
+                        }
+                        MouseArea {
+                            anchors.fill: parent
+                            onClicked: {
+                                if (root.showPairing) inviteInput.text = ""
+                                root.showPairing = !root.showPairing
+                            }
+                        }
+                    }
+                    Column {
+                        visible: root.showPairing
+                        width: parent.width
+                        spacing: 8
+
+                        Text {
+                            width: parent.width
+                            text: "1. Share this device's keys (new device)"
+                            color: "#b7c4bc"
+                            wrapMode: Text.WordWrap
+                            textFormat: Text.PlainText
+                        }
                         Rectangle {
                             width: keysLabel.implicitWidth + 22
                             height: 34
@@ -990,312 +925,604 @@ Item {
                                 })
                             }
                         }
-                    }
-                    Text {
-                        width: parent.width
-                        visible: root.publicKeysText.length > 0
-                        text: root.publicKeysText
-                        color: "#d5e2da"
-                        wrapMode: Text.WrapAnywhere
-                        textFormat: Text.PlainText
-                    }
-                    Rectangle {
-                        width: copyKeysLabel.implicitWidth + 22
-                        height: 34
-                        radius: 6
-                        visible: root.publicKeysText.length > 0
-                        color: copyKeysArea.pressed ? "#1f6f4a" : "#2f9e6b"
                         Text {
-                            id: copyKeysLabel
-                            anchors.centerIn: parent
-                            text: "Copy Public Keys"
-                            color: "#f4f7f5"
+                            width: parent.width
+                            visible: root.publicKeysText.length > 0
+                            text: root.publicKeysText
+                            color: "#d5e2da"
+                            wrapMode: Text.WrapAnywhere
                             textFormat: Text.PlainText
                         }
-                        MouseArea {
-                            id: copyKeysArea
-                            anchors.fill: parent
-                            onClicked: {
-                                root.copyText(root.publicKeysText)
-                                root.lastNote = "Public keys copied"
+                        Rectangle {
+                            width: copyKeysLabel.implicitWidth + 22
+                            height: 34
+                            radius: 6
+                            visible: root.publicKeysText.length > 0
+                            color: copyKeysArea.pressed ? "#1f6f4a" : "#244235"
+                            Text {
+                                id: copyKeysLabel
+                                anchors.centerIn: parent
+                                text: "Copy Public Keys"
+                                color: "#f4f7f5"
+                                textFormat: Text.PlainText
                             }
-                        }
-                    }
-
-                    Text {
-                        text: "Invitee public keys (paste from the other device's Copy Public Keys)"
-                        color: "#b7c4bc"
-                        textFormat: Text.PlainText
-                    }
-                    Rectangle {
-                        width: parent.width
-                        height: 32
-                        radius: 4
-                        color: "#0e1411"
-                        border.color: "#3d4a44"
-                        TextInput {
-                            id: inviteeInput
-                            anchors.fill: parent
-                            anchors.margins: 6
-                            color: "#f4f7f5"
-                            clip: true
-                            selectByMouse: true
-                            font.pixelSize: 13
-                        }
-                    }
-                    Rectangle {
-                        width: labelInvite.implicitWidth + 22
-                        height: 34
-                        radius: 6
-                        color: inviteArea.pressed ? "#1f6f4a" : "#2f9e6b"
-                        opacity: root.busy || root.lockBusy || !root.unlocked ? 0.45 : 1
-                        Text {
-                            id: labelInvite
-                            anchors.centerIn: parent
-                            text: "Create KDP2 Invite"
-                            color: "#f4f7f5"
-                            textFormat: Text.PlainText
-                        }
-                        MouseArea {
-                            id: inviteArea
-                            anchors.fill: parent
-                            enabled: !root.busy && !root.lockBusy && root.unlocked
-                            onClicked: {
-                                // The invitee must be on this device's roster too,
-                                // or every frame it publishes is refused here.
-                                var ed = root.labeledHex(inviteeInput.text, "ed25519", 64)
-                                var x = root.labeledHex(inviteeInput.text, "x25519", 64)
-                                if (ed.length === 0 || x.length === 0) {
-                                    root.lastNote = "Paste both public keys from the other device's Copy Public Keys"
-                                    return
+                            MouseArea {
+                                id: copyKeysArea
+                                anchors.fill: parent
+                                onClicked: {
+                                    root.copyText(root.publicKeysText)
+                                    root.lastNote = "Public keys copied"
                                 }
-                                var gen = root.sessionGen
-                                root.actAuthed("addTrustedPeer", [ed, x], 30000, function () {
-                                    if (root.lockBusy || root.sessionGen !== gen) return
-                                    root.actAuthed("createPairingInvite", [x], 30000, function (obj) {
-                                        root.inviteOutText = "sender_ed25519 " + String(obj.sender_ed25519_pub_hex || "")
-                                                + "\ninvite_hex " + String(obj.invite_hex || "")
-                                        root.lastNote = "Device trusted and invite created"
+                            }
+                        }
+
+                        Text {
+                            width: parent.width
+                            text: "2. Invite a new device (existing household device)"
+                            color: "#b7c4bc"
+                            wrapMode: Text.WordWrap
+                            textFormat: Text.PlainText
+                        }
+                        Text {
+                            width: parent.width
+                            text: "New device's public keys (from Copy Public Keys)"
+                            color: "#b7c4bc"
+                            wrapMode: Text.WordWrap
+                            textFormat: Text.PlainText
+                        }
+                        Rectangle {
+                            width: parent.width
+                            height: 32
+                            radius: 4
+                            color: "#0e1411"
+                            border.color: "#3d4a44"
+                            TextInput {
+                                id: inviteeInput
+                                anchors.fill: parent
+                                anchors.margins: 6
+                                color: "#f4f7f5"
+                                clip: true
+                                selectByMouse: true
+                                font.pixelSize: 13
+                            }
+                        }
+                        Rectangle {
+                            width: labelInvite.implicitWidth + 22
+                            height: 34
+                            radius: 6
+                            color: inviteArea.pressed ? "#1f6f4a" : "#2f9e6b"
+                            opacity: root.busy || root.lockBusy || !root.unlocked ? 0.45 : 1
+                            Text {
+                                id: labelInvite
+                                anchors.centerIn: parent
+                                text: "Create Device Invite"
+                                color: "#f4f7f5"
+                                textFormat: Text.PlainText
+                            }
+                            MouseArea {
+                                id: inviteArea
+                                anchors.fill: parent
+                                enabled: !root.busy && !root.lockBusy && root.unlocked
+                                onClicked: {
+                                    // The invitee must be on this device's roster too,
+                                    // or every frame it publishes is refused here.
+                                    var ed = root.labeledHex(inviteeInput.text, "ed25519", 64)
+                                    var x = root.labeledHex(inviteeInput.text, "x25519", 64)
+                                    if (ed.length === 0 || x.length === 0) {
+                                        root.lastNote = "Paste both public keys from the other device's Copy Public Keys"
+                                        return
+                                    }
+                                    var gen = root.sessionGen
+                                    root.actAuthed("addTrustedPeer", [ed, x], 30000, function () {
+                                        if (root.lockBusy || root.sessionGen !== gen) return
+                                        root.actAuthed("createPairingInvite", [x], 30000, function (obj) {
+                                            root.inviteOutText = "sender_ed25519 " + String(obj.sender_ed25519_pub_hex || "")
+                                                    + "\ninvite_hex " + String(obj.invite_hex || "")
+                                            root.lastNote = "Device trusted and invite created"
+                                        })
                                     })
-                                })
+                                }
                             }
                         }
-                    }
-                    Text {
-                        width: parent.width
-                        visible: root.inviteOutText.length > 0
-                        text: root.inviteOutText
-                        color: "#d5e2da"
-                        wrapMode: Text.WrapAnywhere
-                        textFormat: Text.PlainText
-                    }
-                    Rectangle {
-                        width: copyInviteLabel.implicitWidth + 22
-                        height: 34
-                        radius: 6
-                        visible: root.inviteOutText.length > 0
-                        color: copyInviteArea.pressed ? "#1f6f4a" : "#2f9e6b"
                         Text {
-                            id: copyInviteLabel
-                            anchors.centerIn: parent
-                            text: "Copy Invite"
-                            color: "#f4f7f5"
+                            width: parent.width
+                            visible: root.inviteOutText.length > 0
+                            text: root.inviteOutText
+                            color: "#d5e2da"
+                            wrapMode: Text.WrapAnywhere
                             textFormat: Text.PlainText
                         }
-                        MouseArea {
-                            id: copyInviteArea
-                            anchors.fill: parent
-                            onClicked: {
-                                root.copyText(root.inviteOutText)
-                                root.lastNote = "Invite copied. Paste it into Invite on the other device"
+                        Rectangle {
+                            width: copyInviteLabel.implicitWidth + 22
+                            height: 34
+                            radius: 6
+                            visible: root.inviteOutText.length > 0
+                            color: copyInviteArea.pressed ? "#1f6f4a" : "#244235"
+                            Text {
+                                id: copyInviteLabel
+                                anchors.centerIn: parent
+                                text: "Copy Invite"
+                                color: "#f4f7f5"
+                                textFormat: Text.PlainText
+                            }
+                            MouseArea {
+                                id: copyInviteArea
+                                anchors.fill: parent
+                                onClicked: {
+                                    root.copyText(root.inviteOutText)
+                                    root.lastNote = "Invite copied. Paste it into Invite block on the other device"
+                                }
                             }
                         }
-                    }
-                    Text {
-                        text: "Sender Ed25519 public key (hex, not needed when the whole invite is pasted below)"
-                        color: "#b7c4bc"
-                        textFormat: Text.PlainText
-                    }
-                    Rectangle {
-                        width: parent.width
-                        height: 32
-                        radius: 4
-                        color: "#0e1411"
-                        border.color: "#3d4a44"
-                        TextInput {
-                            id: senderInput
-                            anchors.fill: parent
-                            anchors.margins: 6
-                            color: "#f4f7f5"
-                            clip: true
-                            selectByMouse: true
-                            font.pixelSize: 13
-                        }
-                    }
-                    Text {
-                        text: "Invite (paste from Copy Invite)"
-                        color: "#b7c4bc"
-                        textFormat: Text.PlainText
-                    }
-                    Rectangle {
-                        width: parent.width
-                        height: 64
-                        radius: 4
-                        color: "#0e1411"
-                        border.color: "#3d4a44"
-                        TextInput {
-                            id: inviteInput
-                            anchors.fill: parent
-                            anchors.margins: 6
-                            color: "#f4f7f5"
-                            wrapMode: TextInput.WordWrap
-                            clip: true
-                            selectByMouse: true
-                            font.pixelSize: 13
-                        }
-                    }
-                    Rectangle {
-                        width: labelAccept.implicitWidth + 22
-                        height: 34
-                        radius: 6
-                        color: acceptArea.pressed ? "#1f6f4a" : "#2f9e6b"
-                        opacity: root.busy || root.lockBusy || !root.unlocked ? 0.45 : 1
+
                         Text {
-                            id: labelAccept
-                            anchors.centerIn: parent
-                            text: "Accept KDP2 Invite"
-                            color: "#f4f7f5"
+                            width: parent.width
+                            text: "3. Accept an invite (new device)"
+                            color: "#b7c4bc"
+                            wrapMode: Text.WordWrap
                             textFormat: Text.PlainText
                         }
-                        MouseArea {
-                            id: acceptArea
-                            anchors.fill: parent
-                            enabled: !root.busy && !root.lockBusy && root.unlocked
-                            onClicked: {
-                                // Accept either the pasted "Copy Invite" block or
-                                // the two values typed into their own fields.
-                                var sender = root.labeledHex(inviteInput.text, "sender_ed25519", 64)
-                                var invite = root.labeledHex(inviteInput.text, "invite_hex", 0)
-                                if (sender.length === 0) sender = senderInput.text.trim()
-                                if (invite.length === 0) invite = inviteInput.text.trim()
-                                root.actAuthed("acceptPairingInvite", [sender, invite], 30000, function () {
-                                    inviteInput.text = ""
-                                    root.lastNote = "Invite accepted"
-                                })
+                        Text {
+                            width: parent.width
+                            text: "Invite block (from Copy Invite)"
+                            color: "#b7c4bc"
+                            wrapMode: Text.WordWrap
+                            textFormat: Text.PlainText
+                        }
+                        Rectangle {
+                            width: parent.width
+                            height: 64
+                            radius: 4
+                            color: "#0e1411"
+                            border.color: "#3d4a44"
+                            TextInput {
+                                id: inviteInput
+                                anchors.fill: parent
+                                anchors.margins: 6
+                                color: "#f4f7f5"
+                                wrapMode: TextInput.WordWrap
+                                clip: true
+                                selectByMouse: true
+                                font.pixelSize: 13
+                            }
+                        }
+                        Text {
+                            width: parent.width
+                            text: "Sender Ed25519 key (optional — only needed if pasting raw invite hex)"
+                            color: "#b7c4bc"
+                            wrapMode: Text.WordWrap
+                            textFormat: Text.PlainText
+                        }
+                        Rectangle {
+                            width: parent.width
+                            height: 32
+                            radius: 4
+                            color: "#0e1411"
+                            border.color: "#3d4a44"
+                            TextInput {
+                                id: senderInput
+                                anchors.fill: parent
+                                anchors.margins: 6
+                                color: "#f4f7f5"
+                                clip: true
+                                selectByMouse: true
+                                font.pixelSize: 13
+                            }
+                        }
+                        Rectangle {
+                            width: labelAccept.implicitWidth + 22
+                            height: 34
+                            radius: 6
+                            color: acceptArea.pressed ? "#1f6f4a" : "#2f9e6b"
+                            opacity: root.busy || root.lockBusy || !root.unlocked ? 0.45 : 1
+                            Text {
+                                id: labelAccept
+                                anchors.centerIn: parent
+                                text: "Accept Invite"
+                                color: "#f4f7f5"
+                                textFormat: Text.PlainText
+                            }
+                            MouseArea {
+                                id: acceptArea
+                                anchors.fill: parent
+                                enabled: !root.busy && !root.lockBusy && root.unlocked
+                                onClicked: {
+                                    // Accept either the pasted "Copy Invite" block or
+                                    // the two values typed into their own fields.
+                                    var sender = root.labeledHex(inviteInput.text, "sender_ed25519", 64)
+                                    var invite = root.labeledHex(inviteInput.text, "invite_hex", 0)
+                                    if (sender.length === 0) sender = senderInput.text.trim()
+                                    if (invite.length === 0) invite = inviteInput.text.trim()
+                                    root.actAuthed("acceptPairingInvite", [sender, invite], 30000, function () {
+                                        inviteInput.text = ""
+                                        root.lastNote = "Invite accepted"
+                                    })
+                                }
                             }
                         }
                     }
 
-                    Text {
-                        text: "Epoch rotation"
-                        color: "#f4f7f5"
-                        font.pixelSize: 14
-                        font.bold: true
-                        textFormat: Text.PlainText
-                    }
-                    Text {
-                        text: "Recovery phrase"
-                        color: "#b7c4bc"
-                        textFormat: Text.PlainText
-                    }
                     Rectangle {
                         width: parent.width
-                        height: 64
-                        radius: 4
-                        color: "#0e1411"
-                        border.color: "#3d4a44"
-                        TextInput {
-                            id: rotatePhraseInput
-                            anchors.fill: parent
-                            anchors.margins: 6
-                            color: "#f4f7f5"
-                            echoMode: TextInput.Password
-                            wrapMode: TextInput.WordWrap
-                            clip: true
-                            selectByMouse: true
-                            font.pixelSize: 13
-                        }
-                    }
-                    Text {
-                        text: "Revoked peer Ed25519 public key (hex, optional)"
-                        color: "#b7c4bc"
-                        textFormat: Text.PlainText
-                    }
-                    Rectangle {
-                        width: parent.width
-                        height: 32
-                        radius: 4
-                        color: "#0e1411"
-                        border.color: "#3d4a44"
-                        TextInput {
-                            id: revokedInput
-                            anchors.fill: parent
-                            anchors.margins: 6
-                            color: "#f4f7f5"
-                            clip: true
-                            selectByMouse: true
-                            font.pixelSize: 13
-                        }
-                    }
-                    Rectangle {
-                        width: labelRotate.implicitWidth + 22
-                        height: 34
-                        radius: 6
-                        color: rotateArea.pressed ? "#7a3b34" : "#a4503f"
-                        opacity: root.busy || root.lockBusy || !root.unlocked ? 0.45 : 1
+                        height: rotateToggle.implicitHeight + 10
+                        color: "transparent"
                         Text {
-                            id: labelRotate
-                            anchors.centerIn: parent
-                            text: "Rotate Epoch"
+                            id: rotateToggle
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: (root.showRotation ? "− " : "+ ") + "Rotate Encryption Key (Advanced)"
                             color: "#f4f7f5"
+                            font.pixelSize: 14
+                            font.bold: true
                             textFormat: Text.PlainText
                         }
                         MouseArea {
-                            id: rotateArea
                             anchors.fill: parent
-                            enabled: !root.busy && !root.lockBusy && root.unlocked
                             onClicked: {
-                                var phrase = rotatePhraseInput.text
-                                rotatePhraseInput.text = ""
-                                root.actAuthed("rotateEpoch", [phrase, revokedInput.text], 60000, function (obj) {
-                                    wrapCidInput.text = String(obj.recovery_wrap_cid || wrapCidInput.text)
-                                    var pushed = obj.peers_pushed === undefined ? 0 : obj.peers_pushed
-                                    var pending = obj.peers_pending === undefined ? 0 : obj.peers_pending
-                                    var failed = obj.peers_failed === undefined ? 0 : obj.peers_failed
-                                    root.lastNote = "Epoch rotated to " + obj.epoch + " (pushed " + pushed + ", pending " + pending + ", failed " + failed + ")"
-                                    if (failed > 0) {
-                                        root.rotationHasWarning = true
-                                        root.rotationNotice = "Epoch " + obj.epoch + ": pushed to " + pushed + " peer(s), pending " + pending + ", failed " + failed + ". Re-pair failed peers using Create KDP2 Invite -> Accept KDP2 Invite."
-                                    } else if (pending > 0) {
-                                        root.rotationHasWarning = false
-                                        root.rotationNotice = "Epoch " + obj.epoch + ": pushed to " + pushed + " peer(s); " + pending + " offline peer(s) queued for automatic catch-up on Reconcile (or re-pair via KDP2 Invite)."
-                                    } else {
-                                        root.rotationHasWarning = false
-                                        root.rotationNotice = "Epoch " + obj.epoch + ": encrypted key update pushed to " + pushed + " active peer(s)."
-                                    }
-                                })
+                                if (root.showRotation) rotatePhraseInput.text = ""
+                                root.showRotation = !root.showRotation
                             }
                         }
                     }
-                    Text {
+                    Column {
+                        visible: root.showRotation
                         width: parent.width
-                        visible: root.rotationNotice.length > 0
-                        text: root.rotationNotice
-                        color: root.rotationHasWarning ? "#e0b15a" : "#d5e2da"
-                        wrapMode: Text.WordWrap
-                        textFormat: Text.PlainText
+                        spacing: 8
+                        Text {
+                            width: parent.width
+                            text: "Generates a new household encryption key (next epoch) and pushes encrypted updates to active devices. Optionally revoke a lost or compromised device."
+                            color: "#b7c4bc"
+                            wrapMode: Text.WordWrap
+                            textFormat: Text.PlainText
+                        }
+                        Text {
+                            width: parent.width
+                            text: "24-word recovery phrase"
+                            color: "#b7c4bc"
+                            wrapMode: Text.WordWrap
+                            textFormat: Text.PlainText
+                        }
+                        Rectangle {
+                            width: parent.width
+                            height: 64
+                            radius: 4
+                            color: "#0e1411"
+                            border.color: "#3d4a44"
+                            TextInput {
+                                id: rotatePhraseInput
+                                anchors.fill: parent
+                                anchors.margins: 6
+                                color: "#f4f7f5"
+                                echoMode: TextInput.Password
+                                wrapMode: TextInput.WordWrap
+                                clip: true
+                                selectByMouse: true
+                                font.pixelSize: 13
+                            }
+                        }
+                        Text {
+                            width: parent.width
+                            text: "Revoked device Ed25519 key (hex, optional)"
+                            color: "#b7c4bc"
+                            wrapMode: Text.WordWrap
+                            textFormat: Text.PlainText
+                        }
+                        Rectangle {
+                            width: parent.width
+                            height: 32
+                            radius: 4
+                            color: "#0e1411"
+                            border.color: "#3d4a44"
+                            TextInput {
+                                id: revokedInput
+                                anchors.fill: parent
+                                anchors.margins: 6
+                                color: "#f4f7f5"
+                                clip: true
+                                selectByMouse: true
+                                font.pixelSize: 13
+                            }
+                        }
+                        Rectangle {
+                            width: labelRotate.implicitWidth + 22
+                            height: 34
+                            radius: 6
+                            color: rotateArea.pressed ? "#7a3b34" : "#a4503f"
+                            opacity: root.busy || root.lockBusy || !root.unlocked ? 0.45 : 1
+                            Text {
+                                id: labelRotate
+                                anchors.centerIn: parent
+                                text: "Rotate Encryption Key"
+                                color: "#f4f7f5"
+                                textFormat: Text.PlainText
+                            }
+                            MouseArea {
+                                id: rotateArea
+                                anchors.fill: parent
+                                enabled: !root.busy && !root.lockBusy && root.unlocked
+                                onClicked: {
+                                    var phrase = rotatePhraseInput.text
+                                    rotatePhraseInput.text = ""
+                                    root.actAuthed("rotateEpoch", [phrase, revokedInput.text], 60000, function (obj) {
+                                        wrapCidInput.text = String(obj.recovery_wrap_cid || wrapCidInput.text)
+                                        var pushed = obj.peers_pushed === undefined ? 0 : obj.peers_pushed
+                                        var pending = obj.peers_pending === undefined ? 0 : obj.peers_pending
+                                        var failed = obj.peers_failed === undefined ? 0 : obj.peers_failed
+                                        root.lastNote = "Epoch rotated to " + obj.epoch + " (pushed " + pushed + ", pending " + pending + ", failed " + failed + ")"
+                                        if (failed > 0) {
+                                            root.rotationHasWarning = true
+                                            root.rotationNotice = "Epoch " + obj.epoch + ": pushed to " + pushed + " peer(s), pending " + pending + ", failed " + failed + ". Re-pair failed peers using Create Device Invite -> Accept Invite."
+                                        } else if (pending > 0) {
+                                            root.rotationHasWarning = false
+                                            root.rotationNotice = "Epoch " + obj.epoch + ": pushed to " + pushed + " peer(s); " + pending + " offline peer(s) queued for automatic catch-up on Reconcile (or re-pair via Create Device Invite -> Accept Invite)."
+                                        } else {
+                                            root.rotationHasWarning = false
+                                            root.rotationNotice = "Epoch " + obj.epoch + ": encrypted key update pushed to " + pushed + " active peer(s)."
+                                        }
+                                    })
+                                }
+                            }
+                        }
                     }
                 }
             }
 
-            Text {
-                id: note
+            Rectangle {
                 width: parent.width
-                text: root.lastNote
-                color: "#f4f7f5"
-                wrapMode: Text.WordWrap
-                textFormat: Text.PlainText
+                height: backupCard.height + 28
+                radius: 8
+                color: "#1b2420"
+                Column {
+                    id: backupCard
+                    x: 14
+                    y: 14
+                    width: parent.width - 28
+                    spacing: 8
+                    Text {
+                        text: "Encrypted Backup & Restore"
+                        color: "#f4f7f5"
+                        font.pixelSize: 16
+                        font.bold: true
+                        textFormat: Text.PlainText
+                    }
+                    Row {
+                        spacing: 8
+                        Rectangle {
+                            width: labelBackup.implicitWidth + 22
+                            height: 34
+                            radius: 6
+                            color: backupArea.pressed ? "#1f6f4a" : "#2f9e6b"
+                            opacity: root.busy || root.lockBusy || !root.unlocked ? 0.45 : 1
+                            Text {
+                                id: labelBackup
+                                anchors.centerIn: parent
+                                text: "Create Encrypted Backup"
+                                color: "#f4f7f5"
+                                textFormat: Text.PlainText
+                            }
+                            MouseArea {
+                                id: backupArea
+                                anchors.fill: parent
+                                enabled: !root.busy && !root.lockBusy && root.unlocked
+                                onClicked: root.actAuthed("createBackup", [], 120000, function (obj) {
+                                    cidInput.text = String(obj.manifest_cid || "")
+                                    wrapCidInput.text = String(obj.recovery_wrap_cid || "")
+                                    root.latestBackupManifestCid = cidInput.text
+                                    root.latestBackupWrapCid = wrapCidInput.text
+                                    root.lastNote = "Backup stored. files " + obj.files_count
+                                            + ", uploaded " + obj.chunks_uploaded
+                                            + ", reused " + obj.chunks_reused
+                                            + ", epoch " + obj.epoch
+                                })
+                            }
+                        }
+                        Rectangle {
+                            width: copyCidsLabel.implicitWidth + 22
+                            height: 34
+                            radius: 6
+                            visible: root.latestBackupManifestCid.length > 0
+                            color: copyCidsArea.pressed ? "#1f6f4a" : "#244235"
+                            Text {
+                                id: copyCidsLabel
+                                anchors.centerIn: parent
+                                text: "Copy Latest Backup CIDs"
+                                color: "#f4f7f5"
+                                textFormat: Text.PlainText
+                            }
+                            MouseArea {
+                                id: copyCidsArea
+                                anchors.fill: parent
+                                onClicked: {
+                                    root.copyText("manifest_cid " + root.latestBackupManifestCid
+                                            + "\nrecovery_wrap_cid " + root.latestBackupWrapCid)
+                                    root.lastNote = "Backup CIDs copied"
+                                }
+                            }
+                        }
+                    }
+                    Text {
+                        width: parent.width
+                        visible: root.latestBackupManifestCid.length > 0
+                        text: "Latest Manifest CID: " + root.latestBackupManifestCid
+                        color: "#d5e2da"
+                        wrapMode: Text.WrapAnywhere
+                        textFormat: Text.PlainText
+                    }
+                    Text {
+                        width: parent.width
+                        visible: root.latestBackupWrapCid.length > 0
+                        text: "Latest Recovery Wrap CID: " + root.latestBackupWrapCid
+                        color: "#d5e2da"
+                        wrapMode: Text.WrapAnywhere
+                        textFormat: Text.PlainText
+                    }
+
+                    Rectangle {
+                        width: parent.width
+                        height: restoreToggle.implicitHeight + 10
+                        color: "transparent"
+                        Text {
+                            id: restoreToggle
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: (root.showRestore ? "− " : "+ ") + "Restore from Backup"
+                            color: "#f4f7f5"
+                            font.pixelSize: 14
+                            font.bold: true
+                            textFormat: Text.PlainText
+                        }
+                        MouseArea {
+                            anchors.fill: parent
+                            onClicked: {
+                                if (root.showRestore) {
+                                    root.confirmWipeArmed = false
+                                    phraseInput.text = ""
+                                }
+                                root.showRestore = !root.showRestore
+                            }
+                        }
+                    }
+                    Column {
+                        visible: root.showRestore
+                        width: parent.width
+                        spacing: 8
+                        Text {
+                            width: parent.width
+                            text: "Restoring replaces the local vault on this device with the selected encrypted backup."
+                            color: "#e0b15a"
+                            wrapMode: Text.WordWrap
+                            textFormat: Text.PlainText
+                        }
+                        Text {
+                            width: parent.width
+                            text: "Manifest CID"
+                            color: "#b7c4bc"
+                            textFormat: Text.PlainText
+                        }
+                        Rectangle {
+                            width: parent.width
+                            height: 32
+                            radius: 4
+                            color: "#0e1411"
+                            border.color: "#3d4a44"
+                            TextInput {
+                                id: cidInput
+                                anchors.fill: parent
+                                anchors.margins: 6
+                                color: "#f4f7f5"
+                                clip: true
+                                selectByMouse: true
+                                font.pixelSize: 13
+                            }
+                        }
+                        Text {
+                            width: parent.width
+                            text: "Recovery Wrap CIDs (comma separated)"
+                            color: "#b7c4bc"
+                            wrapMode: Text.WordWrap
+                            textFormat: Text.PlainText
+                        }
+                        Rectangle {
+                            width: parent.width
+                            height: 32
+                            radius: 4
+                            color: "#0e1411"
+                            border.color: "#3d4a44"
+                            TextInput {
+                                id: wrapCidInput
+                                anchors.fill: parent
+                                anchors.margins: 6
+                                color: "#f4f7f5"
+                                clip: true
+                                selectByMouse: true
+                                font.pixelSize: 13
+                            }
+                        }
+                        Text {
+                            width: parent.width
+                            text: "24-word recovery phrase"
+                            color: "#b7c4bc"
+                            wrapMode: Text.WordWrap
+                            textFormat: Text.PlainText
+                        }
+                        Rectangle {
+                            width: parent.width
+                            height: 64
+                            radius: 4
+                            color: "#0e1411"
+                            border.color: "#3d4a44"
+                            TextInput {
+                                id: phraseInput
+                                anchors.fill: parent
+                                anchors.margins: 6
+                                color: "#f4f7f5"
+                                echoMode: TextInput.Password
+                                wrapMode: TextInput.WordWrap
+                                clip: true
+                                selectByMouse: true
+                                font.pixelSize: 13
+                            }
+                        }
+                        Rectangle {
+                            width: labelRestore.implicitWidth + 22
+                            height: 34
+                            radius: 6
+                            color: restoreArea.pressed ? "#7a3b34" : "#a4503f"
+                            opacity: root.busy || root.lockBusy || !root.unlocked ? 0.45 : 1
+                            Text {
+                                id: labelRestore
+                                anchors.centerIn: parent
+                                text: root.confirmWipeArmed ? "Click again to replace local vault" : "Restore from Backup"
+                                color: "#f4f7f5"
+                                textFormat: Text.PlainText
+                            }
+                            MouseArea {
+                                id: restoreArea
+                                anchors.fill: parent
+                                enabled: !root.busy && !root.lockBusy && root.unlocked
+                                onClicked: {
+                                    if (!root.confirmWipeArmed) {
+                                        root.confirmWipeArmed = true
+                                        root.lastNote = "Click again to replace this device's local vault with the encrypted backup"
+                                        return
+                                    }
+                                    root.confirmWipeArmed = false
+                                    var phrase = phraseInput.text
+                                    phraseInput.text = ""
+                                    root.actAuthed("wipeAndRestoreTest", [cidInput.text, wrapCidInput.text, phrase], 180000, function (obj) {
+                                        root.lastNote = "Restore finished. epoch " + obj.epoch
+                                                + ", database bytes " + obj.db_size
+                                                + ", files " + obj.files_restored
+                                    })
+                                }
+                            }
+                        }
+                    }
+                }
             }
+        }
+    }
+
+    Rectangle {
+        id: statusBar
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        height: Math.max(40, note.implicitHeight + 18)
+        color: "#17201c"
+        border.color: "#2a3630"
+        border.width: 1
+        Text {
+            id: note
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.leftMargin: 16
+            anchors.rightMargin: 16
+            text: root.lastNote
+            color: "#f4f7f5"
+            wrapMode: Text.WordWrap
+            maximumLineCount: 3
+            elide: Text.ElideRight
+            textFormat: Text.PlainText
         }
     }
 
