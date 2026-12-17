@@ -79,6 +79,38 @@ orchestrator and reviewer.
       - Basecamp `kindesk_core`, stateless `kindesk_ui_backend`, `kindesk_ui/Main.qml`, 3-target `flake.nix` (`x86_64-linux`, `aarch64-linux`, `aarch64-darwin`), and `install-linux.sh` in `logos/basecamp/`.
       - PHI-free `logos` status block in `backend/routers/system.py` + `SettingsModal.tsx`, deterministic `COALESCE(sync_uid, id)` tie-breakers in `backend/agent.py`, `tests/test_logos_phase4.py` (**473 passed, 0 skipped**), and live two-engine `scripts/run_phase4_gate_suite.py` (5/5 PASS).
       - **Gate verdict ([`phase4-gate-review.md`](phase4-gate-review.md)):** 8/10 PASS, 2 HOLD (Gate #5 Basecamp/Logos stability, Gate #9 DICOM WL/WW latency + Print Brief PDF gap) → **HOLD Phase 5 QML; ship Logos-native KinDesk with the Browser UI**.
+- [x] **Phase 4.5 / Basecamp v0.3.0 (Live Delivery/Storage, `KDK1` Epoch Distribution, Module Backend & Console Polish)** (all commits reviewed and `APPROVE`d by Claude Opus 5.5):
+      - **`0df1b2f` (Live Transport, Storage, `KDK1` v2 & External `host-paths.txt`):**
+        - Wired live Logos Delivery (`delivery_module` v0.4.2) and Logos Storage (`storage_module` v3.1.1) inside `logos/basecamp/kindesk_core/` behind `CallbackMessagingTransport` and `CallbackStorageAdapter`, keeping automatic offline fallback (`shared_dir_fallback` / `local_only`) and exposing live availability & fallback counters in `syncStatusJson()`.
+        - Implemented dual-CID Storage locators (`kdc1_<64hex>[@<remote_cid>]`) with fail-closed `kdc1_<sha256>` verification inside encrypted `KDL1` envelopes, automatic remote promotion when Storage comes back online, and generation-scoped bounded/cancellable async SDK RPCs outside `Host::mu`.
+        - Implemented authority-signed over-the-wire encrypted epoch rotation (`KDK1` v2, bound to household topic and derived from the 24-word recovery phrase without ever persisting the root key), embedding the sealed recovery wrap so adopting peers can immediately create next-epoch backups, and offloading >140 KiB large-roster `KDP2` payloads to Storage.
+        - Moved `host-paths.txt` lookup to the user config directory (`~/.config/kindesk/host-paths.txt` on Linux, `~/Library/Application Support/KinDesk/host-paths.txt` on macOS, `0600` in `0700` dir) so `lgx_install.py` leaves installed `.lgx` `manifest.json` files byte-for-byte unmodified. Updated portable `logos/basecamp/flake.lock`.
+      - **`fab4f35` (Basecamp 0.4 `"backend": "module"` Migration, `R3-m1` Guard & SPA Polish):**
+        - Migrated `kindesk_ui` to Basecamp 0.4's `"backend": "module"` + QtRO `.rep` bridge (`logos.module("kindesk_ui")`), removing the standalone `kindesk_ui_backend` package and eliminating `DEPRECATED: logos.callModuleAsync` warnings. Stateless `KindeskUiBackend` uses mutex-guarded `RelayState` and `LogosShutdown::Asynchronous`.
+        - Updated `logos/basecamp/{flake.nix,install.sh,lgx_install.py,README.md}` and `.github/workflows/basecamp-packages.yml` for the 2-package v0.3.0 layout (`kindesk_core` + `kindesk_ui`), with automatic safe removal of legacy standalone `modules/kindesk_ui_backend` on upgrade.
+        - Added `StorageAdapter::isRemotelyFetchableLocator` + shared overflow-safe `keyUpdateFrameWireBytes` so >140 KiB `KDK1` offloads fail closed under `peers_failed` when Storage is local-only (`R3-m1`).
+        - Disambiguated same-first-word member chips in `frontend/src/components/Header.tsx` (Unicode astral-plane safe) and rebuilt `frontend/dist`. Updated `docs/logos/phase4-gate-review.md` with Apple Silicon Gate #9 numbers (PDF p95 `2.84 ms`, DICOM p95 `3.20 ms`).
+      - **`4f8863a` (User-Facing Basecamp Console UI):**
+        - Replaced internal `Phase 0` / `Phase 1` / `Phase 3 / 4` headings and raw debug flags in `logos/basecamp/kindesk_ui/src/qml/Main.qml` with **Household Vault**, **Local App**, **Sync & Devices**, and **Encrypted Backup & Restore**, contextual vault actions + Enter-to-unlock, collapsible Pair / Rotate / Restore sections that clear secret fields on collapse, and a pinned bottom status bar. Updated `logos/basecamp/README.md` and `tests/test_logos_phase4.py`.
+      - **Verified baseline:** **477 pytest** passed, **52/52 ASan+UBSan `-Werror` ctests** passed, frontend `tsc -b && vite build` clean, and CI workflow run `49755155685` green across `x86_64-linux`, `aarch64-linux`, and `aarch64-darwin`.
+
+## Confirmed Architectural Decisions (2026-12-16)
+
+- **Single canonical React SPA (no full QML medical UI):** Confirmed **HOLD** on Phase 5 QML rewrite. Keeping one React SPA (`frontend/src`) avoids maintaining two clinical UIs across standalone/LAN/mobile and Basecamp; `kindesk_ui` stays a compact vault, backup, pairing, and sync console with one-click **Unlock & Open** browser handoff.
+- **Direct `delivery_module` + KinDesk `SyncEngine` (not `loam_core`):** Wired official Basecamp `delivery_module` directly behind `CallbackMessagingTransport` rather than replacing our sync layer with `loam_core`, preserving epoch key isolation, authority-signed `KDK1` rotation, frozen revocation digests, hard-delete purge suppression, and 150 KiB frame offload.
+
+## Current Handoff / Pending Next Steps
+
+1. **Live 2-node validation (Omarchy Linux `x86_64` + Apple Silicon MacBook `aarch64-darwin`):**
+   - Branch `logos/integration` is pushed through `4f8863a` (CI artifacts built in run `49755155685`); **tag `kindesk-basecamp-v0.3.0` is intentionally held** until 2-node live testing passes.
+   - **Top diagnostic to check:** On an initial MacBook launch (`fab4f35`), `logos_storage` came up `online`, while `delivery` reported `offline` (`transport shared_dir_fallback`). Verify whether `delivery_module` is installed/running in Basecamp 0.4.2 on both nodes or if there is a live module-name/readiness mismatch.
+   - **Local Linux Nix 2.18.1 note:** Nix 2.18.1 rejects portable relative `path:../kindesk_core` in `logos/basecamp/flake.lock` (CI Nix 2.24+ accepts it). For local Linux `.lgx` builds without dirtying `flake.lock`, copy `logos/basecamp/` to a throwaway `/tmp` dir, remove `flake.lock`, substitute the absolute path to `logos/kindesk_core`, run `nix build`, and delete the `/tmp` copy.
+2. **Release tagging (after 2-node validation passes):** Push fixes (if any), then create and push annotated tag `kindesk-basecamp-v0.3.0` to publish the 3-platform GitHub prerelease + `SHA256SUMS`.
+3. **Deferred optional backlog (non-blocking):**
+   - Short negative cache on repeatedly unfetchable offloaded `KDK1` frames (Opus Rev-3 minor `R3-m2`).
+   - Optional local-only PWA manifest (`display: standalone`, zero external assets) for frameless browser window launch.
+   - Optional periodic background sync/drain timer if manual **Sync Now** feels tedious in live use.
+   - Eventual `logos/integration` → `main` merge once v0.3.0 is field-validated.
 
 ## Open decisions (owner)
 
