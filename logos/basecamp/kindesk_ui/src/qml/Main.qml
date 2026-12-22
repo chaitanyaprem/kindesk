@@ -62,7 +62,6 @@ Item {
     property string autoSyncOutcome: "locked"
     property int lastSyncAgeMs: -1
     property int lastCatchupAgeMs: -1
-    property int autoSyncAppliedTotal: 0
 
     property string rotationNotice: ""
     property bool rotationHasWarning: false
@@ -198,7 +197,6 @@ Item {
         root.autoSyncOutcome = obj.auto_sync_last_outcome ? String(obj.auto_sync_last_outcome) : "locked"
         root.lastSyncAgeMs = obj.last_sync_age_ms === undefined ? -1 : Number(obj.last_sync_age_ms)
         root.lastCatchupAgeMs = obj.last_catchup_age_ms === undefined ? -1 : Number(obj.last_catchup_age_ms)
-        root.autoSyncAppliedTotal = obj.auto_sync_applied_total === undefined ? 0 : (Number(obj.auto_sync_applied_total) || 0)
     }
 
     // Compact, human-friendly age for the auto-sync status line.

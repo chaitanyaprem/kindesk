@@ -1085,6 +1085,7 @@ struct KinDeskCoreImpl::Host {
                 return;
             }
             std::vector<std::string> names;
+            long peers = 0;
             for (const kindesk::JsonValue& item : bearers->items) {
                 if (item.type != kindesk::JsonValue::Type::Object) {
                     continue;
@@ -1095,9 +1096,23 @@ struct KinDeskCoreImpl::Host {
                     ready->boolean && name != nullptr &&
                     name->type == kindesk::JsonValue::Type::String && !name->text.empty()) {
                     names.push_back(name->text);
+                    const kindesk::JsonValue* count = kindesk::findMember(item, "peers");
+                    if (count != nullptr && count->type == kindesk::JsonValue::Type::Number) {
+                        const long n = std::strtol(count->text.c_str(), nullptr, 10);
+                        if (n > 0 && n < 100000) {
+                            peers += n;
+                        }
+                    }
                 }
             }
             loam_bearer_names = std::move(names);
+            // A peer (re)appeared, e.g. a laptop woke up or rejoined the Wi-Fi.
+            // Frames sent while it was away are lost on store-less bearers like
+            // lan, so ask the auto-sync worker for a catch-up.
+            if (peers > loam_peer_total) {
+                loam_peer_rose.store(true, std::memory_order_release);
+            }
+            loam_peer_total = peers;
         } catch (...) {
         }
     }
@@ -1305,6 +1320,10 @@ struct KinDeskCoreImpl::Host {
     // probes `loam_core` immediately instead of waiting out its backoff. Shared
     // for the same foreign-thread reason as `loam_connected_flag`.
     std::shared_ptr<std::atomic<bool>> loam_probe_due;
+    // Ready loam bearers' total peer count (guarded by `probe_mu_`), and a flag
+    // set when it rises; the auto-sync worker consumes the flag and catches up.
+    long loam_peer_total = 0;
+    std::atomic<bool> loam_peer_rose{false};
     kindesk::DeliveryTransportMode transport_mode = kindesk::DeliveryTransportMode::Auto;
 
     std::mutex sdk_sub_mu_;
@@ -1727,7 +1746,14 @@ bool KinDeskCoreImpl::ensureConfiguredLocked(std::string& error) {
     // the UI drives, so a headless node re-evaluates its bearer too.
     host_->auto_sync = std::make_shared<kindesk::AutoSyncWorker>(
         kindesk::AutoSyncHooks{
-            [this]() { host_->refreshAvailabilityUnlocked(this, false); },
+            [this]() {
+                host_->refreshAvailabilityUnlocked(this, false);
+                // Runs on the worker thread, outside the worker's mutex.
+                if (host_->loam_peer_rose.exchange(false, std::memory_order_acq_rel) &&
+                    host_->auto_sync) {
+                    host_->auto_sync->requestCatchup();
+                }
+            },
             [this](kindesk::SyncStats& stats, bool& transport_online,
                    std::string& hook_error) {
                 return host_->controller->autoSyncTick(stats, transport_online, hook_error);
@@ -1989,8 +2015,6 @@ std::string KinDeskCoreImpl::syncStatusJson(const std::string& request) {
     document += std::to_string(last_sync_age_ms);
     document += ",\"last_catchup_age_ms\":";
     document += std::to_string(last_catchup_age_ms);
-    document += ",\"auto_sync_applied_total\":";
-    document += std::to_string(auto_sync.applied_total);
     document += "}";
     return wrapOk(document);
 }

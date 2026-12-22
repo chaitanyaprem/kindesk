@@ -129,6 +129,7 @@ struct FakeTickState {
     std::atomic<std::uint64_t> now_ms{1000};
     std::atomic<int> tick_calls{0};
     std::atomic<int> catchup_calls{0};
+    std::atomic<int> catchup_outcome{static_cast<int>(kindesk::AutoSyncOutcome::Ran)};
 };
 
 std::unique_ptr<kindesk::AutoSyncWorker> makeFakeWorker(FakeTickState& state,
@@ -143,7 +144,8 @@ std::unique_ptr<kindesk::AutoSyncWorker> makeFakeWorker(FakeTickState& state,
     };
     hooks.catchup = [&state](std::string&) {
         state.catchup_calls.fetch_add(1, std::memory_order_relaxed);
-        return kindesk::AutoSyncOutcome::Ran;
+        return static_cast<kindesk::AutoSyncOutcome>(
+            state.catchup_outcome.load(std::memory_order_relaxed));
     };
     return std::make_unique<kindesk::AutoSyncWorker>(std::move(hooks), std::move(cfg));
 }
@@ -351,6 +353,67 @@ void test_auto_sync_worker_catchup_triggers() {
             CHECK(waitUntil([&] { return state.tick_calls.load() >= i; }, 2000));
         }
         CHECK(state.catchup_calls.load() == 0);
+        worker->stop();
+    }
+
+    // (f) requestCatchup() (a peer reappeared) runs one catch-up, gap permitting.
+    {
+        FakeTickState state;
+        state.outcome.store(static_cast<int>(kindesk::AutoSyncOutcome::Ran));
+        state.online.store(true);
+        kindesk::AutoSyncConfig cfg;
+        cfg.tick_interval_ms = 3600000;
+        cfg.catchup_interval_ms = 1000000;
+        cfg.min_catchup_gap_ms = 1000;
+        cfg.now_ms = [&state] { return state.now_ms.load(std::memory_order_relaxed); };
+        auto worker = makeFakeWorker(state, cfg);
+        worker->start();
+        worker->wake();
+        CHECK(waitUntil([&] { return state.catchup_calls.load() >= 1; }, 2000));
+
+        // Inside the gap: stays pending, no catch-up yet.
+        worker->requestCatchup();
+        CHECK(waitUntil([&] { return state.tick_calls.load() >= 2; }, 2000));
+        CHECK(state.catchup_calls.load() == 1);
+
+        // Past the gap, the pending request runs on the next tick.
+        state.now_ms.fetch_add(2000, std::memory_order_relaxed);
+        worker->wake();
+        CHECK(waitUntil([&] { return state.catchup_calls.load() >= 2; }, 2000));
+        CHECK(state.catchup_calls.load() == 2);
+        worker->stop();
+    }
+
+    // (g) A failed catch-up stays pending and is retried after the gap.
+    {
+        FakeTickState state;
+        state.outcome.store(static_cast<int>(kindesk::AutoSyncOutcome::Ran));
+        state.online.store(true);
+        state.catchup_outcome.store(static_cast<int>(kindesk::AutoSyncOutcome::Error));
+        kindesk::AutoSyncConfig cfg;
+        cfg.tick_interval_ms = 3600000;
+        cfg.catchup_interval_ms = 1000000;
+        cfg.min_catchup_gap_ms = 1000;
+        cfg.now_ms = [&state] { return state.now_ms.load(std::memory_order_relaxed); };
+        auto worker = makeFakeWorker(state, cfg);
+        worker->start();
+        worker->wake();
+        CHECK(waitUntil([&] { return state.catchup_calls.load() >= 1; }, 2000));
+
+        // Same instant: the gap blocks a retry.
+        worker->wake();
+        CHECK(waitUntil([&] { return state.tick_calls.load() >= 2; }, 2000));
+        CHECK(state.catchup_calls.load() == 1);
+
+        // After the gap: retried (and now succeeds), then no longer pending.
+        state.catchup_outcome.store(static_cast<int>(kindesk::AutoSyncOutcome::Ran));
+        state.now_ms.fetch_add(2000, std::memory_order_relaxed);
+        worker->wake();
+        CHECK(waitUntil([&] { return state.catchup_calls.load() >= 2; }, 2000));
+        state.now_ms.fetch_add(2000, std::memory_order_relaxed);
+        worker->wake();
+        CHECK(waitUntil([&] { return state.tick_calls.load() >= 4; }, 2000));
+        CHECK(state.catchup_calls.load() == 2);
         worker->stop();
     }
 }

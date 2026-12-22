@@ -69,6 +69,15 @@ void AutoSyncWorker::wake() {
     cv_.notify_all();
 }
 
+void AutoSyncWorker::requestCatchup() {
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        catchup_pending_ = true;
+        wake_requested_ = true;
+    }
+    cv_.notify_all();
+}
+
 AutoSyncSnapshot AutoSyncWorker::snapshot() const {
     std::lock_guard<std::mutex> lock(mu_);
     AutoSyncSnapshot out;
