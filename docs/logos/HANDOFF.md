@@ -101,16 +101,24 @@ orchestrator and reviewer.
 
 ## Current Handoff / Pending Next Steps
 
-1. **Live 2-node validation (Omarchy Linux `x86_64` + Apple Silicon MacBook `aarch64-darwin`):**
-   - Branch `logos/integration` is pushed through `4f8863a` (CI artifacts built in run `49755155685`); **tag `kindesk-basecamp-v0.3.0` is intentionally held** until 2-node live testing passes.
-   - **Top diagnostic to check:** On an initial MacBook launch (`fab4f35`), `logos_storage` came up `online`, while `delivery` reported `offline` (`transport shared_dir_fallback`). Verify whether `delivery_module` is installed/running in Basecamp 0.4.2 on both nodes or if there is a live module-name/readiness mismatch.
+1. **Live 2-node validation (`kindesk-basecamp-v0.3.0`) — COMPLETE (2026-12-22):**
+   - Validated end-to-end across **Omarchy Linux (`x86_64`, Basecamp 0.4.2)** and **Apple Silicon MacBook (`aarch64-darwin`, Basecamp 0.4.2)** on `4f8863a`, 100% synthetic data:
+     - Clean 2-package install (`kindesk_core 0.3.0` + `kindesk_ui 0.3.0`), legacy `modules/kindesk_ui_backend` absent, `host-paths.txt` (`0600`) outside hashed module dir, `0` `DEPRECATED: logos.callModuleAsync` warnings.
+     - Single-node smoke, demo family isolation (`Aarav & Priya` stayed local), and SPA header chip disambiguation (`Rohan V.` / `Rohan N.`).
+     - 2-node KDP2 pairing (`Epoch 1 · 2 active devices`) and bidirectional encrypted sync (`Rohan Verma`, `Rohan Nair` Omarchy → MacBook; `Meera Iyer` MacBook → Omarchy) via `shared_dir_fallback` (`delivery_module` had no active RLN membership on `logos.test`).
+     - Live `KDK1` v2 over-the-wire Epoch Rotation (**Epoch 1 → Epoch 2** pushed to 1 active peer); MacBook **auto-adopted Epoch 2 with no new invite**, decrypted Epoch-2 member **Kabir Rao**, and immediately created an Epoch-2 encrypted backup on live **Logos Storage** (`0 local fallback`).
+     - **Cross-device encrypted restore over live Logos Storage P2P:** Omarchy downloaded MacBook's Epoch-2 manifest & DB chunks over Logos Storage (`11 up / 3 down / 0 local fallback`), verified `kdc1_` SHA-256 digests, and atomically restored MacBook's 4-member Epoch-2 vault (`Rohan Verma`, `Rohan Nair`, `Meera Iyer`, `Kabir Rao`).
+   - **Tag `kindesk-basecamp-v0.3.0`** published as the verified crypto/sync/Storage baseline.
    - **Local Linux Nix 2.18.1 note:** Nix 2.18.1 rejects portable relative `path:../kindesk_core` in `logos/basecamp/flake.lock` (CI Nix 2.24+ accepts it). For local Linux `.lgx` builds without dirtying `flake.lock`, copy `logos/basecamp/` to a throwaway `/tmp` dir, remove `flake.lock`, substitute the absolute path to `logos/kindesk_core`, run `nix build`, and delete the `/tmp` copy.
-2. **Release tagging (after 2-node validation passes):** Push fixes (if any), then create and push annotated tag `kindesk-basecamp-v0.3.0` to publish the 3-platform GitHub prerelease + `SHA256SUMS`.
-3. **Deferred optional backlog (non-blocking):**
+2. **Next Milestone — v0.4.0 (`loam` Upstream Contributions + Zero-Friction Family UX):**
+   - Full execution plan ready for `pi` / `omp` (`openrouter/deepseek/deepseek-v4.1-flash-1214`) in [`v0.4-loam-ux-plan.md`](v0.4-loam-ux-plan.md).
+   - **Track 1 (Upstream `vpavlin/loam-sync`):** contribute optional medical-privacy layers (purged-ID anti-resurrection, epoch-scoped frozen-digest revocation, signed RBSR anti-replay/rate-limiting, `KDK1` epoch rotation).
+   - **Track 2 (Upstream `vpavlin/loam-basecamp` / `loam_core`):** LAN/mDNS bearer fallback when RLN is offline, Basecamp 0.4.2 ABI verification, and 1-step QR/short-code pairing rendezvous.
+   - **Track 3 (KinDesk v0.4.0 UX):** wire `loam_core` as preferred optional transport (`loam_core` → `delivery_module` → `shared_dir_fallback`), event-driven auto-sync on write + incoming drain (no manual **Sync Now**), 1-step QR/LAN pairing, synced latest-backup pointer (no CID copy/paste), and friendly Logos Storage P2P restore retry/progress.
+3. **Deferred optional backlog:**
    - Short negative cache on repeatedly unfetchable offloaded `KDK1` frames (Opus Rev-3 minor `R3-m2`).
    - Optional local-only PWA manifest (`display: standalone`, zero external assets) for frameless browser window launch.
-   - Optional periodic background sync/drain timer if manual **Sync Now** feels tedious in live use.
-   - Eventual `logos/integration` → `main` merge once v0.3.0 is field-validated.
+   - Eventual `logos/integration` → `main` merge once v0.4.0 UX is field-validated.
 
 ## Open decisions (owner)
 
