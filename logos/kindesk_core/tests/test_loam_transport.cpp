@@ -212,6 +212,18 @@ void test_probe_backoff_schedule() {
     backoff.success(195000);
     CHECK(!backoff.due(199999));
     CHECK(backoff.due(200000));
+
+    // A custom cap bounds the doubling schedule. The loam_core probe uses a
+    // 15 s cap so a module that came back is noticed quickly.
+    kindesk::ProbeBackoff capped(15000);
+    CHECK(capped.due(0));
+    capped.failure(0);      // +5s, interval -> 10s
+    capped.failure(5000);   // +10s, interval -> 15s (cap)
+    CHECK(!capped.due(14999));
+    CHECK(capped.due(15000));
+    capped.failure(15000);  // +15s, stays at the cap
+    CHECK(!capped.due(29999));
+    CHECK(capped.due(30000));
 }
 
 // ------------------------------------------------ 4. chooseActiveBearer ---

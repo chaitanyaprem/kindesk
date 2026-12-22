@@ -84,6 +84,11 @@ public:
         (void)error_out;
         return 0;
     }
+    /// True when this transport currently has an online path a caller may
+    /// publish on. Callback-only transports inherit `true`; the shared-dir
+    /// spool overrides it with its online switch and the live Delivery bridge
+    /// with its availability probe.
+    virtual bool isOnline() const { return true; }
 };
 
 /// One published wire message, kept verbatim for egress audits.

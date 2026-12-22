@@ -26,6 +26,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "auto_sync.hpp"
 #include "crypto.hpp"
 #include "engine_supervisor.hpp"
 #include "household_controller.hpp"
@@ -61,6 +62,27 @@ std::uint16_t enginePort() {
     return (value >= 1024 && value <= 65535) ? static_cast<std::uint16_t>(value) : kPort;
 }
 constexpr std::uint32_t kMinRestoreEpoch = 1;
+
+/// `loam_core` comes back after a restart; a 15 s probe cap (instead of the
+/// default 60 s) bounds how long the host stays on the fallback bearer.
+constexpr std::uint64_t kLoamProbeMaxIntervalMs = 15000;
+
+/// Short PHI-free name for an `AutoSyncOutcome`, as emitted in the sync status.
+const char* autoSyncOutcomeName(kindesk::AutoSyncOutcome outcome) {
+    switch (outcome) {
+    case kindesk::AutoSyncOutcome::Ran:
+        return "ran";
+    case kindesk::AutoSyncOutcome::Locked:
+        return "locked";
+    case kindesk::AutoSyncOutcome::NotJoined:
+        return "not_joined";
+    case kindesk::AutoSyncOutcome::Unavailable:
+        return "unavailable";
+    case kindesk::AutoSyncOutcome::Error:
+        return "error";
+    }
+    return "error";
+}
 
 struct WipeString {
     std::string& value;
@@ -780,6 +802,16 @@ std::uint64_t steadyNowMs() {
 
 struct KinDeskCoreImpl::Host {
     ~Host() {
+        // The worker must be joined before the controller or the delivery
+        // bridge is destroyed: its hooks reach both. Stop it first, then drop
+        // the bridge's wake-up hint so no late SDK delivery can touch it.
+        if (auto_sync) {
+            auto_sync->stop();
+            auto_sync.reset();
+        }
+        if (delivery_bridge) {
+            delivery_bridge->setIncomingNotifier(nullptr);
+        }
         if (storage_waiters) {
             storage_waiters->cancelAllUnconditional();
         }
@@ -936,6 +968,7 @@ struct KinDeskCoreImpl::Host {
         }
         std::shared_ptr<std::atomic<std::uint64_t>> dropped = loam_rx_dropped;
         std::shared_ptr<std::atomic<bool>> connected_flag = loam_connected_flag;
+        std::shared_ptr<std::atomic<bool>> probe_due = loam_probe_due;
         {
             std::lock_guard<std::mutex> lock(sdk_sub_mu_);
             if (rearm && loam_events_armed) {
@@ -947,9 +980,16 @@ struct KinDeskCoreImpl::Host {
                 try {
                     auto bridge = delivery_bridge;
                     loam_received_sub = self->modules().loam_core.onReceived(
-                        [bridge, dropped](const std::string& topic,
-                                          const std::string& /*sender_id*/,
-                                          const std::string& payload_b64, int64_t /*ts*/) {
+                        [bridge, dropped, probe_due](const std::string& topic,
+                                                     const std::string& /*sender_id*/,
+                                                     const std::string& payload_b64,
+                                                     int64_t /*ts*/) {
+                            // The module is evidently back: probe it on the next
+                            // availability refresh instead of waiting out the
+                            // backoff.
+                            if (probe_due) {
+                                probe_due->store(true, std::memory_order_release);
+                            }
                             if (!bridge) {
                                 return;
                             }
@@ -972,7 +1012,12 @@ struct KinDeskCoreImpl::Host {
                             }
                         });
                     loam_status_sub = self->modules().loam_core.onStatusChanged(
-                        [bridge, connected_flag](const std::string& status) {
+                        [bridge, connected_flag, probe_due](const std::string& status) {
+                            // Any status change means loam is alive again; make
+                            // the next probe due immediately.
+                            if (probe_due) {
+                                probe_due->store(true, std::memory_order_release);
+                            }
                             // "Connected" is loam's Delivery bearer coming up: mark
                             // usable and re-join every topic so that bearer
                             // subscribes too. Anything else is left to the probe,
@@ -1101,8 +1146,13 @@ struct KinDeskCoreImpl::Host {
 
         if (self->isContextReady()) {
             // loam_core is probed on its own backoff schedule so an absent
-            // module stops spamming the log. A failed call means "absent".
-            if (force || loam_probe_backoff.due(now)) {
+            // module stops spamming the log. A failed call means "absent". A
+            // loam event marks the probe due immediately (module restarted).
+            bool loam_event_due = false;
+            if (loam_probe_due) {
+                loam_event_due = loam_probe_due->exchange(false, std::memory_order_acq_rel);
+            }
+            if (force || loam_event_due || loam_probe_backoff.due(now)) {
                 bool answered = false;
                 std::string status;
                 try {
@@ -1214,6 +1264,9 @@ struct KinDeskCoreImpl::Host {
     std::shared_ptr<kindesk::LogosStorageBridge> storage_bridge;
     std::shared_ptr<kindesk::LogosDeliveryTransportBridge> delivery_bridge;
     std::unique_ptr<kindesk::HouseholdController> controller;
+    /// Background auto-sync worker. Stopped (joined) before `controller` and
+    /// `delivery_bridge` are destroyed.
+    std::shared_ptr<kindesk::AutoSyncWorker> auto_sync;
     std::atomic<bool> configured{false};
     std::atomic<bool> controller_ready{false};
     std::atomic<bool> allow_init_storage{false};
@@ -1236,7 +1289,7 @@ struct KinDeskCoreImpl::Host {
     // Active transport bearer (loam_core preferred). `loam_probe_backoff`,
     // `delivery_probe_backoff`, `loam_bring_up_done` and `loam_bearer_names` are
     // guarded by `probe_mu_`; the rest are atomics.
-    kindesk::ProbeBackoff loam_probe_backoff;
+    kindesk::ProbeBackoff loam_probe_backoff{kLoamProbeMaxIntervalMs};
     kindesk::ProbeBackoff delivery_probe_backoff;
     bool loam_bring_up_done = false;
     std::vector<std::string> loam_bearer_names;
@@ -1248,6 +1301,10 @@ struct KinDeskCoreImpl::Host {
     // Shared with the loam status callback, which may run on a foreign thread
     // and must not reach back into a Host that might be being destroyed.
     std::shared_ptr<std::atomic<bool>> loam_connected_flag;
+    // Set by any loam event callback so the next `refreshAvailabilityUnlocked`
+    // probes `loam_core` immediately instead of waiting out its backoff. Shared
+    // for the same foreign-thread reason as `loam_connected_flag`.
+    std::shared_ptr<std::atomic<bool>> loam_probe_due;
     kindesk::DeliveryTransportMode transport_mode = kindesk::DeliveryTransportMode::Auto;
 
     std::mutex sdk_sub_mu_;
@@ -1391,6 +1448,7 @@ bool KinDeskCoreImpl::ensureConfiguredLocked(std::string& error) {
     host_->transport_mode = transport_mode;
     host_->loam_rx_dropped = std::make_shared<std::atomic<std::uint64_t>>(0);
     host_->loam_connected_flag = std::make_shared<std::atomic<bool>>(false);
+    host_->loam_probe_due = std::make_shared<std::atomic<bool>>(false);
 
     auto waiters = std::make_shared<StorageWaiterTable>();
     host_->storage_waiters = waiters;
@@ -1661,6 +1719,33 @@ bool KinDeskCoreImpl::ensureConfiguredLocked(std::string& error) {
         host_->delivery_bridge.get());
     host_->controller_ready.store(true, std::memory_order_release);
 
+    // Background auto-sync: a tick every 2 s plus a wake-up whenever an inbound
+    // frame is accepted, so day-to-day use never needs "Sync Now". The hooks
+    // never take `host_->mu`, so there is no lock-order inversion with the
+    // manual paths (which take `host_->mu` then the controller's `mu_`).
+    // `before_tick` reuses the same internally rate-limited availability probe
+    // the UI drives, so a headless node re-evaluates its bearer too.
+    host_->auto_sync = std::make_shared<kindesk::AutoSyncWorker>(
+        kindesk::AutoSyncHooks{
+            [this]() { host_->refreshAvailabilityUnlocked(this, false); },
+            [this](kindesk::SyncStats& stats, bool& transport_online,
+                   std::string& hook_error) {
+                return host_->controller->autoSyncTick(stats, transport_online, hook_error);
+            },
+            [this](std::string& hook_error) {
+                return host_->controller->autoSyncCatchup(hook_error);
+            }},
+        kindesk::AutoSyncConfig{});
+    {
+        std::weak_ptr<kindesk::AutoSyncWorker> weak = host_->auto_sync;
+        host_->delivery_bridge->setIncomingNotifier([weak]() {
+            if (auto worker = weak.lock()) {
+                worker->wake();
+            }
+        });
+    }
+    host_->auto_sync->start();
+
     // Optional modules may be absent or unloaded. The direct delivery receiver
     // is armed only when the probe settles on Delivery; loam_core is brought up
     // on the first probe that sees it answer.
@@ -1881,6 +1966,31 @@ std::string KinDeskCoreImpl::syncStatusJson(const std::string& request) {
     document += std::to_string(storage_status.uploads_ok);
     document += ",\"storage_downloads_ok\":";
     document += std::to_string(storage_status.downloads_ok);
+    // PHI-free auto-sync counters: the worker's outcome, how stale the last
+    // successful pass is, and the total it has applied. No payload or topic.
+    const kindesk::AutoSyncSnapshot auto_sync =
+        host_->auto_sync ? host_->auto_sync->snapshot() : kindesk::AutoSyncSnapshot{};
+    const std::uint64_t auto_sync_now_ms = steadyNowMs();
+    long long last_sync_age_ms = -1;
+    if (auto_sync.last_activity_ms != 0 && auto_sync_now_ms >= auto_sync.last_activity_ms) {
+        last_sync_age_ms =
+            static_cast<long long>(auto_sync_now_ms - auto_sync.last_activity_ms);
+    }
+    long long last_catchup_age_ms = -1;
+    if (auto_sync.last_catchup_ms != 0 && auto_sync_now_ms >= auto_sync.last_catchup_ms) {
+        last_catchup_age_ms =
+            static_cast<long long>(auto_sync_now_ms - auto_sync.last_catchup_ms);
+    }
+    document += ",\"auto_sync\":";
+    document += auto_sync.running ? "true" : "false";
+    document += ",\"auto_sync_last_outcome\":\"";
+    document += autoSyncOutcomeName(auto_sync.last_outcome);
+    document += "\",\"last_sync_age_ms\":";
+    document += std::to_string(last_sync_age_ms);
+    document += ",\"last_catchup_age_ms\":";
+    document += std::to_string(last_catchup_age_ms);
+    document += ",\"auto_sync_applied_total\":";
+    document += std::to_string(auto_sync.applied_total);
     document += "}";
     return wrapOk(document);
 }

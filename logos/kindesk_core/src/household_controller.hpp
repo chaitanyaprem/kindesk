@@ -49,6 +49,15 @@
 
 namespace kindesk {
 
+/// Result of one token-free background auto-sync entry point.
+///
+///  * `Ran`         — the work completed (at least the poll/pull pass).
+///  * `Locked`      — no live session (locked or idle-expired); nothing touched.
+///  * `NotJoined`   — unlocked but this device is not in a household yet.
+///  * `Unavailable` — no sync engine or transport is attached.
+///  * `Error`       — the work started but failed; see `error_out`.
+enum class AutoSyncOutcome { Ran, Locked, NotJoined, Unavailable, Error };
+
 struct HouseholdControllerConfig {
     /// Private 0700 directory holding `household_auth.json`,
     /// `keyring_state.kdl1` and `sync_store/`.
@@ -239,6 +248,23 @@ public:
 
     /// The live sync engine, or null when locked. For tests and host wiring.
     SyncEngine* syncEngineForTesting();
+
+    // ------------------------------------------ background auto-sync --------
+
+    /// Token-free background tick: polls inbound frames, pulls and broadcasts
+    /// local changes, then polls again — the host's manual `syncNow` pass, under
+    /// one lock. Takes `mu_`, but **never refreshes the idle timer**, so a host
+    /// polling on a timer can never keep an idle session (and its keys) alive.
+    ///
+    /// `transport_available_out` reports whether the transport currently has an
+    /// online path. Polled-frame counts are folded into `stats_out.received`.
+    AutoSyncOutcome autoSyncTick(SyncStats& stats_out, bool& transport_available_out,
+                                 std::string& error_out);
+
+    /// Token-free background catch-up: publishes one root `KDR1` range request
+    /// for frames missed while a peer slept. Same lock and idle gating as
+    /// `autoSyncTick`.
+    AutoSyncOutcome autoSyncCatchup(std::string& error_out);
 
     /// Fast, lock-free-of-`mu_` session checks for the host's cancellation path.
     /// All touch ONLY `token_mu_` and never do I/O or KDF work.
