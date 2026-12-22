@@ -18,6 +18,8 @@
 #include <iterator>
 #include <memory>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 #include <fcntl.h>
@@ -28,6 +30,7 @@
 #include <netinet/in.h>
 #include <unistd.h>
 
+#include "auto_sync.hpp"
 #include "crypto.hpp"
 #include "device_identity.hpp"
 #include "engine_supervisor.hpp"
@@ -1987,6 +1990,182 @@ void test_rotate_active_epoch_is_atomic_for_unknown_revokee() {
     CHECK(!device_a.trusted_peers.isCurrentlyActive(revoked_b));
 }
 
+// Spec A2, test 5: two real engines converge on a local edit with no manual
+// `syncNow`, driven only by one `AutoSyncWorker` per device over a shared-dir
+// transport. Gated with the other real-engine tests behind
+// KINDESK_ENABLE_E2E_TESTS.
+void test_auto_sync_workers_converge_without_manual_sync_e2e() {
+    const std::string python = resolveConfigured("KINDESK_PYTHON_BIN", KINDESK_PYTHON_BIN);
+    const std::string repo = resolveConfigured("KINDESK_REPO_ROOT", KINDESK_REPO_ROOT);
+    if (python.empty() || repo.empty()) {
+        reportFailure(__FILE__, __LINE__,
+                      "KINDESK_PYTHON_BIN / KINDESK_REPO_ROOT are unset; configure them with "
+                      "-DKINDESK_PYTHON_BIN=... -DKINDESK_REPO_ROOT=...");
+        return;
+    }
+
+    TempDir scratch("/tmp/kd-a2-e2e-sync-XXXXXX");
+    REQUIRE(!scratch.path().empty());
+    const std::string vault_a = scratch.path() + "/vault-a";
+    const std::string vault_b = scratch.path() + "/vault-b";
+    const std::string spool = scratch.path() + "/spool";
+    const std::string scripts_dir = scratch.path() + "/scripts";
+    ::mkdir(scripts_dir.c_str(), 0700);
+    const std::string helper = scripts_dir + "/sync_helper.py";
+    REQUIRE(writePrivateFile(helper, bytesOf(kSyncHelperScript)));
+
+    std::string error;
+    std::string output;
+    REQUIRE(runCommand(python, {"-c", "import backend"}, repo, &output, &error));
+
+    std::uint16_t port_a = 0;
+    std::uint16_t port_b = 0;
+    REQUIRE(pickFreeLoopbackPort(&port_a));
+    REQUIRE(pickFreeLoopbackPort(&port_b));
+    REQUIRE(port_a != port_b);
+
+    kindesk::EngineConfig config_a;
+    config_a.python_executable = python;
+    config_a.working_dir = repo;
+    config_a.data_dir = vault_a;
+    config_a.uds_path = vault_a + "/run/control.sock";
+    config_a.port = port_a;
+    config_a.auth_passphrase = kSyntheticPassphrase;
+    config_a.startup_timeout_ms = 60000;
+    config_a.shutdown_timeout_ms = 20000;
+
+    kindesk::EngineConfig config_b = config_a;
+    config_b.data_dir = vault_b;
+    config_b.uds_path = vault_b + "/run/control.sock";
+    config_b.port = port_b;
+
+    kindesk::EngineSupervisor supervisor_a(config_a);
+    kindesk::EngineSupervisor supervisor_b(config_b);
+    struct SupervisorGuard {
+        kindesk::EngineSupervisor& a;
+        kindesk::EngineSupervisor& b;
+        ~SupervisorGuard() {
+            a.stop();
+            b.stop();
+        }
+    } guard{supervisor_a, supervisor_b};
+
+    if (!supervisor_a.start(error) || !supervisor_b.start(error)) {
+        reportFailure(__FILE__, __LINE__, "engine failed to start: " + error);
+        return;
+    }
+
+    REQUIRE(runCommand(python, {helper, "seed", vault_a}, repo, &output, &error));
+
+    const std::string topic = syntheticTopicIdHex();
+    EpochKey epoch_one;
+    REQUIRE(makeEpochKey(1, epoch_one));
+
+    SyntheticDevice device_a;
+    SyntheticDevice device_b;
+    REQUIRE(DeviceIdentity::generate(device_a.identity, &error));
+    REQUIRE(DeviceIdentity::generate(device_b.identity, &error));
+    REQUIRE(device_a.trusted_peers.add(device_b.identity.publicPeer(), &error));
+    REQUIRE(device_b.trusted_peers.add(device_a.identity.publicPeer(), &error));
+    REQUIRE(device_a.keyring.addEpochKey(cloneEpochKey(epoch_one)));
+    REQUIRE(device_b.keyring.addEpochKey(cloneEpochKey(epoch_one)));
+    REQUIRE(device_a.store.open(scratch.path() + "/store-a", &error));
+    REQUIRE(device_b.store.open(scratch.path() + "/store-b", &error));
+
+    LocalDirStorageAdapter storage_a(scratch.path() + "/storage-a");
+    LocalDirStorageAdapter storage_b(scratch.path() + "/storage-b");
+    kindesk::SharedDirMessagingTransport transport_a(spool, "aaaa1111bbbb2222");
+    kindesk::SharedDirMessagingTransport transport_b(spool, "cccc3333dddd4444");
+
+    SyncEngine sync_a(&supervisor_a, device_a.identity, device_a.trusted_peers,
+                      device_a.keyring, 1, topic, device_a.store, storage_a, transport_a);
+    SyncEngine sync_b(&supervisor_b, device_b.identity, device_b.trusted_peers,
+                      device_b.keyring, 1, topic, device_b.store, storage_b, transport_b);
+
+    std::string genesis_response;
+    REQUIRE(supervisor_a.triggerSyncGenesis(genesis_response, error));
+
+    // The hook body is exactly the controller's `autoSyncTick` pass, minus the
+    // household auth the controller test already covers.
+    const auto make_hooks = [](SyncEngine& engine, MessagingTransport& transport) {
+        kindesk::AutoSyncHooks hooks;
+        hooks.tick = [&engine, &transport](SyncStats& stats, bool& online,
+                                           std::string& hook_error) {
+            online = transport.isOnline();
+            transport.pollIncoming(nullptr);
+            if (!engine.pullAndBroadcastLocalChanges(stats, hook_error)) {
+                return kindesk::AutoSyncOutcome::Error;
+            }
+            transport.pollIncoming(nullptr);
+            return kindesk::AutoSyncOutcome::Ran;
+        };
+        hooks.catchup = [&engine](std::string& hook_error) {
+            if (!engine.initiateCatchup(hook_error)) {
+                return kindesk::AutoSyncOutcome::Error;
+            }
+            return kindesk::AutoSyncOutcome::Ran;
+        };
+        return hooks;
+    };
+
+    kindesk::AutoSyncConfig cfg;
+    cfg.tick_interval_ms = 100;
+    cfg.catchup_interval_ms = 3000;
+    cfg.min_catchup_gap_ms = 500;
+    kindesk::AutoSyncWorker worker_a(make_hooks(sync_a, transport_a), cfg);
+    kindesk::AutoSyncWorker worker_b(make_hooks(sync_b, transport_b), cfg);
+    worker_a.start();
+    worker_b.start();
+
+    const auto read_state = [&](const std::string& vault, std::string& out) {
+        std::string cmd_error;
+        return runCommand(python, {helper, "state", vault}, repo, &out, &cmd_error);
+    };
+
+    // Genesis on A reaches B with nobody pressing a button.
+    std::string state_before;
+    bool genesis_converged = false;
+    for (int i = 0; i < 200 && !genesis_converged; ++i) {
+        std::string a;
+        std::string b;
+        if (read_state(vault_a, a) && read_state(vault_b, b) && !a.empty() && a == b) {
+            state_before = a;
+            genesis_converged = true;
+        } else {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+    }
+    CHECK(genesis_converged);
+    if (!genesis_converged) {
+        worker_a.stop();
+        worker_b.stop();
+        return;
+    }
+
+    // A local edit on A must show up on B within a few seconds.
+    REQUIRE(runCommand(python, {helper, "emit_a_offline", vault_a}, repo, &output, &error));
+    bool edited_converged = false;
+    for (int i = 0; i < 300 && !edited_converged; ++i) {
+        std::string a;
+        std::string b;
+        if (read_state(vault_a, a) && read_state(vault_b, b) && !a.empty() && a != state_before &&
+            a == b) {
+            edited_converged = true;
+        } else {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+    }
+    CHECK(edited_converged);
+
+    CHECK(worker_a.snapshot().running);
+    CHECK(worker_b.snapshot().running);
+    CHECK(worker_a.snapshot().ticks >= 1);
+    CHECK(worker_b.snapshot().ticks >= 1);
+
+    worker_a.stop();
+    worker_b.stop();
+}
+
 struct TestCase {
     const char* name;
     void (*fn)();
@@ -2013,6 +2192,8 @@ const TestCase kTests[] = {
      &test_apply_skipped_event_with_unrelated_deferred_orphan_does_not_store},
     {"test_rotate_active_epoch_is_atomic_for_unknown_revokee",
      &test_rotate_active_epoch_is_atomic_for_unknown_revokee},
+    {"test_auto_sync_workers_converge_without_manual_sync_e2e",
+     &test_auto_sync_workers_converge_without_manual_sync_e2e},
 };
 
 }  // namespace

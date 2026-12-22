@@ -28,6 +28,7 @@ logos_module(
         vendor/kindesk_core/sync_engine.cpp
         vendor/kindesk_core/logos_adapters.cpp
         vendor/kindesk_core/household_controller.cpp
+        vendor/kindesk_core/auto_sync.cpp
         vendor/kindesk_core/kindesk_core_module.cpp
     FIND_PACKAGES
         OpenSSL

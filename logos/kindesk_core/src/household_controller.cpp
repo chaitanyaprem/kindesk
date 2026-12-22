@@ -2232,6 +2232,68 @@ bool HouseholdController::setTransportOnline(const std::string& session_token, b
     return true;
 }
 
+AutoSyncOutcome HouseholdController::autoSyncTick(SyncStats& stats_out,
+                                                 bool& transport_available_out,
+                                                 std::string& error_out) {
+    transport_available_out = false;
+    error_out.clear();
+    std::lock_guard<std::mutex> guard(mu_);
+    // Background work must never count as user activity: an idle session is
+    // expired here (and its keys wiped) rather than refreshed, exactly as the
+    // host's manual polling path already does.
+    if (expireIfIdleLocked() || session_token_.empty()) {
+        return AutoSyncOutcome::Locked;
+    }
+    if (!joined_) {
+        return AutoSyncOutcome::NotJoined;
+    }
+    if (sync_engine_ == nullptr || transport_ == nullptr) {
+        return AutoSyncOutcome::Unavailable;
+    }
+
+    transport_available_out = transport_->isOnline();
+    std::string poll_error;
+    const std::size_t polled_before = transport_->pollIncoming(&poll_error);
+
+    SyncStats stats;
+    if (!sync_engine_->pullAndBroadcastLocalChanges(stats, error_out)) {
+        return AutoSyncOutcome::Error;
+    }
+    error_out.clear();
+    const std::size_t polled_after = transport_->pollIncoming(&poll_error);
+
+    stats_out.pulled += stats.pulled;
+    stats_out.broadcast += stats.broadcast;
+    // The engine folds every frame it *handled* into `stats.received`; the poll
+    // counts frames handed to the subscription. Folding both in keeps one
+    // observable "inbound work" total for the background pass.
+    stats_out.received += stats.received + polled_before + polled_after;
+    stats_out.applied += stats.applied;
+    stats_out.skipped += stats.skipped;
+    stats_out.rejected += stats.rejected;
+    stats_out.offloaded_blobs += stats.offloaded_blobs;
+    stats_out.compacted += stats.compacted;
+    return AutoSyncOutcome::Ran;
+}
+
+AutoSyncOutcome HouseholdController::autoSyncCatchup(std::string& error_out) {
+    error_out.clear();
+    std::lock_guard<std::mutex> guard(mu_);
+    if (expireIfIdleLocked() || session_token_.empty()) {
+        return AutoSyncOutcome::Locked;
+    }
+    if (!joined_) {
+        return AutoSyncOutcome::NotJoined;
+    }
+    if (sync_engine_ == nullptr || transport_ == nullptr) {
+        return AutoSyncOutcome::Unavailable;
+    }
+    if (!sync_engine_->initiateCatchup(error_out)) {
+        return AutoSyncOutcome::Error;
+    }
+    return AutoSyncOutcome::Ran;
+}
+
 SyncEngine* HouseholdController::syncEngineForTesting() {
     std::lock_guard<std::mutex> guard(mu_);
     expireIfIdleLocked();

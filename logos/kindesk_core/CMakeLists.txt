@@ -39,6 +39,7 @@ add_library(kindesk_core_lib STATIC
   src/backup_manager.cpp
   src/logos_adapters.cpp
   src/household_controller.cpp
+  src/auto_sync.cpp
   src/kindesk_core_module.cpp)
 target_include_directories(kindesk_core_lib PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(kindesk_core_lib PUBLIC Threads::Threads OpenSSL::Crypto)
@@ -169,7 +170,26 @@ if(KINDESK_ENABLE_E2E_TESTS)
                    test_apply_skipped_event_with_unrelated_deferred_orphan_does_not_store)
   set_tests_properties(test_apply_skipped_event_with_unrelated_deferred_orphan_does_not_store
                        PROPERTIES TIMEOUT 600)
+  add_test(NAME test_auto_sync_workers_converge_without_manual_sync_e2e
+           COMMAND test_sync_engine test_auto_sync_workers_converge_without_manual_sync_e2e)
+  set_tests_properties(test_auto_sync_workers_converge_without_manual_sync_e2e
+                       PROPERTIES TIMEOUT 600)
 endif()
+
+add_executable(test_auto_sync tests/test_auto_sync.cpp)
+target_link_libraries(test_auto_sync PRIVATE kindesk_core_lib kindesk_strict_warnings)
+
+set(KINDESK_AUTO_SYNC_TESTS
+  test_auto_sync_worker_ticks_wake_and_stop
+  test_auto_sync_worker_catchup_triggers
+  test_auto_sync_worker_hook_exceptions
+  test_controller_auto_sync_gating
+  test_bridge_incoming_notifier)
+
+foreach(test_name IN LISTS KINDESK_AUTO_SYNC_TESTS)
+  add_test(NAME ${test_name} COMMAND test_auto_sync ${test_name})
+  set_tests_properties(${test_name} PROPERTIES TIMEOUT 120)
+endforeach()
 
 add_executable(test_loam_transport tests/test_loam_transport.cpp)
 target_link_libraries(test_loam_transport PRIVATE kindesk_core_lib kindesk_strict_warnings)

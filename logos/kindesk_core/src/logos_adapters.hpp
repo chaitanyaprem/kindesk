@@ -176,7 +176,7 @@ public:
     std::size_t pollIncoming(std::string* error_out = nullptr) override;
 
     void setOnline(bool online);
-    bool isOnline() const;
+    bool isOnline() const override;
 
     const std::string& spoolDir() const { return spool_dir_; }
     const std::string& peerId() const { return peer_id_; }
@@ -233,6 +233,12 @@ public:
     static constexpr std::uint64_t kInitialIntervalMs = 5000;
     static constexpr std::uint64_t kMaxIntervalMs = 60000;
 
+    /// `max_interval_ms` is the interval cap; it defaults to the historical
+    /// 60 s. The `loam_core` probe uses a shorter 15 s cap so a module that
+    /// came back after a restart is noticed quickly.
+    explicit ProbeBackoff(std::uint64_t max_interval_ms = kMaxIntervalMs)
+        : max_interval_ms_(max_interval_ms) {}
+
     bool due(std::uint64_t now_ms) const { return now_ms >= next_due_ms_; }
 
     void success(std::uint64_t now_ms) {
@@ -242,10 +248,11 @@ public:
 
     void failure(std::uint64_t now_ms) {
         next_due_ms_ = now_ms + interval_ms_;
-        interval_ms_ = std::min(interval_ms_ * 2, kMaxIntervalMs);
+        interval_ms_ = std::min(interval_ms_ * 2, max_interval_ms_);
     }
 
 private:
+    std::uint64_t max_interval_ms_ = kMaxIntervalMs;
     std::uint64_t next_due_ms_ = 0;
     std::uint64_t interval_ms_ = kInitialIntervalMs;
 };
@@ -341,6 +348,16 @@ public:
     LogosDeliveryTransportBridge(const LogosDeliveryTransportBridge&) = delete;
     LogosDeliveryTransportBridge& operator=(const LogosDeliveryTransportBridge&) = delete;
 
+    /// True when the live Delivery bearer currently has an online path.
+    bool isOnline() const override { return isDeliveryAvailable(); }
+
+    /// Installs a cheap callback invoked once per *accepted* inbound frame,
+    /// outside `inbox_mu_` and after the frame is queued. It is never called
+    /// for a dedup drop, an overflow drop or a rejected frame, and it must not
+    /// call back into this bridge. Safe to set from any thread; intended to be
+    /// set once before traffic (the host wires `AutoSyncWorker::wake()`).
+    void setIncomingNotifier(std::function<void()> notifier);
+
     /// Safe to call from any foreign thread. Acquires only `inbox_mu_` and
     /// never invokes a sync callback.
     void onIncomingDeliveryMessage(const std::string& message_hash,
@@ -385,6 +402,8 @@ private:
     DeliveryTransportMode mode_;
 
     mutable std::mutex inbox_mu_;
+    mutable std::mutex notifier_mu_;
+    std::function<void()> incoming_notifier_;
     std::deque<InboundFrame> inbox_;
     std::size_t queued_bytes_ = 0;
     std::deque<std::string> dedup_order_;

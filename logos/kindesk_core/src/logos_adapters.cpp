@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -1073,28 +1074,49 @@ void LogosDeliveryTransportBridge::onIncomingDeliveryMessage(
         dedup_key = "s:" + sha256Hex(payload);
     }
 
-    std::lock_guard<std::mutex> lock(inbox_mu_);
-    if (dedup_seen_.find(dedup_key) != dedup_seen_.end()) {
-        dedup_dropped_.fetch_add(1, std::memory_order_relaxed);
-        return;
+    {
+        std::lock_guard<std::mutex> lock(inbox_mu_);
+        if (dedup_seen_.find(dedup_key) != dedup_seen_.end()) {
+            dedup_dropped_.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        // Tail-drop: when the bounded queue is full, reject the NEW frame and keep
+        // the earlier legitimate frames intact.
+        if (inbox_.size() >= kMaxQueuedInboundFrames ||
+            queued_bytes_ + payload.size() > kMaxQueuedInboundBytes) {
+            overflow_dropped_.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        dedup_seen_.insert(dedup_key);
+        dedup_order_.push_back(dedup_key);
+        while (dedup_order_.size() > kMaxDedupEntries) {
+            dedup_seen_.erase(dedup_order_.front());
+            dedup_order_.pop_front();
+        }
+        std::vector<std::uint8_t> copy(payload.begin(), payload.end());
+        queued_bytes_ += copy.size();
+        inbox_.push_back(InboundFrame{std::move(topic_hex), std::move(copy)});
+        rx_frames_.fetch_add(1, std::memory_order_relaxed);
     }
-    // Tail-drop: when the bounded queue is full, reject the NEW frame and keep
-    // the earlier legitimate frames intact.
-    if (inbox_.size() >= kMaxQueuedInboundFrames ||
-        queued_bytes_ + payload.size() > kMaxQueuedInboundBytes) {
-        overflow_dropped_.fetch_add(1, std::memory_order_relaxed);
-        return;
+    // A wake-up hint for the host's background sync worker. Copied out under its
+    // own mutex and invoked outside `inbox_mu_` so a slow notifier can never
+    // stall the delivery thread's enqueue path.
+    std::function<void()> notifier;
+    {
+        std::lock_guard<std::mutex> notifier_lock(notifier_mu_);
+        notifier = incoming_notifier_;
     }
-    dedup_seen_.insert(dedup_key);
-    dedup_order_.push_back(dedup_key);
-    while (dedup_order_.size() > kMaxDedupEntries) {
-        dedup_seen_.erase(dedup_order_.front());
-        dedup_order_.pop_front();
+    if (notifier) {
+        try {
+            notifier();
+        } catch (...) {
+        }
     }
-    std::vector<std::uint8_t> copy(payload.begin(), payload.end());
-    queued_bytes_ += copy.size();
-    inbox_.push_back(InboundFrame{std::move(topic_hex), std::move(copy)});
-    rx_frames_.fetch_add(1, std::memory_order_relaxed);
+}
+
+void LogosDeliveryTransportBridge::setIncomingNotifier(std::function<void()> notifier) {
+    std::lock_guard<std::mutex> notifier_lock(notifier_mu_);
+    incoming_notifier_ = std::move(notifier);
 }
 
 bool LogosDeliveryTransportBridge::ensureDeliverySubscribedFor(const std::string& topic_hex) {

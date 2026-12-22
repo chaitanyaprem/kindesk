@@ -57,6 +57,13 @@ Item {
     property int storageDownloadsOk: 0
     property int storageUploadsFallback: 0
 
+    // Background auto-sync (spec A2). PHI-free status only.
+    property bool autoSync: false
+    property string autoSyncOutcome: "locked"
+    property int lastSyncAgeMs: -1
+    property int lastCatchupAgeMs: -1
+    property int autoSyncAppliedTotal: 0
+
     property string rotationNotice: ""
     property bool rotationHasWarning: false
 
@@ -187,6 +194,21 @@ Item {
         root.storageUploadsOk = obj.storage_uploads_ok === undefined ? 0 : (Number(obj.storage_uploads_ok) || 0)
         root.storageDownloadsOk = obj.storage_downloads_ok === undefined ? 0 : (Number(obj.storage_downloads_ok) || 0)
         root.storageUploadsFallback = obj.storage_uploads_fallback === undefined ? 0 : (Number(obj.storage_uploads_fallback) || 0)
+        root.autoSync = obj.auto_sync === true
+        root.autoSyncOutcome = obj.auto_sync_last_outcome ? String(obj.auto_sync_last_outcome) : "locked"
+        root.lastSyncAgeMs = obj.last_sync_age_ms === undefined ? -1 : Number(obj.last_sync_age_ms)
+        root.lastCatchupAgeMs = obj.last_catchup_age_ms === undefined ? -1 : Number(obj.last_catchup_age_ms)
+        root.autoSyncAppliedTotal = obj.auto_sync_applied_total === undefined ? 0 : (Number(obj.auto_sync_applied_total) || 0)
+    }
+
+    // Compact, human-friendly age for the auto-sync status line.
+    function formatAge(ms) {
+        if (ms < 1000) return "just now"
+        var s = Math.floor(ms / 1000)
+        if (s < 60) return s + " s ago"
+        var m = Math.floor(s / 60)
+        if (m < 60) return m + " min ago"
+        return Math.floor(m / 60) + " h ago"
     }
 
     // Forgets every secret this view holds. Called on lock, on a controller
@@ -817,6 +839,21 @@ Item {
                               + root.storageDownloadsOk + " down / "
                               + root.storageUploadsFallback + " local fallback)"
                         color: "#d5e2da"
+                        wrapMode: Text.WordWrap
+                        textFormat: Text.PlainText
+                    }
+                    Text {
+                        width: parent.width
+                        text: root.autoSyncOutcome === "locked"
+                              ? "Auto-sync paused (locked)"
+                              : (root.autoSync
+                                 ? ("Auto-sync on"
+                                    + (root.lastSyncAgeMs >= 0
+                                       ? " · last synced " + root.formatAge(root.lastSyncAgeMs)
+                                       : " · waiting for first pass"))
+                                 : "Auto-sync unavailable")
+                        color: "#93a89c"
+                        font.pixelSize: 12
                         wrapMode: Text.WordWrap
                         textFormat: Text.PlainText
                     }
