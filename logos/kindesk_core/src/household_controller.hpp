@@ -395,6 +395,9 @@ private:
     std::uint32_t active_epoch_ = 0;
     std::map<std::uint32_t, std::string> recovery_wrap_cids_;
     LatestBackup latest_backup_;
+    // Older or repeated KDB1 pointers (normal catch-up re-publishes), kept apart
+    // from real rejections (bad signature, untrusted, undecryptable).
+    std::uint64_t kdb1_stale_ = 0;
 };
 
 }  // namespace kindesk

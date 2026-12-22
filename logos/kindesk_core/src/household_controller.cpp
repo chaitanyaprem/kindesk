@@ -1291,6 +1291,8 @@ std::string HouseholdController::syncStatusJson() {
     document += std::to_string(latest_backup_epoch);
     document += ",\"kdb1_rejected\":";
     document += std::to_string(kdb1_rejected);
+    document += ",\"kdb1_stale\":";
+    document += std::to_string(kdb1_stale_);
     document += "}";
     return document;
 }
@@ -2124,10 +2126,6 @@ bool HouseholdController::handleInboundBackupPointerLocked(const BackupPointerFr
         return setError(error_out,
                         "backup pointer belongs to an epoch this device does not hold");
     }
-    // The pointer must strictly advance and must not come from the far future.
-    if (frame.timestamp_ms <= latest_backup_.timestamp_ms) {
-        return setError(error_out, "backup pointer is not newer than the stored one");
-    }
     const std::uint64_t now = wallClockMs();
     if (frame.timestamp_ms > now + kBackupPointerMaxFutureSkewMs) {
         return setError(error_out, "backup pointer timestamp is too far in the future");
@@ -2142,6 +2140,31 @@ bool HouseholdController::handleInboundBackupPointerLocked(const BackupPointerFr
         return setError(error_out, "backup pointer carries a malformed storage locator");
     }
 
+    // A device that joined by invite has no recovery wrap for its epoch until a
+    // rotation, so it could not back up. The wrap is the same for everyone in an
+    // epoch, and this one comes sealed and signed from an active trusted
+    // device: record it if we have none, even when the pointer itself is old.
+    bool learned_wrap = false;
+    if (recovery_wrap_cids_.find(frame.epoch) == recovery_wrap_cids_.end()) {
+        recovery_wrap_cids_[frame.epoch] = opened.recovery_wrap_cid;
+        learned_wrap = true;
+    }
+
+    // An older or repeated pointer (a peer's catch-up re-publish) is normal:
+    // count it as stale rather than as a rejected frame.
+    if (frame.timestamp_ms <= latest_backup_.timestamp_ms) {
+        ++kdb1_stale_;
+        if (learned_wrap) {
+            std::string persist_error;
+            if (!sealStateLocked(persist_error)) {
+                recovery_wrap_cids_.erase(frame.epoch);
+                return setError(error_out,
+                                "failed to persist the recovery wrap: " + persist_error);
+            }
+        }
+        return true;
+    }
+
     const LatestBackup previous = latest_backup_;
     latest_backup_.manifest_cid = std::move(opened.manifest_cid);
     latest_backup_.recovery_wrap_cid = std::move(opened.recovery_wrap_cid);
@@ -2151,6 +2174,9 @@ bool HouseholdController::handleInboundBackupPointerLocked(const BackupPointerFr
     std::string persist_error;
     if (!sealStateLocked(persist_error)) {
         latest_backup_ = previous;
+        if (learned_wrap) {
+            recovery_wrap_cids_.erase(frame.epoch);
+        }
         return setError(error_out, "failed to persist the backup pointer: " + persist_error);
     }
     return true;
@@ -2200,6 +2226,15 @@ bool HouseholdController::createBackup(const std::string& session_token, BackupR
     }
     if (storage_ == nullptr) {
         return setError(error_out, "no storage adapter is configured");
+    }
+
+    // Check for the recovery wrap before uploading anything, so a device that
+    // can't complete a backup doesn't do the work first.
+    if (recovery_wrap_cids_.find(active_epoch_) == recovery_wrap_cids_.end()) {
+        return setError(error_out,
+                        "this device has no recovery wrap for the active epoch yet; it "
+                        "arrives with the first backup made on a paired device or an epoch "
+                        "rotation");
     }
 
     BackupManager manager(*storage_, keyring_, active_epoch_);

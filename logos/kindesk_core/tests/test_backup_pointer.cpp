@@ -375,21 +375,22 @@ void test_kdb1_controller_learns_and_persists() {
     CHECK(jsonStringField(json_after, "manifest_cid") == manifest);
     CHECK(jsonStringField(json_after, "recovery_wrap_cid") == wrap);
 
-    // A stale re-advert (an older timestamp) is dropped and counted, leaving the
-    // stored pointer untouched.
+    // A stale re-advert (an older timestamp) is a normal drop: counted as stale,
+    // not as a rejection, and the stored pointer is untouched.
     SyncEngine* engine_b = controller_b.syncEngineForTesting();
     REQUIRE(engine_b != nullptr);
     REQUIRE(engine_a->publishBackupPointer(1, cidOf('d'), cidOf('e'), first_timestamp - 1000,
                                            error));
-    CHECK(engine_b->kdb1RejectedCount() == 1);
+    CHECK(engine_b->kdb1RejectedCount() == 0);
+    CHECK(controller_b.syncStatusJson().find("\"kdb1_stale\":1") != std::string::npos);
     std::string still_stored;
     REQUIRE(controller_b.latestBackupJson(token_b2, still_stored, error));
     CHECK(jsonStringField(still_stored, "manifest_cid") == manifest);
 
-    // A pointer more than 10 minutes in the future is dropped and counted too.
+    // A pointer more than 10 minutes in the future is a real rejection.
     REQUIRE(engine_a->publishBackupPointer(1, cidOf('d'), cidOf('e'),
                                            wallClockMs() + 900'000, error));
-    CHECK(engine_b->kdb1RejectedCount() == 2);
+    CHECK(engine_b->kdb1RejectedCount() == 1);
 
     kindesk::wipeString(recovery_phrase);
     kindesk::wipeString(token_a);
@@ -433,6 +434,12 @@ void test_kdb1_controller_republishes_on_catchup() {
     std::string sender_ed;
     REQUIRE(controller_a.createPairingInvite(token_a, b_x, invite_b, sender_ed, error));
     REQUIRE(controller_b.acceptPairingInvite(token_b, sender_ed, invite_b, error));
+    {
+        // A device that joined by invite starts without a recovery wrap.
+        std::map<std::uint32_t, std::string> wraps;
+        REQUIRE(controller_b.getRecoveryWrapCids(token_b, wraps, error));
+        CHECK(wraps.count(1) == 0);
+    }
 
     std::string a_id;
     std::string a_ed;
@@ -461,6 +468,14 @@ void test_kdb1_controller_republishes_on_catchup() {
         CHECK(jsonStringField(json, "recovery_wrap_cid") == wrap);
         CHECK(json.find("\"from_this_device\":false") != std::string::npos);
     }
+    // B joined by invite and had no recovery wrap; it learns the epoch's wrap
+    // from A's verified pointer, so B can make backups too.
+    {
+        std::map<std::uint32_t, std::string> wraps;
+        REQUIRE(controller_b.getRecoveryWrapCids(token_b, wraps, error));
+        REQUIRE(wraps.count(1) == 1);
+        CHECK(wraps.at(1) == wrap);
+    }
 
     // Newest backup wins: B makes a newer backup (ts 1000) that A never saw.
     // A re-publishing its older pointer (original ts 1) on catch-up must not
@@ -474,6 +489,10 @@ void test_kdb1_controller_republishes_on_catchup() {
         REQUIRE(controller_b.latestBackupJson(token_b, json, error));
         CHECK(jsonStringField(json, "manifest_cid") == manifest_b);
         CHECK(json.find("\"from_this_device\":true") != std::string::npos);
+        // A's older pointer was a normal stale drop, not a rejection.
+        const std::string status_b = controller_b.syncStatusJson();
+        CHECK(status_b.find("\"kdb1_rejected\":0") != std::string::npos);
+        CHECK(status_b.find("\"kdb1_stale\":0") == std::string::npos);
     }
     REQUIRE(controller_b.autoSyncCatchup(error) == kindesk::AutoSyncOutcome::Ran);
     {
