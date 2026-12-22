@@ -11,6 +11,12 @@
       url = "github:logos-co/logos-storage-module/v3.1.1";
       flake = false;
     };
+    # loam_core (preferred transport; fork commit of vpavlin/loam-basecamp#11,
+    # repin after merge)
+    loam_core_src = {
+      url = "github:chaitanyaprem/loam-basecamp/4ba4d425b984f4fe7e8da57a5d62cde9e46025e2";
+      flake = false;
+    };
     kindesk-core-src = {
       url = "path:../kindesk_core";
       flake = false;

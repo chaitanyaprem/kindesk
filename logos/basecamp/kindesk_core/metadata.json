@@ -1,6 +1,6 @@
 {
   "name": "kindesk_core",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "type": "core",
   "interface": "universal",
   "category": "general",
@@ -8,8 +8,13 @@
   "author": "KinDesk",
   "main": "kindesk_core_plugin",
   "dependencies": [],
-  "optional_dependencies": ["delivery_module", "storage_module"],
+  "optional_dependencies": ["loam_core", "delivery_module", "storage_module"],
   "dependency_overrides": {
+    "loam_core": {
+      "input": "loam_core_src",
+      "file": "core/src/loam_core_impl.h",
+      "impl_class": "LoamCoreImpl"
+    },
     "delivery_module": {
       "input": "delivery_module_src",
       "file": "src/delivery_module_plugin.h",

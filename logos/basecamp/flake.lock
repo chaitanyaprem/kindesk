@@ -29,6 +29,23 @@
       },
       "parent": []
     },
+    "loam_core_src": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1797945945,
+        "narHash": "sha256-zvKsKZAPHUptMjjN5pqrx1nZp8w6HfusQazPRt8b7vo=",
+        "owner": "chaitanyaprem",
+        "repo": "loam-basecamp",
+        "rev": "4ba4d425b984f4fe7e8da57a5d62cde9e46025e2",
+        "type": "github"
+      },
+      "original": {
+        "owner": "chaitanyaprem",
+        "repo": "loam-basecamp",
+        "rev": "4ba4d425b984f4fe7e8da57a5d62cde9e46025e2",
+        "type": "github"
+      }
+    },
     "logos-cpp-sdk": {
       "inputs": {
         "logos-lidl": "logos-lidl",
@@ -2147,6 +2164,7 @@
       "inputs": {
         "delivery_module_src": "delivery_module_src",
         "kindesk-core-src": "kindesk-core-src",
+        "loam_core_src": "loam_core_src",
         "logos-module-builder": "logos-module-builder",
         "storage_module_src": "storage_module_src"
       }

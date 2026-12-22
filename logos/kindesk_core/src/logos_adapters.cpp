@@ -437,6 +437,81 @@ bool parseFrameName(const std::string& name, std::vector<std::string>& segments_
     return segments_out.size() == 4;
 }
 
+/// Maps one base64 character to its 6-bit value, or -1 when it is not in the
+/// standard or URL-safe alphabet. Padding is handled separately.
+int base64Value(unsigned char c) {
+    if (c >= 'A' && c <= 'Z') {
+        return c - 'A';
+    }
+    if (c >= 'a' && c <= 'z') {
+        return c - 'a' + 26;
+    }
+    if (c >= '0' && c <= '9') {
+        return c - '0' + 52;
+    }
+    if (c == '+' || c == '-') {
+        return 62;
+    }
+    if (c == '/' || c == '_') {
+        return 63;
+    }
+    return -1;
+}
+
+/// Strict base64 decode accepting the standard and URL-safe alphabets, with or
+/// without padding. Any other character, a stray `=` in the middle, or a
+/// length of the form 4k+1 is refused. Returns false rather than decoding a
+/// truncated or empty string.
+bool decodeBase64(const std::string& in, std::vector<std::uint8_t>& out) {
+    out.clear();
+    if (in.empty()) {
+        return false;
+    }
+    std::size_t len = in.size();
+    std::size_t padding = 0;
+    while (len > 0 && in[len - 1] == '=') {
+        ++padding;
+        --len;
+    }
+    if (padding > 2) {
+        return false;
+    }
+    for (std::size_t i = 0; i < len; ++i) {
+        if (base64Value(static_cast<unsigned char>(in[i])) < 0) {
+            return false;
+        }
+    }
+    if (padding > 0 && (len + padding) % 4 != 0) {
+        return false;
+    }
+    const std::size_t remainder = len % 4;
+    if (remainder == 1) {
+        return false;
+    }
+    out.reserve((len / 4) * 3 + (remainder == 2 ? 1u : remainder == 3 ? 2u : 0u));
+    int accumulator = 0;
+    int bits = -8;
+    for (std::size_t i = 0; i < len; ++i) {
+        accumulator = (accumulator << 6) + base64Value(static_cast<unsigned char>(in[i]));
+        bits += 6;
+        if (bits >= 0) {
+            out.push_back(static_cast<std::uint8_t>((accumulator >> bits) & 0xFF));
+            bits -= 8;
+        }
+    }
+    return !out.empty();
+}
+
+/// True when `bytes` begins with one of the KinDesk wire magics.
+bool hasWireMagic(std::span<const std::uint8_t> bytes) {
+    if (bytes.size() < 4) {
+        return false;
+    }
+    return std::memcmp(bytes.data(), "KDS1", 4) == 0 ||
+           std::memcmp(bytes.data(), "KDR1", 4) == 0 ||
+           std::memcmp(bytes.data(), "KDK1", 4) == 0;
+}
+
 }  // namespace
 
 // --------------------------------------------------------------- topics ----
@@ -829,6 +904,118 @@ bool parseDeliveryContentTopic(const std::string& content_topic, std::string& to
     }
     topic_hex_out = topic_hex;
     return true;
+}
+
+// ------------------------------------------------------- loam helpers -----
+
+std::string base64Encode(std::span<const std::uint8_t> bytes) {
+    static constexpr char kTable[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((bytes.size() + 2) / 3) * 4);
+    std::size_t i = 0;
+    while (i + 3 <= bytes.size()) {
+        const std::uint32_t value = (static_cast<std::uint32_t>(bytes[i]) << 16) |
+                                    (static_cast<std::uint32_t>(bytes[i + 1]) << 8) |
+                                    static_cast<std::uint32_t>(bytes[i + 2]);
+        out.push_back(kTable[(value >> 18) & 0x3F]);
+        out.push_back(kTable[(value >> 12) & 0x3F]);
+        out.push_back(kTable[(value >> 6) & 0x3F]);
+        out.push_back(kTable[value & 0x3F]);
+        i += 3;
+    }
+    const std::size_t remainder = bytes.size() - i;
+    if (remainder == 1) {
+        const std::uint32_t value = static_cast<std::uint32_t>(bytes[i]) << 16;
+        out.push_back(kTable[(value >> 18) & 0x3F]);
+        out.push_back(kTable[(value >> 12) & 0x3F]);
+        out.push_back('=');
+        out.push_back('=');
+    } else if (remainder == 2) {
+        const std::uint32_t value = (static_cast<std::uint32_t>(bytes[i]) << 16) |
+                                    (static_cast<std::uint32_t>(bytes[i + 1]) << 8);
+        out.push_back(kTable[(value >> 18) & 0x3F]);
+        out.push_back(kTable[(value >> 12) & 0x3F]);
+        out.push_back(kTable[(value >> 6) & 0x3F]);
+        out.push_back('=');
+    }
+    return out;
+}
+
+bool decodeLoamPayload(const std::string& payload_b64, std::vector<std::uint8_t>& out,
+                       std::string& error_out) {
+    out.clear();
+    error_out.clear();
+    if (payload_b64.empty()) {
+        error_out = "empty loam payload";
+        return false;
+    }
+    if (payload_b64.size() > kMaxLoamPayloadB64) {
+        error_out = "loam payload exceeds the base64 budget";
+        return false;
+    }
+    std::vector<std::uint8_t> first;
+    if (!decodeBase64(payload_b64, first)) {
+        error_out = "loam payload is not valid base64";
+        return false;
+    }
+    const std::span<const std::uint8_t> first_span(first.data(), first.size());
+    if (hasWireMagic(first_span)) {
+        if (first.size() > kMaxDeliveryMessageBytes) {
+            error_out = "loam frame exceeds the delivery budget";
+            return false;
+        }
+        out = std::move(first);
+        return true;
+    }
+    // A peer may have base64-encoded an already-base64 frame; peel one more
+    // layer, but no more than that.
+    const std::string inner(first.begin(), first.end());
+    std::vector<std::uint8_t> second;
+    if (decodeBase64(inner, second)) {
+        const std::span<const std::uint8_t> second_span(second.data(), second.size());
+        if (hasWireMagic(second_span)) {
+            if (second.size() > kMaxDeliveryMessageBytes) {
+                error_out = "loam frame exceeds the delivery budget";
+                return false;
+            }
+            out = std::move(second);
+            return true;
+        }
+    }
+    error_out = "loam payload has no KinDesk wire magic";
+    return false;
+}
+
+std::string loamFrameHash(const std::string& content_topic,
+                          std::span<const std::uint8_t> bytes) {
+    std::vector<std::uint8_t> buffer;
+    buffer.reserve(content_topic.size() + 1 + bytes.size());
+    buffer.insert(buffer.end(), content_topic.begin(), content_topic.end());
+    buffer.push_back(0);
+    buffer.insert(buffer.end(), bytes.begin(), bytes.end());
+    const std::string digest =
+        sha256Hex(std::span<const std::uint8_t>(buffer.data(), buffer.size()));
+    return digest.substr(0, 32);
+}
+
+ActiveBearer chooseActiveBearer(bool loam_present, bool loam_connected,
+                                bool delivery_connected, DeliveryTransportMode mode) {
+    if (mode == DeliveryTransportMode::SpoolOnly) {
+        return ActiveBearer::Spool;
+    }
+    if (mode == DeliveryTransportMode::DeliveryOnly) {
+        // Never the spool in this mode: loam when it is actually up, otherwise
+        // the direct Delivery path even while loam is still coming up.
+        return (loam_present && loam_connected) ? ActiveBearer::Loam
+                                                : ActiveBearer::Delivery;
+    }
+    if (loam_present) {
+        // Do not fight loam for the node: while it is present but not yet
+        // connected, spool rather than start a second Delivery path.
+        return loam_connected ? ActiveBearer::Loam : ActiveBearer::Spool;
+    }
+    return delivery_connected ? ActiveBearer::Delivery : ActiveBearer::Spool;
 }
 
 // ------------------------------------------ LogosDeliveryTransportBridge --

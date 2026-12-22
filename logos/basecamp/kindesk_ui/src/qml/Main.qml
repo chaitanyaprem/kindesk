@@ -48,6 +48,8 @@ Item {
     property int lastPulledSeq: 0
 
     property string transportMode: "offline"
+    property string activeBearer: "offline"
+    property var loamBearers: []
     property bool deliveryAvailable: false
     property string storageMode: "local_only"
     property bool storageAvailable: false
@@ -177,6 +179,8 @@ Item {
         root.purgedIds = obj.purged_ids === undefined ? 0 : (Number(obj.purged_ids) || 0)
         root.lastPulledSeq = obj.last_pulled_seq === undefined ? 0 : (Number(obj.last_pulled_seq) || 0)
         root.transportMode = obj.transport_mode ? String(obj.transport_mode) : "offline"
+        root.activeBearer = obj.active_bearer ? String(obj.active_bearer) : "offline"
+        root.loamBearers = Array.isArray(obj.loam_bearers) ? obj.loam_bearers : []
         root.deliveryAvailable = obj.delivery_available === true
         root.storageMode = obj.storage_mode ? String(obj.storage_mode) : "local_only"
         root.storageAvailable = obj.storage_available === true
@@ -805,7 +809,9 @@ Item {
                     }
                     Text {
                         width: parent.width
-                        text: "Transport: " + (root.deliveryAvailable ? "Logos Delivery (online)" : root.transportMode + " (Delivery offline)")
+                        text: "Transport: " + (root.activeBearer === "loam_core"
+                              ? ("Loam" + (root.loamBearers.length > 0 ? " (" + root.loamBearers.join(", ") + ")" : ""))
+                              : (root.deliveryAvailable ? "Logos Delivery (online)" : root.transportMode + " (Delivery offline)"))
                               + "  ·  Storage: " + (root.storageAvailable ? "Logos Storage (online" : root.storageMode + " (offline")
                               + ", " + root.storageUploadsOk + " up / "
                               + root.storageDownloadsOk + " down / "

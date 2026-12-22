@@ -771,6 +771,11 @@ struct KinDeskCoreImpl::Host {
                 cancelHandle(delivery_sub);
                 delivery_events_armed = false;
             }
+            if (loam_events_armed) {
+                cancelHandle(loam_received_sub);
+                cancelHandle(loam_status_sub);
+                loam_events_armed = false;
+            }
             if (storage_events_armed) {
                 cancelHandle(storage_upload_sub);
                 cancelHandle(storage_download_sub);
@@ -792,74 +797,267 @@ struct KinDeskCoreImpl::Host {
         }
     }
 
-    void ensureSdkSubscriptions(KinDeskCoreImpl* self, bool force_delivery_rearm,
-                                bool force_storage_rearm) {
+    /// Arms the direct delivery_module receive subscription. When loam_core is
+    /// present this stays disarmed so frames are not duplicated across two
+    /// paths; the caller decides through `chooseActiveBearer`.
+    void ensureDeliveryReceiver(KinDeskCoreImpl* self, bool want) {
         if (!self->isContextReady()) {
             return;
         }
         std::lock_guard<std::mutex> lock(sdk_sub_mu_);
-        if (force_delivery_rearm || !delivery_events_armed) {
+        if (!want) {
             if (delivery_events_armed) {
                 cancelHandle(delivery_sub);
                 delivery_events_armed = false;
             }
-            try {
-                auto bridge = delivery_bridge;
-                if (bridge) {
-                    delivery_sub = self->modules().delivery_module.onMessageReceived(
-                        [bridge](const std::string& message_hash,
-                                 const std::string& content_topic,
-                                 const std::vector<std::uint8_t>& payload,
-                                 const std::string& /*source*/, int64_t /*timestamp*/) {
+            return;
+        }
+        if (delivery_events_armed) {
+            return;
+        }
+        try {
+            auto bridge = delivery_bridge;
+            if (bridge) {
+                delivery_sub = self->modules().delivery_module.onMessageReceived(
+                    [bridge](const std::string& message_hash,
+                             const std::string& content_topic,
+                             const std::vector<std::uint8_t>& payload,
+                             const std::string& /*source*/, int64_t /*timestamp*/) {
+                        try {
+                            bridge->onIncomingDeliveryMessage(
+                                message_hash, content_topic,
+                                std::span<const std::uint8_t>(payload.data(), payload.size()));
+                        } catch (...) {
+                        }
+                    });
+                delivery_events_armed = static_cast<bool>(delivery_sub);
+            }
+        } catch (...) {
+            delivery_events_armed = false;
+        }
+    }
+
+    void ensureStorageReceiver(KinDeskCoreImpl* self, bool force) {
+        if (!self->isContextReady()) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(sdk_sub_mu_);
+        if (!force && storage_events_armed) {
+            return;
+        }
+        if (storage_events_armed) {
+            cancelHandle(storage_upload_sub);
+            cancelHandle(storage_download_sub);
+            storage_events_armed = false;
+        }
+        try {
+            auto waiters = storage_waiters;
+            storage_upload_sub = self->modules().storage_module.onStorageUploadDone(
+                [waiters](const std::string& payload) {
+                    try {
+                        waiters->onUploadDoneJson(payload);
+                    } catch (...) {
+                    }
+                });
+            storage_download_sub = self->modules().storage_module.onStorageDownloadDone(
+                [waiters](const std::string& payload) {
+                    try {
+                        waiters->onDownloadDoneJson(payload);
+                    } catch (...) {
+                    }
+                });
+            const bool both = static_cast<bool>(storage_upload_sub) &&
+                              static_cast<bool>(storage_download_sub);
+            if (!both) {
+                cancelHandle(storage_upload_sub);
+                cancelHandle(storage_download_sub);
+                storage_events_armed = false;
+            } else {
+                storage_events_armed = true;
+            }
+        } catch (...) {
+            cancelHandle(storage_upload_sub);
+            cancelHandle(storage_download_sub);
+            storage_events_armed = false;
+        }
+    }
+
+    /// The `loam_core` config: `KINDESK_LOAM_CFG` when it parses as a JSON
+    /// object, otherwise the layered default. A malformed override is noted by
+    /// `loam_cfg_defaulted` and ignored.
+    std::string loamConfig() {
+        const char* raw = std::getenv("KINDESK_LOAM_CFG");
+        if (raw != nullptr && raw[0] != '\0') {
+            kindesk::JsonValue root;
+            std::string parse_error;
+            const std::string raw_config(raw);
+            kindesk::JsonParser parser(raw_config);
+            if (parser.parse(root, parse_error) &&
+                root.type == kindesk::JsonValue::Type::Object) {
+                loam_cfg_defaulted.store(false, std::memory_order_relaxed);
+                return raw_config;
+            }
+            loam_cfg_defaulted.store(true, std::memory_order_relaxed);
+        } else {
+            loam_cfg_defaulted.store(false, std::memory_order_relaxed);
+        }
+        return std::string(
+            "{\"mode\":\"Core\",\"preset\":\"logos.test\","
+            "\"messagingOverrides\":{\"logLevel\":\"INFO\",\"tcp-port\":30303,"
+            "\"discv5-udp-port\":9000},\"useLan\":true}");
+    }
+
+    /// Brings `loam_core` up once per process, in INTEGRATE.md's order: subscribe
+    /// the events before `start()`, set the sender id, then `start()`. A second
+    /// `start()` is harmless. `rearm` drops stale subscriptions first (the module
+    /// was restarted, so the old handles point at a dead instance). Caller holds
+    /// `probe_mu_`.
+    void ensureLoamBringUp(KinDeskCoreImpl* self, bool rearm) {
+        if (!self->isContextReady()) {
+            return;
+        }
+        std::shared_ptr<std::atomic<std::uint64_t>> dropped = loam_rx_dropped;
+        std::shared_ptr<std::atomic<bool>> connected_flag = loam_connected_flag;
+        {
+            std::lock_guard<std::mutex> lock(sdk_sub_mu_);
+            if (rearm && loam_events_armed) {
+                cancelHandle(loam_received_sub);
+                cancelHandle(loam_status_sub);
+                loam_events_armed = false;
+            }
+            if (!loam_events_armed) {
+                try {
+                    auto bridge = delivery_bridge;
+                    loam_received_sub = self->modules().loam_core.onReceived(
+                        [bridge, dropped](const std::string& topic,
+                                          const std::string& /*sender_id*/,
+                                          const std::string& payload_b64, int64_t /*ts*/) {
+                            if (!bridge) {
+                                return;
+                            }
+                            std::vector<std::uint8_t> bytes;
+                            std::string decode_error;
+                            if (!kindesk::decodeLoamPayload(payload_b64, bytes, decode_error)) {
+                                if (dropped) {
+                                    dropped->fetch_add(1, std::memory_order_relaxed);
+                                }
+                                return;
+                            }
                             try {
                                 bridge->onIncomingDeliveryMessage(
-                                    message_hash, content_topic,
-                                    std::span<const std::uint8_t>(payload.data(), payload.size()));
+                                    kindesk::loamFrameHash(
+                                        topic, std::span<const std::uint8_t>(bytes.data(),
+                                                                             bytes.size())),
+                                    topic,
+                                    std::span<const std::uint8_t>(bytes.data(), bytes.size()));
                             } catch (...) {
                             }
                         });
-                    delivery_events_armed = static_cast<bool>(delivery_sub);
+                    loam_status_sub = self->modules().loam_core.onStatusChanged(
+                        [bridge, connected_flag](const std::string& status) {
+                            // "Connected" is loam's Delivery bearer coming up: mark
+                            // usable and re-join every topic so that bearer
+                            // subscribes too. Anything else is left to the probe,
+                            // because loam stays usable over its LAN bearer while
+                            // Delivery is still connecting.
+                            if (status != "Connected") {
+                                return;
+                            }
+                            if (connected_flag) {
+                                connected_flag->store(true, std::memory_order_release);
+                            }
+                            if (bridge) {
+                                bridge->markDeliveryResubscribeNeeded();
+                            }
+                        });
+                    loam_events_armed = static_cast<bool>(loam_received_sub);
+                } catch (...) {
+                    loam_events_armed = false;
                 }
-            } catch (...) {
-                delivery_events_armed = false;
+            }
+            if (!loam_events_armed) {
+                return;
             }
         }
-        if (force_storage_rearm || !storage_events_armed) {
-            if (storage_events_armed) {
-                cancelHandle(storage_upload_sub);
-                cancelHandle(storage_download_sub);
-                storage_events_armed = false;
+        try {
+            std::array<std::uint8_t, 4> random_bytes{};
+            std::string random_error;
+            std::string sender_id = "kindesk-";
+            if (kindesk::randomBytes(random_bytes.data(), random_bytes.size(), &random_error)) {
+                sender_id += kindesk::toHex(
+                    std::span<const std::uint8_t>(random_bytes.data(), random_bytes.size()));
+            } else {
+                sender_id += "00000000";
             }
-            try {
-                auto waiters = storage_waiters;
-                storage_upload_sub = self->modules().storage_module.onStorageUploadDone(
-                    [waiters](const std::string& payload) {
-                        try {
-                            waiters->onUploadDoneJson(payload);
-                        } catch (...) {
-                        }
-                    });
-                storage_download_sub = self->modules().storage_module.onStorageDownloadDone(
-                    [waiters](const std::string& payload) {
-                        try {
-                            waiters->onDownloadDoneJson(payload);
-                        } catch (...) {
-                        }
-                    });
-                const bool both = static_cast<bool>(storage_upload_sub) &&
-                                  static_cast<bool>(storage_download_sub);
-                if (!both) {
-                    cancelHandle(storage_upload_sub);
-                    cancelHandle(storage_download_sub);
-                    storage_events_armed = false;
-                } else {
-                    storage_events_armed = true;
+            logos::CallError call_err;
+            (void)self->modules().loam_core.setSenderId(sender_id, &call_err, 5000);
+        } catch (...) {
+        }
+        try {
+            logos::CallError call_err;
+            (void)self->modules().loam_core.start(loamConfig(), &call_err, 5000);
+        } catch (...) {
+        }
+        loam_bring_up_done = true;
+    }
+
+    /// Reads the ready bearer names from `loam_core.metricsJson()` for the
+    /// PHI-free status. Caller holds `probe_mu_`.
+    void refreshLoamBearers(KinDeskCoreImpl* self) {
+        try {
+            logos::CallError call_err;
+            const std::string metrics = self->modules().loam_core.metricsJson(&call_err, 1500);
+            if (!call_err.ok()) {
+                return;
+            }
+            kindesk::JsonValue root;
+            std::string parse_error;
+            kindesk::JsonParser parser(metrics);
+            if (!parser.parse(root, parse_error) ||
+                root.type != kindesk::JsonValue::Type::Object) {
+                return;
+            }
+            const kindesk::JsonValue* bearers = kindesk::findMember(root, "bearers");
+            if (bearers == nullptr || bearers->type != kindesk::JsonValue::Type::Array) {
+                return;
+            }
+            std::vector<std::string> names;
+            for (const kindesk::JsonValue& item : bearers->items) {
+                if (item.type != kindesk::JsonValue::Type::Object) {
+                    continue;
                 }
-            } catch (...) {
-                cancelHandle(storage_upload_sub);
-                cancelHandle(storage_download_sub);
-                storage_events_armed = false;
+                const kindesk::JsonValue* ready = kindesk::findMember(item, "ready");
+                const kindesk::JsonValue* name = kindesk::findMember(item, "name");
+                if (ready != nullptr && ready->type == kindesk::JsonValue::Type::Bool &&
+                    ready->boolean && name != nullptr &&
+                    name->type == kindesk::JsonValue::Type::String && !name->text.empty()) {
+                    names.push_back(name->text);
+                }
             }
+            loam_bearer_names = std::move(names);
+        } catch (...) {
+        }
+    }
+
+    /// Fills the host-owned `active_bearer` / `loam_bearers` / `loam_rx_dropped`
+    /// fields on a bridge status document.
+    void fillDeliveryStatus(kindesk::DeliveryBridgeStatus& status) {
+        std::vector<std::string> bearers;
+        {
+            std::lock_guard<std::mutex> lock(probe_mu_);
+            bearers = loam_bearer_names;
+        }
+        const kindesk::ActiveBearer bearer = active_bearer.load(std::memory_order_acquire);
+        if (bearer == kindesk::ActiveBearer::Loam) {
+            status.active_bearer = "loam_core";
+            status.loam_bearers = std::move(bearers);
+            status.loam_rx_dropped =
+                loam_rx_dropped ? loam_rx_dropped->load(std::memory_order_relaxed) : 0;
+        } else if (bearer == kindesk::ActiveBearer::Delivery) {
+            status.active_bearer = "delivery";
+        } else {
+            status.active_bearer =
+                status.effective_mode == "offline" ? "offline" : "shared_dir_fallback";
         }
     }
 
@@ -877,41 +1075,105 @@ struct KinDeskCoreImpl::Host {
         if (!force && last != 0 && now >= last && (now - last) < 5000) {
             return;
         }
-        bool probed_delivery = false;
-        bool probed_storage = false;
+        bool loam_present = cached_loam_present.load(std::memory_order_relaxed);
+        bool loam_connected =
+            loam_connected_flag && loam_connected_flag->load(std::memory_order_relaxed);
+        bool delivery_connected = cached_delivery_connected.load(std::memory_order_relaxed);
+        bool storage_running = false;
+
         if (self->isContextReady()) {
-            try {
-                logos::CallError call_err;
-                auto result =
-                    self->modules().delivery_module.getConnectionStatus(&call_err, 1500);
-                if (call_err.ok() && result.success && result.value.is_string()) {
-                    const std::string status = result.value.get<std::string>();
-                    probed_delivery =
-                        (status == "Connected" || status == "PartiallyConnected");
+            // loam_core is probed on its own backoff schedule so an absent
+            // module stops spamming the log. A failed call means "absent".
+            if (force || loam_probe_backoff.due(now)) {
+                bool answered = false;
+                std::string status;
+                try {
+                    logos::CallError call_err;
+                    std::string reply = self->modules().loam_core.status(&call_err, 1500);
+                    if (call_err.ok()) {
+                        answered = true;
+                        status = std::move(reply);
+                    }
+                } catch (...) {
+                    answered = false;
                 }
-            } catch (...) {
-                probed_delivery = false;
+                if (answered) {
+                    loam_probe_backoff.success(now);
+                    loam_present = true;
+                } else {
+                    loam_probe_backoff.failure(now);
+                    loam_present = false;
+                    loam_connected = false;
+                    loam_bearer_names.clear();
+                }
+                // Newly answering (first sight, or the module was restarted):
+                // subscribe and start() it again.
+                const bool loam_rose =
+                    loam_present && !cached_loam_present.load(std::memory_order_relaxed);
+                if (loam_rose) {
+                    loam_bring_up_done = false;
+                }
+                if (loam_present && !loam_bring_up_done) {
+                    ensureLoamBringUp(self, loam_rose);
+                }
+                // loam is usable when its Delivery bearer is up ("Connected") or
+                // any other bearer is ready (e.g. "lan" on a home network with no
+                // RLN membership): join/sendSealed fan out to whatever is ready.
+                if (loam_present) {
+                    refreshLoamBearers(self);
+                    loam_connected = (status == "Connected") || !loam_bearer_names.empty();
+                }
+            }
+            if (force || delivery_probe_backoff.due(now)) {
+                bool answered = false;
+                bool connected = false;
+                try {
+                    logos::CallError call_err;
+                    auto result =
+                        self->modules().delivery_module.getConnectionStatus(&call_err, 1500);
+                    if (call_err.ok() && result.success && result.value.is_string()) {
+                        const std::string status = result.value.get<std::string>();
+                        answered = true;
+                        connected = (status == "Connected" || status == "PartiallyConnected");
+                    }
+                } catch (...) {
+                    answered = false;
+                }
+                if (answered) {
+                    delivery_probe_backoff.success(now);
+                    delivery_connected = connected;
+                } else {
+                    delivery_probe_backoff.failure(now);
+                    delivery_connected = false;
+                }
             }
             try {
                 logos::CallError call_err;
                 const bool running =
                     self->modules().storage_module.isRunning(&call_err, 1500);
-                probed_storage = call_err.ok() && running;
+                storage_running = call_err.ok() && running;
             } catch (...) {
-                probed_storage = false;
+                storage_running = false;
             }
         }
-        const bool old_delivery =
-            cached_delivery_available.load(std::memory_order_relaxed);
-        const bool old_storage = cached_storage_available.load(std::memory_order_relaxed);
-        const bool delivery_rose = probed_delivery && !old_delivery;
-        const bool storage_rose = probed_storage && !old_storage;
-        if (delivery_rose || storage_rose) {
-            ensureSdkSubscriptions(self, delivery_rose, storage_rose);
-            if (delivery_rose && delivery_bridge) {
-                delivery_bridge->markDeliveryResubscribeNeeded();
-            }
+
+        const kindesk::ActiveBearer previous =
+            active_bearer.load(std::memory_order_acquire);
+        const kindesk::ActiveBearer next = kindesk::chooseActiveBearer(
+            loam_present, loam_connected, delivery_connected, transport_mode);
+
+        cached_loam_present.store(loam_present, std::memory_order_release);
+        if (loam_connected_flag) {
+            loam_connected_flag->store(loam_connected, std::memory_order_release);
         }
+        cached_delivery_connected.store(delivery_connected, std::memory_order_release);
+        active_bearer.store(next, std::memory_order_release);
+
+        ensureDeliveryReceiver(self, next == kindesk::ActiveBearer::Delivery);
+        const bool storage_rose =
+            storage_running && !cached_storage_available.load(std::memory_order_relaxed);
+        ensureStorageReceiver(self, storage_rose);
+
         bool delivery_armed = false;
         bool storage_armed = false;
         {
@@ -919,10 +1181,13 @@ struct KinDeskCoreImpl::Host {
             delivery_armed = delivery_events_armed;
             storage_armed = storage_events_armed;
         }
-        cached_delivery_available.store(probed_delivery && delivery_armed,
+        cached_delivery_available.store(delivery_connected && delivery_armed,
                                         std::memory_order_release);
-        cached_storage_available.store(probed_storage && storage_armed,
+        cached_storage_available.store(storage_running && storage_armed,
                                        std::memory_order_release);
+        if (next != previous && delivery_bridge) {
+            delivery_bridge->markDeliveryResubscribeNeeded();
+        }
         last_probe_ms.store(steadyNowMs(), std::memory_order_relaxed);
     }
 
@@ -950,12 +1215,32 @@ struct KinDeskCoreImpl::Host {
     std::atomic<bool> cached_storage_available{false};
     std::atomic<std::uint64_t> last_probe_ms{0};
 
+    // Active transport bearer (loam_core preferred). `loam_probe_backoff`,
+    // `delivery_probe_backoff`, `loam_bring_up_done` and `loam_bearer_names` are
+    // guarded by `probe_mu_`; the rest are atomics.
+    kindesk::ProbeBackoff loam_probe_backoff;
+    kindesk::ProbeBackoff delivery_probe_backoff;
+    bool loam_bring_up_done = false;
+    std::vector<std::string> loam_bearer_names;
+    std::atomic<bool> cached_loam_present{false};
+    std::atomic<bool> cached_delivery_connected{false};
+    std::atomic<bool> loam_cfg_defaulted{false};
+    std::atomic<kindesk::ActiveBearer> active_bearer{kindesk::ActiveBearer::Spool};
+    std::shared_ptr<std::atomic<std::uint64_t>> loam_rx_dropped;
+    // Shared with the loam status callback, which may run on a foreign thread
+    // and must not reach back into a Host that might be being destroyed.
+    std::shared_ptr<std::atomic<bool>> loam_connected_flag;
+    kindesk::DeliveryTransportMode transport_mode = kindesk::DeliveryTransportMode::Auto;
+
     std::mutex sdk_sub_mu_;
     bool delivery_events_armed = false;
     bool storage_events_armed = false;
+    bool loam_events_armed = false;
     logos::SubHandle delivery_sub;
     logos::SubHandle storage_upload_sub;
     logos::SubHandle storage_download_sub;
+    logos::SubHandle loam_received_sub;
+    logos::SubHandle loam_status_sub;
 
     /// Strips every host path from an error before it crosses the Logos API.
     std::string redactError(std::string error) const {
@@ -1085,6 +1370,9 @@ bool KinDeskCoreImpl::ensureConfiguredLocked(std::string& error) {
     host_->uds_path = uds_path;
     host_->python = python;
     host_->repo = repo;
+    host_->transport_mode = transport_mode;
+    host_->loam_rx_dropped = std::make_shared<std::atomic<std::uint64_t>>(0);
+    host_->loam_connected_flag = std::make_shared<std::atomic<bool>>(false);
 
     auto waiters = std::make_shared<StorageWaiterTable>();
     host_->storage_waiters = waiters;
@@ -1245,15 +1533,43 @@ bool KinDeskCoreImpl::ensureConfiguredLocked(std::string& error) {
         if (!host_) {
             return false;
         }
-        return host_->cached_delivery_available.load(std::memory_order_acquire);
+        const kindesk::ActiveBearer bearer =
+            host_->active_bearer.load(std::memory_order_acquire);
+        if (bearer == kindesk::ActiveBearer::Loam) {
+            return host_->loam_connected_flag &&
+                   host_->loam_connected_flag->load(std::memory_order_acquire);
+        }
+        if (bearer == kindesk::ActiveBearer::Delivery) {
+            return host_->cached_delivery_available.load(std::memory_order_acquire);
+        }
+        return false;
     };
+    // Sends dispatch to the active bearer: loam_core when it is up, otherwise
+    // the direct delivery_module as before.
     auto delivery_send_fn = [this](const std::string& content_topic,
                                    std::span<const std::uint8_t> payload,
                                    std::string& error_out) -> bool {
         try {
             if (!isContextReady()) {
-                error_out = "delivery module is not available";
+                error_out = "transport module is not available";
                 return false;
+            }
+            if (host_->active_bearer.load(std::memory_order_acquire) ==
+                kindesk::ActiveBearer::Loam) {
+                const std::string sealed = kindesk::base64Encode(payload);
+                logos::CallError call_err;
+                const std::string reply =
+                    modules().loam_core.sendSealed(content_topic, sealed, &call_err, 5000);
+                if (!call_err.ok()) {
+                    error_out = call_err.message.empty() ? std::string("loam send failed")
+                                                         : call_err.message;
+                    return false;
+                }
+                if (!reply.empty()) {
+                    error_out = reply;
+                    return false;
+                }
+                return true;
             }
             std::vector<std::uint8_t> bytes(payload.begin(), payload.end());
             logos::CallError call_err;
@@ -1267,16 +1583,34 @@ bool KinDeskCoreImpl::ensureConfiguredLocked(std::string& error) {
             }
             return true;
         } catch (...) {
-            error_out = "delivery send failed";
+            error_out = "transport send failed";
             return false;
         }
     };
+    // Subscribes dispatch the same way; when loam_core is active the direct
+    // delivery_module is never touched.
     auto delivery_subscribe_fn = [this](const std::string& content_topic,
                                         std::string& error_out) -> bool {
         try {
             if (!isContextReady()) {
-                error_out = "delivery module is not available";
+                error_out = "transport module is not available";
                 return false;
+            }
+            if (host_->active_bearer.load(std::memory_order_acquire) ==
+                kindesk::ActiveBearer::Loam) {
+                logos::CallError call_err;
+                const std::string reply =
+                    modules().loam_core.join(content_topic, &call_err, 5000);
+                if (!call_err.ok()) {
+                    error_out = call_err.message.empty() ? std::string("loam join failed")
+                                                         : call_err.message;
+                    return false;
+                }
+                if (!reply.empty()) {
+                    error_out = reply;
+                    return false;
+                }
+                return true;
             }
             logos::CallError call_err;
             auto result = modules().delivery_module.subscribe(content_topic, &call_err, 5000);
@@ -1290,7 +1624,7 @@ bool KinDeskCoreImpl::ensureConfiguredLocked(std::string& error) {
             }
             return true;
         } catch (...) {
-            error_out = "delivery subscribe failed";
+            error_out = "transport subscribe failed";
             return false;
         }
     };
@@ -1309,9 +1643,11 @@ bool KinDeskCoreImpl::ensureConfiguredLocked(std::string& error) {
         host_->delivery_bridge.get());
     host_->controller_ready.store(true, std::memory_order_release);
 
-    // Optional modules may be absent or unloaded; retryable subscriptions are
-    // re-armed whenever the availability probe later observes them come up.
-    host_->ensureSdkSubscriptions(this, false, false);
+    // Optional modules may be absent or unloaded. The direct delivery receiver
+    // is armed only when the probe settles on Delivery; loam_core is brought up
+    // on the first probe that sees it answer.
+    host_->ensureDeliveryReceiver(this, false);
+    host_->ensureStorageReceiver(this, false);
 
     host_->configured.store(true, std::memory_order_release);
     return true;
@@ -1491,12 +1827,31 @@ std::string KinDeskCoreImpl::syncStatusJson(const std::string& request) {
     if (host_->delivery_bridge) {
         delivery_status = host_->delivery_bridge->status();
     }
+    host_->fillDeliveryStatus(delivery_status);
     kindesk::StorageBridgeStatus storage_status;
     storage_status.effective_mode = "local_only";
     if (host_->storage_bridge) {
         storage_status = host_->storage_bridge->status();
     }
     document += ",\"transport_mode\":\"" + jsonEscape(delivery_status.effective_mode) + "\"";
+    document += ",\"active_bearer\":\"" + jsonEscape(delivery_status.active_bearer) + "\"";
+    if (delivery_status.active_bearer == "loam_core") {
+        document += ",\"loam_bearers\":[";
+        bool first_bearer = true;
+        for (const std::string& name : delivery_status.loam_bearers) {
+            if (!first_bearer) {
+                document += ",";
+            }
+            document += "\"" + jsonEscape(name) + "\"";
+            first_bearer = false;
+        }
+        document += "]";
+        document += ",\"loam_rx_dropped\":";
+        document += std::to_string(delivery_status.loam_rx_dropped);
+        document += ",\"loam_config_defaulted\":";
+        document += host_->loam_cfg_defaulted.load(std::memory_order_relaxed) ? "true"
+                                                                             : "false";
+    }
     document += ",\"delivery_available\":";
     document += delivery_status.delivery_available ? "true" : "false";
     document += ",\"storage_mode\":\"" + jsonEscape(storage_status.effective_mode) + "\"";
