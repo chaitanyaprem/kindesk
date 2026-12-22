@@ -43,6 +43,7 @@ public:
     std::string openKinDeskInBrowser(const std::string& session_token);
     std::string createBackup(const std::string& session_token);
     std::string restoreBackup(const std::string& session_token, const std::string& manifest_cid, const std::string& recovery_wrap_cids_csv, const std::string& recovery_phrase, const std::string& target_dir);
+    std::string latestBackupJson(const std::string& session_token);
     std::string wipeAndRestoreTest(const std::string& session_token, const std::string& manifest_cid, const std::string& recovery_wrap_cids_csv, const std::string& recovery_phrase);
     std::string devicePublicIdentity(const std::string& session_token);
     std::string addTrustedPeer(const std::string& session_token, const std::string& ed25519_pub_hex, const std::string& x25519_pub_hex);

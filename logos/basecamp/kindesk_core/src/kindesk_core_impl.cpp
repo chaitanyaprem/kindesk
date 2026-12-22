@@ -16,6 +16,7 @@
 #include <mutex>
 #include <span>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -132,6 +133,54 @@ std::string failJson(const std::string& error) {
 
 std::string failWiped(const std::string& error) {
     return std::string("{\"ok\":false,\"wiped\":true,\"error\":\"") + jsonEscape(error) + "\"}";
+}
+
+/// A transient Storage miss the caller can retry: `{"ok":false,"retryable":true,
+/// "error":"…"}`, with the optional `wiped` flag for the wipe-and-restore path.
+std::string failRetryable(const std::string& error, bool wiped) {
+    return std::string("{\"ok\":false,") + (wiped ? "\"wiped\":true," : "") +
+           "\"retryable\":true,\"error\":\"" + jsonEscape(error) + "\"}";
+}
+
+/// Runs one restore, retrying up to two extra times (4 s, then 8 s backoff) on
+/// a transient Logos Storage P2P miss. No retry starts once 25 s have passed,
+/// but a single attempt can itself wait up to the download timeout (~30 s), so
+/// the call can outlast the UI's remote-call timeout; the UI treats a timed-out
+/// call like a retryable miss. A permanent failure (bad
+/// phrase, `kdc1_` digest mismatch, wrong epoch) is returned immediately with
+/// the controller's own message; a still-transient one sets `retryable_out` and
+/// the friendly retry guidance.
+bool restoreWithRetry(kindesk::HouseholdController& controller,
+                      const std::string& session_token, const std::string& manifest_cid,
+                      const std::vector<std::string>& recovery_wrap_cids,
+                      const std::string& recovery_phrase, const std::string& target_dir,
+                      kindesk::RestoreResult& result_out, bool& retryable_out,
+                      std::string& error_out) {
+    retryable_out = false;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(25);
+    const std::chrono::seconds backoff[] = {std::chrono::seconds(4), std::chrono::seconds(8)};
+    for (std::size_t attempt = 0; attempt < 3; ++attempt) {
+        error_out.clear();
+        if (controller.restoreFromRecoveryPhrase(session_token, manifest_cid, recovery_wrap_cids,
+                                                 recovery_phrase, kMinRestoreEpoch, target_dir,
+                                                 result_out, error_out)) {
+            return true;
+        }
+        if (!kindesk::isTransientDownloadError(error_out)) {
+            return false;
+        }
+        if (attempt + 1 >= 3) {
+            break;
+        }
+        if (std::chrono::steady_clock::now() + backoff[attempt] >= deadline) {
+            break;
+        }
+        std::this_thread::sleep_for(backoff[attempt]);
+    }
+    retryable_out = true;
+    error_out =
+        "The backup is still propagating on Logos Storage \u2014 try again in about 15 seconds.";
+    return false;
 }
 
 /// Turns a controller status document into a reply by adding `"ok":true`.
@@ -2358,14 +2407,30 @@ std::string KinDeskCoreImpl::restoreBackup(const std::string& session_token,
     std::string phrase = recovery_phrase;
     WipeString wipe_phrase{phrase};
     kindesk::RestoreResult result;
-    if (!host_->controller->restoreFromRecoveryPhrase(session_token, manifest_cid, wrap_cids,
-                                                     phrase, kMinRestoreEpoch, target_dir, result,
-                                                     error)) {
-        return failJson(host_->redactError(error));
+    bool retryable = false;
+    if (!restoreWithRetry(*host_->controller, session_token, manifest_cid, wrap_cids, phrase,
+                          target_dir, result, retryable, error)) {
+        return retryable ? failRetryable(error, false) : failJson(host_->redactError(error));
     }
     return std::string("{\"ok\":true,\"epoch\":") + std::to_string(result.epoch) +
            ",\"db_size\":" + std::to_string(result.db_size) +
            ",\"files_restored\":" + std::to_string(result.files_restored) + "}";
+}
+
+std::string KinDeskCoreImpl::latestBackupJson(const std::string& session_token) {
+    std::lock_guard<std::mutex> lock(host_->mu);
+    std::string error;
+    if (!ensureConfiguredLocked(error)) {
+        return failJson(error);
+    }
+    if (!authorizeLocked(session_token, error)) {
+        return failJson(host_->redactError(error));
+    }
+    std::string document;
+    if (!host_->controller->latestBackupJson(session_token, document, error)) {
+        return failJson(host_->redactError(error));
+    }
+    return document;
 }
 
 std::string KinDeskCoreImpl::wipeAndRestoreTest(const std::string& session_token,
@@ -2421,10 +2486,10 @@ std::string KinDeskCoreImpl::wipeAndRestoreTest(const std::string& session_token
     std::string phrase = recovery_phrase;
     WipeString wipe_phrase{phrase};
     kindesk::RestoreResult result;
-    if (!host_->controller->restoreFromRecoveryPhrase(session_token, manifest_cid, wrap_cids,
-                                                     phrase, kMinRestoreEpoch, host_->vault_dir,
-                                                     result, error)) {
-        return failWiped(host_->redactError(error));
+    bool retryable = false;
+    if (!restoreWithRetry(*host_->controller, session_token, manifest_cid, wrap_cids, phrase,
+                          host_->vault_dir, result, retryable, error)) {
+        return retryable ? failRetryable(error, true) : failWiped(host_->redactError(error));
     }
     return std::string("{\"ok\":true,\"wiped\":true,\"epoch\":") + std::to_string(result.epoch) +
            ",\"db_size\":" + std::to_string(result.db_size) +

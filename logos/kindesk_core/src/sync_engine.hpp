@@ -329,6 +329,30 @@ public:
     using KeyUpdateCallback = std::function<bool(const KeyUpdateFrame&, std::string& error_out)>;
     void setKeyUpdateCallback(KeyUpdateCallback cb);
 
+    /// Callback invoked for one authenticated `KDB1` backup pointer. Returns
+    /// false to reject it (the controller owns the epoch/timestamp checks).
+    using BackupPointerCallback =
+        std::function<bool(const BackupPointerFrame&, std::string& error_out)>;
+    void setBackupPointerCallback(BackupPointerCallback cb);
+
+    /// Handles one inbound `KDB1` frame: verifies the outer signature and trust,
+    /// drops this device's own echo, then hands the frame to the controller.
+    bool handleIncomingBackupPointerFrame(std::span<const std::uint8_t> wire,
+                                          SyncStats* stats_out, std::string& error_out);
+
+    /// Seals and publishes this device's own `KDB1` pointer at `epoch` with the
+    /// supplied wall-clock `timestamp_ms`.
+    ///
+    /// Only a frame this device signs is ever emitted, so a received pointer is
+    /// never relayed. Fails closed when this device does not hold `epoch`.
+    bool publishBackupPointer(std::uint32_t epoch, const std::string& manifest_cid,
+                              const std::string& recovery_wrap_cid,
+                              std::uint64_t timestamp_ms, std::string& error_out);
+
+    /// PHI-free count of inbound `KDB1` frames this engine rejected. Purely
+    /// observational; exposed for the unauthenticated status document.
+    std::uint64_t kdb1RejectedCount() const { return kdb1_rejected_; }
+
     /// Moves this engine to `epoch` after a validated keyring update made the
     /// key available. Requires `epoch > active_epoch_`.
     bool adoptActiveEpoch(std::uint32_t epoch, std::string& error_out);
@@ -427,6 +451,10 @@ private:
     /// Bounded FIFO replay cache over `SHA-256(raw KDK1 wire)`.
     std::deque<std::array<std::uint8_t, 32>> kdk_replay_order_;
     std::set<std::array<std::uint8_t, 32>> kdk_replay_seen_;
+    /// Backup-pointer adoption sink, installed by the household controller.
+    BackupPointerCallback backup_pointer_callback_;
+    /// PHI-free count of rejected `KDB1` frames (decode, trust or callback).
+    std::uint64_t kdb1_rejected_ = 0;
 };
 
 }  // namespace kindesk

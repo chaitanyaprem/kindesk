@@ -4033,6 +4033,16 @@ void test_kdk1_adopter_can_immediately_create_backup_and_restore() {
     CHECK(backup_wrap_cid == wrap_epoch2);
     CHECK(backup_result.files_count > 0);
 
+    // Spec A3: the successful backup also publishes a sealed `KDB1` pointer, and
+    // the other paired device adopts it (no CID is ever sent in the clear).
+    {
+        std::string a_json;
+        REQUIRE(controller_a.latestBackupJson(token_a, a_json, error));
+        CHECK(a_json.find(backup_result.manifest_cid) != std::string::npos);
+        CHECK(a_json.find(backup_wrap_cid) != std::string::npos);
+        CHECK(a_json.find("\"from_this_device\":false") != std::string::npos);
+    }
+
     // A fresh device restores solely from B's backup plus the 24-word phrase
     // and the epoch-2 recovery wrap recorded by KDP2/KDK1.
     HouseholdController fresh(make_config("fresh"), nullptr, &storage_b, nullptr);

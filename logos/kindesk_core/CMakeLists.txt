@@ -206,6 +206,21 @@ foreach(test_name IN LISTS KINDESK_LOAM_TESTS)
   set_tests_properties(${test_name} PROPERTIES TIMEOUT 120)
 endforeach()
 
+add_executable(test_backup_pointer tests/test_backup_pointer.cpp)
+target_link_libraries(test_backup_pointer PRIVATE kindesk_core_lib kindesk_strict_warnings)
+
+set(KINDESK_BACKUP_POINTER_TESTS
+  test_kdb1_round_trip_and_rejects
+  test_transient_download_classifier
+  test_kdb1_controller_learns_and_persists
+  test_kdb1_controller_republishes_on_catchup
+  test_kdb1_old_state_without_pointer_loads)
+
+foreach(test_name IN LISTS KINDESK_BACKUP_POINTER_TESTS)
+  add_test(NAME ${test_name} COMMAND test_backup_pointer ${test_name})
+  set_tests_properties(${test_name} PROPERTIES TIMEOUT 120)
+endforeach()
+
 add_executable(test_phase4_gate tests/test_phase4_gate.cpp)
 target_link_libraries(test_phase4_gate PRIVATE kindesk_core_lib kindesk_strict_warnings)
 target_compile_definitions(test_phase4_gate PRIVATE

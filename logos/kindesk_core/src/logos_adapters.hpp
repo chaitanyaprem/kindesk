@@ -268,7 +268,8 @@ std::string base64Encode(std::span<const std::uint8_t> bytes);
 /// Decodes a `loam_core.received` payload into opaque sealed bytes.
 ///
 /// Accepts standard and URL-safe base64, padded or not. A payload that is
-/// already a KinDesk wire frame (`KDS1` / `KDR1` / `KDK1`) is returned as-is;
+/// already a KinDesk wire frame (`KDS1` / `KDR1` / `KDK1` / `KDB1`) is returned
+/// as-is;
 /// otherwise, when the decoded bytes are themselves valid base64 text, a
 /// second layer is peeled (peers may double-base64). At most two layers are
 /// peeled. Anything else fails closed with `error_out`, including an input

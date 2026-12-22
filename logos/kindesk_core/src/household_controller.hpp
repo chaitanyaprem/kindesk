@@ -111,11 +111,14 @@ public:
     std::string authStatusJson();
     /// `{"initialized":…,"joined":…,"unlocked":…,"active_epoch":…,
     ///   "trusted_peers_active":…,"trusted_peers_revoked":…,"stored_frames":…,
-    ///   "purged_ids":…,"last_pulled_seq":…,"has_latest_backup":…}`
+    ///   "purged_ids":…,"last_pulled_seq":…,"has_latest_backup":…,
+    ///   "latest_backup_available":…,"latest_backup_age_ms":…,
+    ///   "latest_backup_epoch":…,"kdb1_rejected":…}`
     ///
     /// `device_id` is never emitted here: this document is unauthenticated, and
     /// the device id is only ever handed out through the authenticated
-    /// `getDevicePublicIdentity()`.
+    /// `getDevicePublicIdentity()`. The backup-pointer fields are PHI-free and
+    /// CID-free: they carry only availability, age, epoch and rejection count.
     std::string syncStatusJson();
 
     // ------------------------------------------- lifecycle / init / auth --
@@ -246,8 +249,25 @@ public:
     bool setTransportOnline(const std::string& session_token, bool online,
                             std::string& error_out);
 
+    /// Session-authenticated latest-backup pointer. Returns
+    /// `{"ok":true,"available":true,"manifest_cid":…,"recovery_wrap_cid":…,
+    ///   "epoch":N,"age_ms":N,"from_this_device":bool}` or
+    /// `{"ok":true,"available":false}`. The CIDs are only ever returned by
+    /// this session-authenticated call.
+    bool latestBackupJson(const std::string& session_token, std::string& json_out,
+                          std::string& error_out);
+
     /// The live sync engine, or null when locked. For tests and host wiring.
     SyncEngine* syncEngineForTesting();
+
+    /// Test-only seam (mirrors `syncEngineForTesting`): seeds the in-memory
+    /// latest-backup pointer without a running engine, so the inbound,
+    /// persistence and re-publish paths can be exercised without starting the
+    /// Python engine. It does not persist and the host never calls it.
+    void seedLatestBackupForTesting(const std::string& manifest_cid,
+                                    const std::string& recovery_wrap_cid, std::uint32_t epoch,
+                                    std::uint64_t timestamp_ms,
+                                    const std::string& from_device_id);
 
     // ------------------------------------------ background auto-sync --------
 
@@ -280,6 +300,18 @@ private:
         std::vector<std::uint8_t> salt;
         std::array<std::uint8_t, 32> verifier{};
         std::uint32_t iterations = 0;
+    };
+
+    /// The latest encrypted-backup locator this device knows about, whether it
+    /// created it (usual case) or learned it from a trusted peer's `KDB1`.
+    struct LatestBackup {
+        std::string manifest_cid;
+        std::string recovery_wrap_cid;
+        std::uint32_t epoch = 0;
+        std::uint64_t timestamp_ms = 0;
+        /// The device id that authored the pointer; empty for names learned
+        /// before this field existed on disk.
+        std::string from_device_id;
     };
 
     std::uint64_t nowMsLocked() const;
@@ -316,6 +348,14 @@ private:
     /// Applies an authenticated inbound `KDK1` keyring update while `mu_` is
     /// already held by the calling sync entry point.
     bool handleInboundKeyUpdateLocked(const KeyUpdateFrame& frame, std::string& error_out);
+    /// Validates, opens and adopts an inbound `KDB1` backup pointer while `mu_`
+    /// is already held by the calling sync entry point.
+    bool handleInboundBackupPointerLocked(const BackupPointerFrame& frame,
+                                          std::string& error_out);
+    /// Re-publishes this device's own latest backup pointer on a catch-up.
+    /// Never relays another device's frame. A missing pointer or a pointer this
+    /// device did not author is a quiet no-op.
+    bool republishOwnBackupPointerLocked(std::string& error_out);
 
     mutable std::mutex mu_;
     /// Guards only the fast session token mirror; lock order is always
@@ -354,7 +394,7 @@ private:
     std::array<std::uint8_t, 32> authority_pub_{};
     std::uint32_t active_epoch_ = 0;
     std::map<std::uint32_t, std::string> recovery_wrap_cids_;
-    std::string latest_backup_manifest_cid_;
+    LatestBackup latest_backup_;
 };
 
 }  // namespace kindesk

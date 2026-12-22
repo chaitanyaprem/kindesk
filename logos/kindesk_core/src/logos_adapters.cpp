@@ -510,7 +510,8 @@ bool hasWireMagic(std::span<const std::uint8_t> bytes) {
     }
     return std::memcmp(bytes.data(), "KDS1", 4) == 0 ||
            std::memcmp(bytes.data(), "KDR1", 4) == 0 ||
-           std::memcmp(bytes.data(), "KDK1", 4) == 0;
+           std::memcmp(bytes.data(), "KDK1", 4) == 0 ||
+           std::memcmp(bytes.data(), "KDB1", 4) == 0;
 }
 
 }  // namespace
@@ -1054,7 +1055,8 @@ void LogosDeliveryTransportBridge::onIncomingDeliveryMessage(
     const bool magic_ok =
         std::memcmp(payload.data(), "KDS1", 4) == 0 ||
         std::memcmp(payload.data(), "KDR1", 4) == 0 ||
-        std::memcmp(payload.data(), "KDK1", 4) == 0;
+        std::memcmp(payload.data(), "KDK1", 4) == 0 ||
+        std::memcmp(payload.data(), "KDB1", 4) == 0;
     if (!magic_ok) {
         return;
     }

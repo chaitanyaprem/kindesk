@@ -76,6 +76,17 @@ Item {
     property bool showRestore: false
     property string latestBackupManifestCid: ""
     property string latestBackupWrapCid: ""
+    // Spec A3: the latest-backup pointer advertised by every paired device.
+    property bool latestBackupAvailable: false
+    property int latestBackupEpoch: 0
+    property int latestBackupAgeMs: -1
+    property bool latestBackupFromThisDevice: false
+    // One authenticated fetch per unavailable -> available transition, so the
+    // 2 s unauthenticated status poll never turns into an authenticated poll.
+    property bool latestBackupFetched: false
+    property bool restoreInFlight: false
+    property bool restoreRetryable: false
+    property string restoreRetryMessage: ""
 
     property string publicKeysText: ""
     property string inviteOutText: ""
@@ -197,6 +208,16 @@ Item {
         root.autoSyncOutcome = obj.auto_sync_last_outcome ? String(obj.auto_sync_last_outcome) : "locked"
         root.lastSyncAgeMs = obj.last_sync_age_ms === undefined ? -1 : Number(obj.last_sync_age_ms)
         root.lastCatchupAgeMs = obj.last_catchup_age_ms === undefined ? -1 : Number(obj.last_catchup_age_ms)
+        var wasLatestBackupAvailable = root.latestBackupAvailable
+        root.latestBackupAvailable = obj.latest_backup_available === true
+        root.latestBackupEpoch = obj.latest_backup_epoch === undefined ? 0 : (Number(obj.latest_backup_epoch) || 0)
+        root.latestBackupAgeMs = obj.latest_backup_age_ms === undefined ? -1 : Number(obj.latest_backup_age_ms)
+        if (!root.latestBackupAvailable) {
+            root.latestBackupFetched = false
+        } else if (!wasLatestBackupAvailable || !root.latestBackupFetched) {
+            root.latestBackupFetched = true
+            root.refreshLatestBackup()
+        }
     }
 
     // Compact, human-friendly age for the auto-sync status line.
@@ -224,6 +245,14 @@ Item {
         root.confirmWipeArmed = false
         root.latestBackupManifestCid = ""
         root.latestBackupWrapCid = ""
+        root.latestBackupAvailable = false
+        root.latestBackupEpoch = 0
+        root.latestBackupAgeMs = -1
+        root.latestBackupFromThisDevice = false
+        root.latestBackupFetched = false
+        root.restoreInFlight = false
+        root.restoreRetryable = false
+        root.restoreRetryMessage = ""
         passphraseInput.text = ""
         phraseInput.text = ""
         inviteInput.text = ""
@@ -312,6 +341,71 @@ Item {
         var i
         for (i = 0; i < args.length; i++) full.push(args[i])
         root.act(method, full, timeoutMs, onOk)
+    }
+
+    // Fetches the authenticated latest-backup pointer once per availability
+    // transition. It never runs on a timer, so the 2 s unauthenticated status
+    // poll stays unauthenticated. Carries no secret; the phrase is still typed
+    // by the user at restore time.
+    function refreshLatestBackup() {
+        if (root.sessionToken.length === 0) return
+        var token = root.sessionToken
+        var gen = root.sessionGen
+        root.callVia("latestBackupJson", [token], function (raw) {
+            if (root.lockBusy || root.sessionGen !== gen || root.sessionToken !== token) return
+            var obj = root.asObject(raw)
+            if (!obj || obj.ok !== true || obj.available !== true) return
+            if (obj.epoch !== undefined) root.latestBackupEpoch = Number(obj.epoch) || 0
+            if (obj.age_ms !== undefined) root.latestBackupAgeMs = Number(obj.age_ms)
+            root.latestBackupFromThisDevice = obj.from_this_device === true
+            root.latestBackupManifestCid = String(obj.manifest_cid || "")
+            root.latestBackupWrapCid = String(obj.recovery_wrap_cid || "")
+        }, 20000)
+    }
+
+    // Restores from the fields, showing the friendly retry guidance both for a
+    // structured `retryable:true` reply and for a null/undefined reply (the
+    // UI-side remote-call timeout).
+    function restoreNow() {
+        if (root.lockBusy || root.busy) return
+        if (root.sessionToken.length === 0) {
+            root.lastNote = "Unlock the session first"
+            return
+        }
+        var phrase = phraseInput.text
+        phraseInput.text = ""
+        var token = root.sessionToken
+        var gen = root.sessionGen
+        root.restoreInFlight = true
+        root.restoreRetryable = false
+        root.restoreRetryMessage = ""
+        root.busy = true
+        root.lastNote = "Downloading encrypted backup from Logos Storage\u2026"
+        root.callVia("wipeAndRestoreTest", [token, cidInput.text, wrapCidInput.text, phrase], function (raw) {
+            root.restoreInFlight = false
+            root.busy = false
+            if (root.lockBusy || root.sessionGen !== gen) return
+            var obj = root.asObject(raw)
+            if (obj && obj.ok === true) {
+                root.restoreRetryable = false
+                root.lastNote = "Restore finished. epoch " + obj.epoch
+                        + ", database bytes " + obj.db_size
+                        + ", files " + obj.files_restored
+                root.refresh()
+                return
+            }
+            if ((obj && obj.retryable === true) || !obj) {
+                root.restoreRetryable = true
+                root.restoreRetryMessage = obj && obj.error
+                        ? String(obj.error)
+                        : "The backup is still propagating on Logos Storage \u2014 try again in about 15 seconds."
+                root.lastNote = root.restoreRetryMessage
+                root.refresh()
+                return
+            }
+            root.lastNote = obj && obj.error ? String(obj.error) : "Restore failed"
+            root.refresh()
+        }, 180000)
     }
 
     // Pulls "<label> <hex>" out of a pasted "Copy Public Keys" or "Copy Invite"
@@ -1396,6 +1490,50 @@ Item {
                         wrapMode: Text.WrapAnywhere
                         textFormat: Text.PlainText
                     }
+                    Text {
+                        width: parent.width
+                        visible: root.unlocked && root.latestBackupAvailable
+                        text: "Latest backup: epoch " + root.latestBackupEpoch + " \u00b7 "
+                                + root.formatAge(root.latestBackupAgeMs) + " \u00b7 from "
+                                + (root.latestBackupFromThisDevice ? "this device" : "another device")
+                        color: "#d5e2da"
+                        wrapMode: Text.WordWrap
+                        textFormat: Text.PlainText
+                    }
+                    Rectangle {
+                        width: useLatestLabel.implicitWidth + 22
+                        height: 34
+                        radius: 6
+                        visible: root.unlocked && root.latestBackupAvailable
+                        color: useLatestArea.pressed ? "#1f6f4a" : "#244235"
+                        Text {
+                            id: useLatestLabel
+                            anchors.centerIn: parent
+                            text: "Use latest backup"
+                            color: "#f4f7f5"
+                            textFormat: Text.PlainText
+                        }
+                        MouseArea {
+                            id: useLatestArea
+                            anchors.fill: parent
+                            enabled: !root.busy && !root.lockBusy && root.unlocked
+                            onClicked: root.actAuthed("latestBackupJson", [], 20000, function (obj) {
+                                if (!obj || obj.available !== true) {
+                                    root.lastNote = "No latest backup is available yet"
+                                    return
+                                }
+                                cidInput.text = String(obj.manifest_cid || "")
+                                wrapCidInput.text = String(obj.recovery_wrap_cid || "")
+                                root.latestBackupManifestCid = cidInput.text
+                                root.latestBackupWrapCid = wrapCidInput.text
+                                root.latestBackupFromThisDevice = obj.from_this_device === true
+                                root.restoreRetryable = false
+                                root.restoreRetryMessage = ""
+                                root.showRestore = true
+                                root.lastNote = "Filled the latest backup CIDs \u2014 enter the 24-word recovery phrase"
+                            })
+                        }
+                    }
 
                     Rectangle {
                         width: parent.width
@@ -1502,37 +1640,64 @@ Item {
                                 font.pixelSize: 13
                             }
                         }
-                        Rectangle {
-                            width: labelRestore.implicitWidth + 22
-                            height: 34
-                            radius: 6
-                            color: restoreArea.pressed ? "#7a3b34" : "#a4503f"
-                            opacity: root.busy || root.lockBusy || !root.unlocked ? 0.45 : 1
-                            Text {
-                                id: labelRestore
-                                anchors.centerIn: parent
-                                text: root.confirmWipeArmed ? "Click again to replace local vault" : "Restore from Backup"
-                                color: "#f4f7f5"
-                                textFormat: Text.PlainText
-                            }
-                            MouseArea {
-                                id: restoreArea
-                                anchors.fill: parent
-                                enabled: !root.busy && !root.lockBusy && root.unlocked
-                                onClicked: {
-                                    if (!root.confirmWipeArmed) {
-                                        root.confirmWipeArmed = true
-                                        root.lastNote = "Click again to replace this device's local vault with the encrypted backup"
-                                        return
+                        Text {
+                            width: parent.width
+                            visible: root.restoreRetryable
+                            text: root.restoreRetryMessage
+                            color: "#e0b15a"
+                            wrapMode: Text.WordWrap
+                            textFormat: Text.PlainText
+                        }
+                        Row {
+                            spacing: 8
+                            Rectangle {
+                                width: labelRestore.implicitWidth + 22
+                                height: 34
+                                radius: 6
+                                color: restoreArea.pressed ? "#7a3b34" : "#a4503f"
+                                opacity: root.busy || root.lockBusy || !root.unlocked ? 0.45 : 1
+                                Text {
+                                    id: labelRestore
+                                    anchors.centerIn: parent
+                                    text: root.restoreInFlight ? "Downloading encrypted backup from Logos Storage\u2026"
+                                            : (root.confirmWipeArmed ? "Click again to replace local vault" : "Restore from Backup")
+                                    color: "#f4f7f5"
+                                    textFormat: Text.PlainText
+                                }
+                                MouseArea {
+                                    id: restoreArea
+                                    anchors.fill: parent
+                                    enabled: !root.busy && !root.lockBusy && root.unlocked
+                                    onClicked: {
+                                        if (root.restoreInFlight) return
+                                        if (!root.confirmWipeArmed) {
+                                            root.confirmWipeArmed = true
+                                            root.lastNote = "Click again to replace this device's local vault with the encrypted backup"
+                                            return
+                                        }
+                                        root.confirmWipeArmed = false
+                                        root.restoreNow()
                                     }
-                                    root.confirmWipeArmed = false
-                                    var phrase = phraseInput.text
-                                    phraseInput.text = ""
-                                    root.actAuthed("wipeAndRestoreTest", [cidInput.text, wrapCidInput.text, phrase], 180000, function (obj) {
-                                        root.lastNote = "Restore finished. epoch " + obj.epoch
-                                                + ", database bytes " + obj.db_size
-                                                + ", files " + obj.files_restored
-                                    })
+                                }
+                            }
+                            Rectangle {
+                                width: retryRestoreLabel.implicitWidth + 22
+                                height: 34
+                                radius: 6
+                                visible: root.restoreRetryable
+                                color: retryRestoreArea.pressed ? "#1f6f4a" : "#2f9e6b"
+                                Text {
+                                    id: retryRestoreLabel
+                                    anchors.centerIn: parent
+                                    text: "Retry"
+                                    color: "#f4f7f5"
+                                    textFormat: Text.PlainText
+                                }
+                                MouseArea {
+                                    id: retryRestoreArea
+                                    anchors.fill: parent
+                                    enabled: !root.busy && !root.lockBusy && root.unlocked
+                                    onClicked: root.restoreNow()
                                 }
                             }
                         }

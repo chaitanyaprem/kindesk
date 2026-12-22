@@ -93,10 +93,11 @@ void test_decode_loam_payload() {
     const std::vector<std::uint8_t> kds = bytesOf("KDS1-synthetic-frame-body-0001");
     const std::vector<std::uint8_t> kdr = bytesOf("KDR1-synthetic-frame-body-0002");
     const std::vector<std::uint8_t> kdk = bytesOf("KDK1-synthetic-frame-body-0003");
+    const std::vector<std::uint8_t> kdb = bytesOf("KDB1-synthetic-frame-body-0004");
     std::vector<std::uint8_t> out;
     std::string error;
 
-    for (const std::vector<std::uint8_t>& frame : {kds, kdr, kdk}) {
+    for (const std::vector<std::uint8_t>& frame : {kds, kdr, kdk, kdb}) {
         const std::string encoded = kindesk::base64Encode(frame);
         out.clear();
         error.clear();
