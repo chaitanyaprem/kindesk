@@ -42,6 +42,24 @@ constexpr const char* kDefaultUdsPath = "/tmp/kd-kindesk-bc/control.sock";
 constexpr const char* kHandoffCaller = "kindesk_ui_backend";
 constexpr std::uint16_t kPort = 8770;
 constexpr std::size_t kMaxUdsPathBytes = 103;
+
+/// The engine's loopback port: `KINDESK_ENGINE_PORT` when it is a whole number
+/// in 1024..65535 (so a test node can run beside a KinDesk already on 8770),
+/// otherwise 8770.
+std::uint16_t enginePort() {
+    const char* raw = std::getenv("KINDESK_ENGINE_PORT");
+    if (raw == nullptr || raw[0] == '\0') {
+        return kPort;
+    }
+    unsigned long value = 0;
+    for (const char* p = raw; *p != '\0'; ++p) {
+        if (*p < '0' || *p > '9' || value > 65535) {
+            return kPort;
+        }
+        value = value * 10 + static_cast<unsigned long>(*p - '0');
+    }
+    return (value >= 1024 && value <= 65535) ? static_cast<std::uint16_t>(value) : kPort;
+}
 constexpr std::uint32_t kMinRestoreEpoch = 1;
 
 struct WipeString {
@@ -1681,7 +1699,7 @@ bool KinDeskCoreImpl::configureEngineLocked(const std::string& passphrase, std::
     config.working_dir = host_->repo;
     config.data_dir = host_->vault_dir;
     config.uds_path = host_->uds_path;
-    config.port = kPort;
+    config.port = enginePort();
     config.auth_passphrase = passphrase;
     config.startup_timeout_ms = 20000;
     config.shutdown_timeout_ms = 15000;
@@ -1703,7 +1721,7 @@ void KinDeskCoreImpl::clearEnginePassphraseLocked() {
     config.working_dir = host_->repo;
     config.data_dir = host_->vault_dir;
     config.uds_path = host_->uds_path;
-    config.port = kPort;
+    config.port = enginePort();
     config.startup_timeout_ms = 20000;
     config.shutdown_timeout_ms = 15000;
     std::string ignored;
@@ -2102,7 +2120,7 @@ std::string KinDeskCoreImpl::openKinDeskInBrowser(const std::string& session_tok
             return failJson(host_->redactError(error));
         }
     }
-    if (!kindesk::EngineSupervisor::validateHandoffUrl(url, kPort)) {
+    if (!kindesk::EngineSupervisor::validateHandoffUrl(url, enginePort())) {
         return failJson("refusing a login handoff URL that is not this engine's loopback handoff");
     }
     std::string error;
