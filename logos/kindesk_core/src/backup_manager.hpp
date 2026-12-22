@@ -102,4 +102,13 @@ private:
     std::map<std::string, std::vector<std::string>> dedup_;
 };
 
+/// True when a Storage download error is transient — a Logos Storage P2P miss
+/// that may resolve if the restore is retried shortly: no result, a timeout,
+/// "not found", or "no providers".
+///
+/// A wrong phrase, a digest mismatch or a wrong epoch is never transient, so a
+/// caller that classifies before retrying still fails closed on those. The
+/// match is a pure, SDK-free string test, unit-tested directly.
+bool isTransientDownloadError(const std::string& error);
+
 }  // namespace kindesk

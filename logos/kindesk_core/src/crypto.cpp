@@ -792,6 +792,66 @@ bool deriveSyncSubKey(const EpochKey& epoch_key, SubKey& out, std::string* error
                                epoch_key.epoch, out, error_out);
 }
 
+bool deriveBackupPointerKey(const EpochKey& epoch_key, SecretKey32& key_out,
+                           std::string* error_out) {
+    if (epoch_key.epoch == 0) {
+        return fail(error_out, "epoch must be at least 1");
+    }
+    std::array<std::uint8_t, 32> material{};
+    if (!hkdfSha256(epoch_key.secret.view(), "kindesk/backup-pointer/v1", material.data(),
+                    material.size(), error_out)) {
+        OPENSSL_cleanse(material.data(), material.size());
+        return false;
+    }
+    const bool assigned = key_out.assign(material);
+    OPENSSL_cleanse(material.data(), material.size());
+    if (!assigned) {
+        return fail(error_out, "derived backup pointer key has the wrong length");
+    }
+    return true;
+}
+
+bool sealAead(const SecretKey32& key, std::span<const std::uint8_t> nonce,
+              std::span<const std::uint8_t> aad, std::span<const std::uint8_t> plaintext,
+              std::vector<std::uint8_t>& sealed_out, std::string* error_out) {
+    sealed_out.clear();
+    if (nonce.size() != kNonceBytes) {
+        return fail(error_out, "AEAD nonce must be exactly 12 bytes");
+    }
+    if (plaintext.size() > 0xffffffffu) {
+        return fail(error_out, "AEAD plaintext is too large");
+    }
+    std::vector<std::uint8_t> sealed(plaintext.size() + kTagBytes, 0);
+    std::string error;
+    if (!gcmSeal(key.view(), nonce.data(), aad, plaintext, sealed.data(),
+                 sealed.data() + plaintext.size(), &error)) {
+        return fail(error_out, error.c_str());
+    }
+    sealed_out = std::move(sealed);
+    return true;
+}
+
+bool openAead(const SecretKey32& key, std::span<const std::uint8_t> nonce,
+              std::span<const std::uint8_t> aad, std::span<const std::uint8_t> sealed,
+              SecretBytes& plaintext_out, std::string* error_out) {
+    plaintext_out.clear();
+    if (nonce.size() != kNonceBytes) {
+        return fail(error_out, "AEAD nonce must be exactly 12 bytes");
+    }
+    if (sealed.size() < kTagBytes) {
+        return fail(error_out, "AEAD ciphertext is shorter than its tag");
+    }
+    const std::size_t cipher_len = sealed.size() - kTagBytes;
+    SecretBytes plaintext(cipher_len);
+    std::string error;
+    if (!gcmOpen(key.view(), nonce.data(), aad, sealed.first(cipher_len),
+                 sealed.data() + cipher_len, plaintext.data(), &error)) {
+        return fail(error_out, error.c_str());
+    }
+    plaintext_out = std::move(plaintext);
+    return true;
+}
+
 bool deriveBackupKey(const HouseholdRootKey& root, std::uint32_t epoch, SubKey& out,
                      std::string* error_out) {
     EpochKey epoch_key;

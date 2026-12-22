@@ -214,6 +214,25 @@ bool deriveBackupSubKey(const EpochKey& epoch_key, SubKey& out, std::string* err
 /// Messaging/sync epoch key for `epoch_key.epoch`.
 bool deriveSyncSubKey(const EpochKey& epoch_key, SubKey& out, std::string* error_out);
 
+/// AEAD key that seals a `KDB1` backup pointer: `HKDF-SHA256` over an epoch
+/// key with the domain label `"kindesk/backup-pointer/v1"`.
+bool deriveBackupPointerKey(const EpochKey& epoch_key, SecretKey32& key_out,
+                           std::string* error_out);
+
+/// AES-256-GCM with a caller-supplied 12-byte nonce and explicit AAD.
+///
+/// `sealed_out` is the ciphertext followed by the 16-byte GCM tag, so the
+/// result is self-contained on the wire. Unlike `sealEnvelope`, this is a bare
+/// AEAD seam for frame payloads that bind their own context as AAD.
+bool sealAead(const SecretKey32& key, std::span<const std::uint8_t> nonce,
+              std::span<const std::uint8_t> aad, std::span<const std::uint8_t> plaintext,
+              std::vector<std::uint8_t>& sealed_out, std::string* error_out);
+
+/// Inverse of `sealAead()`: authenticates and opens `sealed` (ciphertext ‖ tag).
+bool openAead(const SecretKey32& key, std::span<const std::uint8_t> nonce,
+              std::span<const std::uint8_t> aad, std::span<const std::uint8_t> sealed,
+              SecretBytes& plaintext_out, std::string* error_out);
+
 /// Backup key for `epoch` (>= 1), derived through `deriveDeterministicEpochKey`
 /// so existing recovery-mode callers keep working.
 bool deriveBackupKey(const HouseholdRootKey& root, std::uint32_t epoch, SubKey& out,

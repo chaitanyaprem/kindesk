@@ -622,6 +622,10 @@ void SyncEngine::attachSubscription() {
         }
         if (std::memcmp(magic.data(), "KDK1", 4) == 0) {
             self->handleIncomingKeyUpdateFrame(wire, &stats, error);
+            return;
+        }
+        if (std::memcmp(magic.data(), "KDB1", 4) == 0) {
+            self->handleIncomingBackupPointerFrame(wire, &stats, error);
         }
         // Anything else on this topic is not ours; it is dropped silently
         // rather than mistaken for a frame we failed to verify.
@@ -1605,6 +1609,62 @@ bool SyncEngine::distributeEpochKeyUpdates(const SecretKey32& authority_seed,
         }
     }
     return !fatal_error;
+}
+
+// --------------------------------------------------------- KDB1 backup pointers --
+
+void SyncEngine::setBackupPointerCallback(BackupPointerCallback cb) {
+    backup_pointer_callback_ = std::move(cb);
+}
+
+bool SyncEngine::publishBackupPointer(std::uint32_t epoch, const std::string& manifest_cid,
+                                      const std::string& recovery_wrap_cid,
+                                      std::uint64_t timestamp_ms, std::string& error_out) {
+    if (!configured_) {
+        return failWith(error_out, "sync engine topic id must be 64 lowercase hex characters");
+    }
+    const EpochKey* epoch_key = keyring_.find(epoch);
+    if (epoch_key == nullptr) {
+        return failWith(error_out, "this device does not hold the backup pointer's epoch key");
+    }
+    std::vector<std::uint8_t> wire;
+    if (!encodeBackupPointerFrame(identity_, *epoch_key, topic_id_hex_, timestamp_ms,
+                                  manifest_cid, recovery_wrap_cid, wire, &error_out)) {
+        return false;
+    }
+    return transport_.publish(topic_id_hex_, wire, error_out);
+}
+
+bool SyncEngine::handleIncomingBackupPointerFrame(std::span<const std::uint8_t> wire,
+                                                  SyncStats* stats_out, std::string& error_out) {
+    if (!configured_) {
+        return failWith(error_out, "sync engine topic id must be 64 lowercase hex characters");
+    }
+    BackupPointerFrame frame;
+    if (!decodeAndVerifyBackupPointerFrame(topic_id_hex_, trusted_peers_, wire, frame,
+                                           &error_out)) {
+        ++kdb1_rejected_;
+        if (stats_out != nullptr) {
+            ++stats_out->rejected;
+        }
+        return false;
+    }
+    // Never re-adopt this device's own published pointer.
+    if (frame.sender_ed25519_pub == identity_.ed25519PublicKey()) {
+        return true;
+    }
+    if (backup_pointer_callback_ && !backup_pointer_callback_(frame, error_out)) {
+        ++kdb1_rejected_;
+        if (stats_out != nullptr) {
+            ++stats_out->rejected;
+        }
+        return false;
+    }
+    if (stats_out != nullptr) {
+        ++stats_out->received;
+        ++stats_out->applied;
+    }
+    return true;
 }
 
 // ------------------------------------------------------- KDR1 reconciliation --

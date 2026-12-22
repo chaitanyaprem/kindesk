@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cerrno>
 #include <cstring>
 #include <filesystem>
@@ -1234,6 +1235,34 @@ bool BackupManager::restoreBackupToDir(const std::string& manifest_cid,
 
     result_out.epoch = header.epoch;
     return true;
+}
+
+bool isTransientDownloadError(const std::string& error) {
+    std::string lower;
+    lower.reserve(error.size());
+    for (const char c : error) {
+        lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    }
+    // Only a known transient P2P-miss phrase is retryable. Everything else —
+    // a wrong phrase, a `kdc1_` digest mismatch, a wrong epoch, a malformed
+    // locator — is treated as permanent and fails closed immediately.
+    static constexpr const char* kTransientMarkers[] = {
+        "expected a result object",
+        "got null",
+        "no result",
+        "timed out",
+        "timeout",
+        "not found",
+        "no providers",
+        "no provider",
+        "failed to fetch",
+    };
+    for (const char* marker : kTransientMarkers) {
+        if (lower.find(marker) != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
 }
 
 }  // namespace kindesk

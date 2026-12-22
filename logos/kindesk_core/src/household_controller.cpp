@@ -43,7 +43,8 @@
 namespace kindesk {
 namespace {
 
-constexpr std::uint8_t kStatePayloadVersion = 2;
+constexpr std::uint8_t kStatePayloadVersion = 3;
+constexpr std::uint8_t kStatePayloadVersionV2 = 2;
 constexpr std::uint8_t kStatePayloadVersionV1 = 1;
 constexpr std::size_t kStatePadQuantum = 16u * 1024u;  // 16 KiB
 constexpr std::size_t kMaxStateFileBytes = 32u << 20;  // sanity cap on a read
@@ -61,6 +62,9 @@ constexpr std::uint32_t kMaxStateFrozenDigests = 65536;
 constexpr std::uint32_t kMaxStateRecoveryCids = 4096;
 constexpr std::uint32_t kMaxStateCidBytes = 256;
 constexpr std::uint32_t kMaxStateTopicBytes = 64;
+/// A `KDB1` timestamp more than 10 minutes ahead of local wall time is refused,
+/// so a peer with a wildly wrong clock cannot pin a bogus pointer.
+constexpr std::uint64_t kBackupPointerMaxFutureSkewMs = 600'000;
 
 constexpr char kStateAadContext[] = "kindesk:local-state:v1";
 constexpr char kAuthFileName[] = "household_auth.json";
@@ -89,6 +93,24 @@ void appendBe32(std::vector<std::uint8_t>& out, std::uint32_t value) {
     out.push_back(static_cast<std::uint8_t>((value >> 16) & 0xff));
     out.push_back(static_cast<std::uint8_t>((value >> 8) & 0xff));
     out.push_back(static_cast<std::uint8_t>(value & 0xff));
+}
+
+void appendBe64(std::vector<std::uint8_t>& out, std::uint64_t value) {
+    for (int shift = 56; shift >= 0; shift -= 8) {
+        out.push_back(static_cast<std::uint8_t>((value >> shift) & 0xff));
+    }
+}
+
+/// Unix milliseconds from the wall clock — the same clock `KDB1` frames and the
+/// `KDR1` reconciliation protocol stamp, so a remote pointer's age and future
+/// skew are meaningful across devices. The injectable `now_ms_fn` is
+/// deliberately not used here: it exists to make idle expiry and lockout exact,
+/// not to define a shared wire-clock.
+std::uint64_t wallClockMs() {
+    return static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count());
 }
 
 /// A plaintext byte buffer that is cleansed before its storage is released.
@@ -134,6 +156,19 @@ public:
               (static_cast<std::uint32_t>(data_[pos_ + 2]) << 8) |
               static_cast<std::uint32_t>(data_[pos_ + 3]);
         pos_ += 4;
+        return true;
+    }
+
+    bool u64(std::uint64_t& out) {
+        if (remaining() < 8) {
+            return false;
+        }
+        std::uint64_t value = 0;
+        for (std::size_t i = 0; i < 8; ++i) {
+            value = (value << 8) | static_cast<std::uint64_t>(data_[pos_ + i]);
+        }
+        pos_ += 8;
+        out = value;
         return true;
     }
 
@@ -598,7 +633,10 @@ bool HouseholdController::sealStateLocked(std::string& error_out) const {
     for (const auto& entry : recovery_wrap_cids_) {
         expected_size += 4 + 4 + entry.second.size();
     }
-    expected_size += 4 + latest_backup_manifest_cid_.size();
+    expected_size += 4 + latest_backup_.manifest_cid.size();
+    expected_size += 4 + latest_backup_.recovery_wrap_cid.size();
+    expected_size += 4 + 8;
+    expected_size += 4 + latest_backup_.from_device_id.size();
     bytes.reserve(expected_size);
 
     bytes.push_back(kStatePayloadVersion);
@@ -664,12 +702,26 @@ bool HouseholdController::sealStateLocked(std::string& error_out) const {
         bytes.insert(bytes.end(), entry.second.begin(), entry.second.end());
     }
 
-    if (latest_backup_manifest_cid_.size() > kMaxStateCidBytes) {
+    if (latest_backup_.manifest_cid.size() > kMaxStateCidBytes) {
         return setError(error_out, "the latest backup manifest CID is too long");
     }
-    appendBe32(bytes, static_cast<std::uint32_t>(latest_backup_manifest_cid_.size()));
-    bytes.insert(bytes.end(), latest_backup_manifest_cid_.begin(),
-                 latest_backup_manifest_cid_.end());
+    if (latest_backup_.recovery_wrap_cid.size() > kMaxStateCidBytes) {
+        return setError(error_out, "the latest backup recovery wrap CID is too long");
+    }
+    if (latest_backup_.from_device_id.size() > kDeviceIdHexBytes) {
+        return setError(error_out, "the latest backup source device id is too long");
+    }
+    appendBe32(bytes, static_cast<std::uint32_t>(latest_backup_.manifest_cid.size()));
+    bytes.insert(bytes.end(), latest_backup_.manifest_cid.begin(),
+                 latest_backup_.manifest_cid.end());
+    appendBe32(bytes, static_cast<std::uint32_t>(latest_backup_.recovery_wrap_cid.size()));
+    bytes.insert(bytes.end(), latest_backup_.recovery_wrap_cid.begin(),
+                 latest_backup_.recovery_wrap_cid.end());
+    appendBe32(bytes, latest_backup_.epoch);
+    appendBe64(bytes, latest_backup_.timestamp_ms);
+    appendBe32(bytes, static_cast<std::uint32_t>(latest_backup_.from_device_id.size()));
+    bytes.insert(bytes.end(), latest_backup_.from_device_id.begin(),
+                 latest_backup_.from_device_id.end());
 
     if (bytes.size() != expected_size) {
         return setError(error_out, "local state payload size disagrees with its layout");
@@ -715,7 +767,8 @@ bool HouseholdController::openStateLocked(const SubKey& wrap_key, std::string& e
     std::uint8_t version = 0;
     std::uint8_t joined = 0;
     if (!reader.u8(version) ||
-        (version != kStatePayloadVersion && version != kStatePayloadVersionV1)) {
+        (version != kStatePayloadVersion && version != kStatePayloadVersionV2 &&
+         version != kStatePayloadVersionV1)) {
         return setError(error_out, "local state has an unsupported version");
     }
     if (!reader.u8(joined) || joined > 1) {
@@ -737,7 +790,7 @@ bool HouseholdController::openStateLocked(const SubKey& wrap_key, std::string& e
             return setError(error_out, "local state is truncated at the topic id");
         }
         topic.assign(reinterpret_cast<const char*>(topic_bytes.data()), topic_bytes.size());
-        if (version == kStatePayloadVersion) {
+        if (version == kStatePayloadVersion || version == kStatePayloadVersionV2) {
             std::span<const std::uint8_t> authority_bytes;
             if (!reader.bytes(parsed_authority.size(), authority_bytes)) {
                 return setError(error_out, "local state is truncated at the authority key");
@@ -829,6 +882,34 @@ bool HouseholdController::openStateLocked(const SubKey& wrap_key, std::string& e
     std::string manifest_cid(reinterpret_cast<const char*>(manifest_bytes.data()),
                              manifest_bytes.size());
 
+    // Version 3 adds the recovery-wrap CID, epoch, timestamp and author of the
+    // latest backup pointer. Older state files simply carry none of it.
+    std::string recovery_cid;
+    std::uint32_t backup_epoch = 0;
+    std::uint64_t backup_timestamp_ms = 0;
+    std::string backup_from_device;
+    if (version == kStatePayloadVersion) {
+        std::uint32_t recovery_length = 0;
+        std::span<const std::uint8_t> recovery_bytes;
+        if (!reader.u32(recovery_length) || recovery_length > kMaxStateCidBytes ||
+            !reader.bytes(recovery_length, recovery_bytes)) {
+            return setError(error_out, "local state carries a malformed backup recovery wrap CID");
+        }
+        recovery_cid.assign(reinterpret_cast<const char*>(recovery_bytes.data()),
+                            recovery_bytes.size());
+        if (!reader.u32(backup_epoch) || !reader.u64(backup_timestamp_ms)) {
+            return setError(error_out, "local state is truncated at the backup pointer metadata");
+        }
+        std::uint32_t device_length = 0;
+        std::span<const std::uint8_t> device_bytes;
+        if (!reader.u32(device_length) || device_length > kDeviceIdHexBytes ||
+            !reader.bytes(device_length, device_bytes)) {
+            return setError(error_out, "local state carries a malformed backup source device id");
+        }
+        backup_from_device.assign(reinterpret_cast<const char*>(device_bytes.data()),
+                                  device_bytes.size());
+    }
+
     if (!reader.atEnd()) {
         return setError(error_out, "local state has trailing bytes");
     }
@@ -851,7 +932,9 @@ bool HouseholdController::openStateLocked(const SubKey& wrap_key, std::string& e
         if (!has_active_key) {
             return setError(error_out, "local state holds no key for its active epoch");
         }
-    } else if (!topic.empty() || active_epoch != 0 || !parsed_keys.empty()) {
+    } else if (!topic.empty() || active_epoch != 0 || !parsed_keys.empty() ||
+               !manifest_cid.empty() || !recovery_cid.empty() || backup_epoch != 0 ||
+               backup_timestamp_ms != 0 || !backup_from_device.empty()) {
         return setError(error_out,
                         "local state carries household material for an unjoined device");
     }
@@ -885,7 +968,12 @@ bool HouseholdController::openStateLocked(const SubKey& wrap_key, std::string& e
     topic_id_hex_ = std::move(topic);
     authority_pub_ = parsed_authority;
     recovery_wrap_cids_ = std::move(parsed_cids);
-    latest_backup_manifest_cid_ = std::move(manifest_cid);
+    latest_backup_ = LatestBackup{};
+    latest_backup_.manifest_cid = std::move(manifest_cid);
+    latest_backup_.recovery_wrap_cid = std::move(recovery_cid);
+    latest_backup_.epoch = backup_epoch;
+    latest_backup_.timestamp_ms = backup_timestamp_ms;
+    latest_backup_.from_device_id = std::move(backup_from_device);
     joined_ = (joined == 1);
     active_epoch_ = active_epoch;
     return true;
@@ -1043,6 +1131,10 @@ bool HouseholdController::openStoreAndEngineLocked(std::string& error_out) {
         [this](const KeyUpdateFrame& frame, std::string& callback_error) {
             return handleInboundKeyUpdateLocked(frame, callback_error);
         });
+    sync_engine_->setBackupPointerCallback(
+        [this](const BackupPointerFrame& frame, std::string& callback_error) {
+            return handleInboundBackupPointerLocked(frame, callback_error);
+        });
     return true;
 }
 
@@ -1073,7 +1165,7 @@ void HouseholdController::wipeSecretsLocked() {
     topic_id_hex_.clear();
     authority_pub_.fill(0);
     recovery_wrap_cids_.clear();
-    latest_backup_manifest_cid_.clear();
+    latest_backup_ = LatestBackup{};
     joined_ = false;
     active_epoch_ = 0;
     last_activity_ms_ = 0;
@@ -1133,6 +1225,10 @@ std::string HouseholdController::syncStatusJson() {
     std::size_t purged_ids = 0;
     std::int64_t last_pulled_seq = 0;
     bool has_latest_backup = false;
+    bool latest_backup_available = false;
+    long long latest_backup_age_ms = -1;
+    std::uint32_t latest_backup_epoch = 0;
+    std::uint64_t kdb1_rejected = 0;
 
     if (unlocked) {
         active_epoch = active_epoch_;
@@ -1148,7 +1244,21 @@ std::string HouseholdController::syncStatusJson() {
             purged_ids = store_->purgedCount();
             last_pulled_seq = store_->lastPulledSeq();
         }
-        has_latest_backup = !latest_backup_manifest_cid_.empty();
+        has_latest_backup = !latest_backup_.manifest_cid.empty();
+        latest_backup_available = has_latest_backup &&
+                                  !latest_backup_.recovery_wrap_cid.empty() &&
+                                  latest_backup_.epoch != 0;
+        if (latest_backup_available) {
+            latest_backup_epoch = latest_backup_.epoch;
+            const std::uint64_t now = wallClockMs();
+            if (latest_backup_.timestamp_ms != 0 && now >= latest_backup_.timestamp_ms) {
+                latest_backup_age_ms =
+                    static_cast<long long>(now - latest_backup_.timestamp_ms);
+            }
+        }
+        if (sync_engine_ != nullptr) {
+            kdb1_rejected = sync_engine_->kdb1RejectedCount();
+        }
     }
 
     std::string document = "{\"initialized\":";
@@ -1173,6 +1283,14 @@ std::string HouseholdController::syncStatusJson() {
     document += std::to_string(last_pulled_seq);
     document += ",\"has_latest_backup\":";
     document += boolJson(has_latest_backup);
+    document += ",\"latest_backup_available\":";
+    document += boolJson(latest_backup_available);
+    document += ",\"latest_backup_age_ms\":";
+    document += std::to_string(latest_backup_age_ms);
+    document += ",\"latest_backup_epoch\":";
+    document += std::to_string(latest_backup_epoch);
+    document += ",\"kdb1_rejected\":";
+    document += std::to_string(kdb1_rejected);
     document += "}";
     return document;
 }
@@ -1296,7 +1414,7 @@ bool HouseholdController::initializeHousehold(const std::string& passphrase,
     active_epoch_ = 1;
     recovery_wrap_cids_.clear();
     recovery_wrap_cids_[1] = recovery_cid;
-    latest_backup_manifest_cid_.clear();
+    latest_backup_ = LatestBackup{};
     wrap_key_.assign(wrap.key.view());
     wrap.key.wipe();
 
@@ -1377,7 +1495,7 @@ bool HouseholdController::prepareJoinerIdentity(const std::string& passphrase,
     topic_id_hex_.clear();
     authority_pub_.fill(0);
     recovery_wrap_cids_.clear();
-    latest_backup_manifest_cid_.clear();
+    latest_backup_ = LatestBackup{};
     joined_ = false;
     active_epoch_ = 0;
     wrap_key_.assign(wrap.key.view());
@@ -1992,6 +2110,80 @@ bool HouseholdController::handleInboundKeyUpdateLocked(const KeyUpdateFrame& fra
     return true;
 }
 
+bool HouseholdController::handleInboundBackupPointerLocked(const BackupPointerFrame& frame,
+                                                           std::string& error_out) {
+    error_out.clear();
+    if (session_token_.empty() || !joined_) {
+        return setError(error_out, "no unlocked joined session to adopt a backup pointer");
+    }
+    if (frame.epoch == 0) {
+        return setError(error_out, "backup pointer carries no usable epoch");
+    }
+    const EpochKey* epoch_key = keyring_.find(frame.epoch);
+    if (epoch_key == nullptr) {
+        return setError(error_out,
+                        "backup pointer belongs to an epoch this device does not hold");
+    }
+    // The pointer must strictly advance and must not come from the far future.
+    if (frame.timestamp_ms <= latest_backup_.timestamp_ms) {
+        return setError(error_out, "backup pointer is not newer than the stored one");
+    }
+    const std::uint64_t now = wallClockMs();
+    if (frame.timestamp_ms > now + kBackupPointerMaxFutureSkewMs) {
+        return setError(error_out, "backup pointer timestamp is too far in the future");
+    }
+
+    BackupPointerFrame opened = frame;
+    if (!openBackupPointerFramePayload(*epoch_key, topic_id_hex_, opened, &error_out)) {
+        return false;
+    }
+    if (!isValidStorageLocator(opened.manifest_cid) ||
+        !isValidStorageLocator(opened.recovery_wrap_cid)) {
+        return setError(error_out, "backup pointer carries a malformed storage locator");
+    }
+
+    const LatestBackup previous = latest_backup_;
+    latest_backup_.manifest_cid = std::move(opened.manifest_cid);
+    latest_backup_.recovery_wrap_cid = std::move(opened.recovery_wrap_cid);
+    latest_backup_.epoch = frame.epoch;
+    latest_backup_.timestamp_ms = frame.timestamp_ms;
+    latest_backup_.from_device_id = deviceIdForEd25519PublicKey(frame.sender_ed25519_pub);
+    std::string persist_error;
+    if (!sealStateLocked(persist_error)) {
+        latest_backup_ = previous;
+        return setError(error_out, "failed to persist the backup pointer: " + persist_error);
+    }
+    return true;
+}
+
+bool HouseholdController::republishOwnBackupPointerLocked(std::string& error_out) {
+    error_out.clear();
+    if (latest_backup_.manifest_cid.empty() || latest_backup_.recovery_wrap_cid.empty() ||
+        latest_backup_.epoch == 0) {
+        return true;
+    }
+    // Only a pointer this device authored is ever re-published; another
+    // device's frame is never relayed.
+    if (latest_backup_.from_device_id != identity_.deviceIdHex()) {
+        return true;
+    }
+    if (sync_engine_ == nullptr) {
+        return true;
+    }
+    // Keep the backup's ORIGINAL timestamp: a peer that already holds this
+    // pointer drops it as not newer, one that missed it adopts it, and a newer
+    // backup made elsewhere still wins. A fresh timestamp would let an older
+    // backup overwrite a newer one on a peer whose frame this device missed.
+    std::string publish_error;
+    if (!sync_engine_->publishBackupPointer(latest_backup_.epoch, latest_backup_.manifest_cid,
+                                            latest_backup_.recovery_wrap_cid,
+                                            latest_backup_.timestamp_ms, publish_error)) {
+        error_out = publish_error;
+        return false;
+    }
+    return true;
+}
+
 bool HouseholdController::createBackup(const std::string& session_token, BackupResult& result_out,
                                       std::string& recovery_wrap_cid_out,
                                       std::string& error_out) {
@@ -2012,8 +2204,8 @@ bool HouseholdController::createBackup(const std::string& session_token, BackupR
 
     BackupManager manager(*storage_, keyring_, active_epoch_);
     std::string error;
-    if (!latest_backup_manifest_cid_.empty() &&
-        !manager.loadDedupFromManifest(latest_backup_manifest_cid_, error)) {
+    if (!latest_backup_.manifest_cid.empty() &&
+        !manager.loadDedupFromManifest(latest_backup_.manifest_cid, error)) {
         // A missing or unusable previous manifest only costs dedup reuse.
         error.clear();
     }
@@ -2051,16 +2243,30 @@ bool HouseholdController::createBackup(const std::string& session_token, BackupR
         }
     }
 
-    const std::string previous_manifest = latest_backup_manifest_cid_;
-    latest_backup_manifest_cid_ = result.manifest_cid;
+    const LatestBackup previous_backup = latest_backup_;
+    latest_backup_.manifest_cid = result.manifest_cid;
+    latest_backup_.recovery_wrap_cid = wrap_cid_to_return;
+    latest_backup_.epoch = active_epoch_;
+    latest_backup_.timestamp_ms = wallClockMs();
+    latest_backup_.from_device_id = identity_.deviceIdHex();
     if (!sealStateLocked(error_out)) {
-        latest_backup_manifest_cid_ = previous_manifest;
+        latest_backup_ = previous_backup;
         recovery_wrap_cids_[active_epoch_] = previous_wrap_cid;
         return false;
     }
 
     result_out = result;
     recovery_wrap_cid_out = wrap_cid_to_return;
+    // The backup is already on Storage and persisted locally, so a pointer
+    // publish failure must not fail the operation: the next catch-up will
+    // re-publish it, and the pointer can also be re-sent on demand.
+    if (sync_engine_ != nullptr) {
+        std::string publish_error;
+        (void)sync_engine_->publishBackupPointer(latest_backup_.epoch,
+                                                 latest_backup_.manifest_cid,
+                                                 latest_backup_.recovery_wrap_cid,
+                                                 latest_backup_.timestamp_ms, publish_error);
+    }
     return true;
 }
 
@@ -2164,6 +2370,11 @@ bool HouseholdController::syncInitiateCatchup(const std::string& session_token,
     if (sync_engine_ == nullptr) {
         return setError(error_out, "no sync engine is attached");
     }
+    // The LAN bearer has no store, so a device that was away learns the latest
+    // backup location from this re-published pointer. A failure here must not
+    // block the catch-up itself.
+    std::string republish_error;
+    (void)republishOwnBackupPointerLocked(republish_error);
     return sync_engine_->initiateCatchup(error_out);
 }
 
@@ -2216,6 +2427,41 @@ bool HouseholdController::getRecoveryWrapCids(const std::string& session_token,
         return false;
     }
     out = recovery_wrap_cids_;
+    return true;
+}
+
+bool HouseholdController::latestBackupJson(const std::string& session_token,
+                                           std::string& json_out, std::string& error_out) {
+    std::lock_guard<std::mutex> guard(mu_);
+    json_out.clear();
+    if (!validateSessionLocked(session_token, error_out)) {
+        return false;
+    }
+    const bool available = !latest_backup_.manifest_cid.empty() &&
+                           !latest_backup_.recovery_wrap_cid.empty() &&
+                           latest_backup_.epoch != 0;
+    if (!available) {
+        json_out = "{\"ok\":true,\"available\":false}";
+        return true;
+    }
+    long long age_ms = -1;
+    const std::uint64_t now = wallClockMs();
+    if (latest_backup_.timestamp_ms != 0 && now >= latest_backup_.timestamp_ms) {
+        age_ms = static_cast<long long>(now - latest_backup_.timestamp_ms);
+    }
+    const bool from_this_device = !latest_backup_.from_device_id.empty() &&
+                                  latest_backup_.from_device_id == identity_.deviceIdHex();
+    json_out = "{\"ok\":true,\"available\":true,\"manifest_cid\":\"";
+    json_out += latest_backup_.manifest_cid;
+    json_out += "\",\"recovery_wrap_cid\":\"";
+    json_out += latest_backup_.recovery_wrap_cid;
+    json_out += "\",\"epoch\":";
+    json_out += std::to_string(latest_backup_.epoch);
+    json_out += ",\"age_ms\":";
+    json_out += std::to_string(age_ms);
+    json_out += ",\"from_this_device\":";
+    json_out += boolJson(from_this_device);
+    json_out += "}";
     return true;
 }
 
@@ -2288,6 +2534,10 @@ AutoSyncOutcome HouseholdController::autoSyncCatchup(std::string& error_out) {
     if (sync_engine_ == nullptr || transport_ == nullptr) {
         return AutoSyncOutcome::Unavailable;
     }
+    // Re-publish this device's own pointer so a peer that missed the original
+    // frame learns the latest backup location on this catch-up.
+    std::string republish_error;
+    (void)republishOwnBackupPointerLocked(republish_error);
     if (!sync_engine_->initiateCatchup(error_out)) {
         return AutoSyncOutcome::Error;
     }
@@ -2301,6 +2551,19 @@ SyncEngine* HouseholdController::syncEngineForTesting() {
         return nullptr;
     }
     return sync_engine_.get();
+}
+
+void HouseholdController::seedLatestBackupForTesting(const std::string& manifest_cid,
+                                                    const std::string& recovery_wrap_cid,
+                                                    std::uint32_t epoch,
+                                                    std::uint64_t timestamp_ms,
+                                                    const std::string& from_device_id) {
+    std::lock_guard<std::mutex> guard(mu_);
+    latest_backup_.manifest_cid = manifest_cid;
+    latest_backup_.recovery_wrap_cid = recovery_wrap_cid;
+    latest_backup_.epoch = epoch;
+    latest_backup_.timestamp_ms = timestamp_ms;
+    latest_backup_.from_device_id = from_device_id;
 }
 
 }  // namespace kindesk

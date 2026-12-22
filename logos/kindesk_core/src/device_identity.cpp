@@ -29,6 +29,7 @@ constexpr char kInviteSignatureDomain[] = "KDP1-SIG";
 constexpr char kKeyringInviteSignatureDomain[] = "KDP2-SIG";
 constexpr char kKeyUpdateSignatureDomain[] = "KDK1-SIG";
 constexpr char kKeyUpdateAuthorityDomain[] = "KDK1-AUTH";
+constexpr char kBackupPointerSignatureDomain[] = "KDB1-SIG";
 constexpr std::size_t kNonceBytes = 12;
 constexpr std::size_t kTagBytes = 16;
 constexpr std::size_t kAesKeyBytes = 32;
@@ -41,6 +42,7 @@ constexpr char kInviteMagic[4] = {'K', 'D', 'P', '1'};
 constexpr char kKeyringInviteMagic[4] = {'K', 'D', 'P', '2'};
 constexpr char kFrameMagic[4] = {'K', 'D', 'S', '1'};
 constexpr char kKeyUpdateMagic[4] = {'K', 'D', 'K', '1'};
+constexpr char kBackupPointerMagic[4] = {'K', 'D', 'B', '1'};
 /// The 16-hex-character device id every `PublicPeer` carries.
 constexpr std::size_t kDeviceIdHexBytes = 16;
 constexpr std::uint8_t kWireVersion = 0x01;
@@ -1624,6 +1626,259 @@ bool decodeAndVerifyKeyUpdateFrame(const std::string& expected_topic_id_hex,
                                        out.authority_signature)) {
         return failWith(error_out, "key update frame authority signature does not verify");
     }
+    return true;
+}
+
+// ------------------------------------------------------------- KDB1 frames --
+
+namespace {
+
+constexpr std::size_t kBackupPointerFixedPrefixBytes =
+    4 + 1 + 4 + 32 + 8 + kBackupPointerNonceBytes + 2;
+
+/// A CID is 1..256 graphic printable ASCII bytes. The AEAD is what actually
+/// keeps them secret; this only stops a malformed plaintext from surviving a
+/// successful open.
+bool isPrintableCid(const std::string& cid) {
+    if (cid.empty() || cid.size() > kMaxBackupPointerCidBytes) {
+        return false;
+    }
+    return std::all_of(cid.begin(), cid.end(), [](char c) {
+        const unsigned char byte = static_cast<unsigned char>(c);
+        return byte >= 0x21 && byte <= 0x7e;
+    });
+}
+
+std::vector<std::uint8_t> buildBackupPointerAad(
+    std::string_view topic_id_hex, std::uint32_t epoch,
+    const std::array<std::uint8_t, 32>& sender_ed25519_pub, std::uint64_t timestamp_ms) {
+    std::vector<std::uint8_t> aad;
+    aad.reserve(4 + topic_id_hex.size() + 4 + sender_ed25519_pub.size() + 8);
+    appendBytes(aad, std::span<const std::uint8_t>(
+                         reinterpret_cast<const std::uint8_t*>(kBackupPointerMagic),
+                         sizeof(kBackupPointerMagic)));
+    appendAscii(aad, topic_id_hex);
+    appendBe32(aad, epoch);
+    appendBytes(aad, sender_ed25519_pub);
+    appendBe64(aad, timestamp_ms);
+    return aad;
+}
+
+}  // namespace
+
+bool parseBackupPointerFrameWire(std::span<const std::uint8_t> wire, BackupPointerFrame& out,
+                                 std::string* error_out) {
+    out = BackupPointerFrame{};
+    if (wire.size() < kBackupPointerFixedPrefixBytes + kSignatureBytes) {
+        return failWith(error_out, "backup pointer frame is too short");
+    }
+    if (wire.size() > kMaxBackupPointerFrameBytes) {
+        return failWith(error_out, "backup pointer frame exceeds the maximum frame size");
+    }
+    if (std::memcmp(wire.data(), kBackupPointerMagic, sizeof(kBackupPointerMagic)) != 0) {
+        return failWith(error_out, "backup pointer frame has the wrong magic");
+    }
+    if (wire[sizeof(kBackupPointerMagic)] != kWireVersion) {
+        return failWith(error_out, "unsupported backup pointer frame version");
+    }
+
+    std::size_t offset = sizeof(kBackupPointerMagic) + 1;
+    out.epoch = readBe32(wire, offset);
+    offset += 4;
+    if (out.epoch == 0) {
+        return failWith(error_out, "backup pointer frame carries epoch 0");
+    }
+    std::copy_n(wire.data() + offset, out.sender_ed25519_pub.size(),
+                out.sender_ed25519_pub.begin());
+    offset += out.sender_ed25519_pub.size();
+    out.timestamp_ms = readBe64(wire, offset);
+    offset += 8;
+    std::copy_n(wire.data() + offset, out.nonce.size(), out.nonce.begin());
+    offset += out.nonce.size();
+
+    const std::size_t sealed_len = readBe16(wire, offset);
+    offset += 2;
+    if (sealed_len < kTagBytes || sealed_len > kMaxBackupPointerSealedBytes) {
+        return failWith(error_out, "backup pointer frame declares an unusable sealed payload");
+    }
+    const std::size_t trailing = wire.size() - offset;
+    if (trailing != sealed_len + kSignatureBytes) {
+        return failWith(error_out, trailing < sealed_len + kSignatureBytes
+                                        ? "backup pointer frame is truncated"
+                                        : "backup pointer frame has trailing bytes");
+    }
+    out.sealed_payload.assign(wire.data() + offset, wire.data() + offset + sealed_len);
+    offset += sealed_len;
+    std::copy_n(wire.data() + offset, out.signature.size(), out.signature.begin());
+    return true;
+}
+
+bool encodeBackupPointerFrame(const DeviceIdentity& sender, const EpochKey& epoch_key,
+                              const std::string& topic_id_hex, std::uint64_t timestamp_ms,
+                              const std::string& manifest_cid,
+                              const std::string& recovery_wrap_cid,
+                              std::vector<std::uint8_t>& wire_out, std::string* error_out) {
+    wire_out.clear();
+    if (!isTopicIdHex(topic_id_hex)) {
+        return failWith(error_out, "topic id must be 64 lowercase hex characters");
+    }
+    if (epoch_key.epoch == 0) {
+        return failWith(error_out, "backup pointer frame epoch must be at least 1");
+    }
+    if (!isPrintableCid(manifest_cid)) {
+        return failWith(error_out, "backup pointer manifest CID is malformed");
+    }
+    if (!isPrintableCid(recovery_wrap_cid)) {
+        return failWith(error_out, "backup pointer recovery wrap CID is malformed");
+    }
+
+    std::vector<std::uint8_t> plaintext;
+    plaintext.reserve(2 + manifest_cid.size() + 2 + recovery_wrap_cid.size());
+    appendBe16(plaintext, static_cast<std::uint16_t>(manifest_cid.size()));
+    appendAscii(plaintext, manifest_cid);
+    appendBe16(plaintext, static_cast<std::uint16_t>(recovery_wrap_cid.size()));
+    appendAscii(plaintext, recovery_wrap_cid);
+
+    SecretKey32 pointer_key;
+    if (!deriveBackupPointerKey(epoch_key, pointer_key, error_out)) {
+        return false;
+    }
+    std::array<std::uint8_t, kBackupPointerNonceBytes> nonce{};
+    std::string error;
+    if (!randomBytes(nonce.data(), nonce.size(), &error)) {
+        pointer_key.wipe();
+        return failWith(error_out, "backup pointer nonce generation failed");
+    }
+    const std::vector<std::uint8_t> aad =
+        buildBackupPointerAad(topic_id_hex, epoch_key.epoch, sender.ed25519PublicKey(),
+                              timestamp_ms);
+    std::vector<std::uint8_t> sealed;
+    const bool sealed_ok = sealAead(pointer_key, nonce, aad, plaintext, sealed, &error);
+    pointer_key.wipe();
+    if (!sealed_ok) {
+        return failWith(error_out, error.c_str());
+    }
+    if (sealed.size() > kMaxBackupPointerSealedBytes) {
+        return failWith(error_out, "backup pointer sealed payload is too long");
+    }
+
+    std::vector<std::uint8_t> frame;
+    frame.reserve(kBackupPointerFixedPrefixBytes + sealed.size() + kSignatureBytes);
+    appendBytes(frame, std::span<const std::uint8_t>(
+                           reinterpret_cast<const std::uint8_t*>(kBackupPointerMagic),
+                           sizeof(kBackupPointerMagic)));
+    frame.push_back(kWireVersion);
+    appendBe32(frame, epoch_key.epoch);
+    appendBytes(frame, sender.ed25519PublicKey());
+    appendBe64(frame, timestamp_ms);
+    appendBytes(frame, nonce);
+    appendBe16(frame, static_cast<std::uint16_t>(sealed.size()));
+    appendBytes(frame, sealed);
+    if (frame.size() + kSignatureBytes > kMaxBackupPointerFrameBytes) {
+        return failWith(error_out, "backup pointer frame exceeds the maximum frame size");
+    }
+
+    const std::array<std::uint8_t, 32> digest = domainDigest(
+        std::string_view(kBackupPointerSignatureDomain,
+                         sizeof(kBackupPointerSignatureDomain) - 1),
+        topic_id_hex, std::span<const std::uint8_t>(frame.data(), frame.size()));
+    std::array<std::uint8_t, kSignatureBytes> signature{};
+    if (!sender.signEd25519(digest, signature, error_out)) {
+        return false;
+    }
+    appendBytes(frame, signature);
+    wire_out = std::move(frame);
+    return true;
+}
+
+bool decodeAndVerifyBackupPointerFrame(const std::string& expected_topic_id_hex,
+                                       const TrustedPeerSet& trusted_peers,
+                                       std::span<const std::uint8_t> wire,
+                                       BackupPointerFrame& out, std::string* error_out) {
+    out = BackupPointerFrame{};
+    if (!isTopicIdHex(expected_topic_id_hex)) {
+        return failWith(error_out, "expected topic id must be 64 lowercase hex characters");
+    }
+    if (!parseBackupPointerFrameWire(wire, out, error_out)) {
+        return false;
+    }
+    // Only a currently active (never revoked) device may announce a backup. A
+    // revoked device still holds its old epoch keys, so it could seal and sign
+    // a valid-looking pointer under a pre-revocation epoch and steer everyone's
+    // restore form to a backup it built; KDS1 has a frozen-digest allowlist
+    // for that case, and a pointer has no reason to come from a revoked peer.
+    if (!trusted_peers.isCurrentlyActive(out.sender_ed25519_pub)) {
+        return failWith(error_out, "backup pointer sender is not an active trusted device");
+    }
+    const std::span<const std::uint8_t> signed_prefix(wire.data(),
+                                                      wire.size() - kSignatureBytes);
+    const std::array<std::uint8_t, 32> digest = domainDigest(
+        std::string_view(kBackupPointerSignatureDomain,
+                         sizeof(kBackupPointerSignatureDomain) - 1),
+        expected_topic_id_hex, signed_prefix);
+    if (!DeviceIdentity::verifyEd25519(out.sender_ed25519_pub, digest, out.signature)) {
+        return failWith(error_out, "backup pointer frame signature does not verify");
+    }
+    return true;
+}
+
+bool openBackupPointerFramePayload(const EpochKey& epoch_key, const std::string& topic_id_hex,
+                                   BackupPointerFrame& frame, std::string* error_out) {
+    frame.manifest_cid.clear();
+    frame.recovery_wrap_cid.clear();
+    if (!isTopicIdHex(topic_id_hex)) {
+        return failWith(error_out, "topic id must be 64 lowercase hex characters");
+    }
+    if (epoch_key.epoch == 0 || epoch_key.epoch != frame.epoch) {
+        return failWith(error_out, "backup pointer frame belongs to a different epoch");
+    }
+    SecretKey32 pointer_key;
+    if (!deriveBackupPointerKey(epoch_key, pointer_key, error_out)) {
+        return false;
+    }
+    const std::vector<std::uint8_t> aad = buildBackupPointerAad(
+        topic_id_hex, frame.epoch, frame.sender_ed25519_pub, frame.timestamp_ms);
+    SecretBytes plaintext;
+    std::string error;
+    const bool opened = openAead(pointer_key, frame.nonce, aad, frame.sealed_payload, plaintext,
+                                 &error);
+    pointer_key.wipe();
+    if (!opened) {
+        return failWith(error_out, error.c_str());
+    }
+
+    const std::size_t total = plaintext.size();
+    if (total < 2) {
+        return failWith(error_out, "backup pointer payload is truncated");
+    }
+    const std::size_t manifest_len = readBe16(plaintext.view(), 0);
+    if (manifest_len < 1 || manifest_len > kMaxBackupPointerCidBytes || total < 2 + manifest_len) {
+        return failWith(error_out, "backup pointer payload has a malformed manifest CID");
+    }
+    std::string manifest(reinterpret_cast<const char*>(plaintext.data() + 2), manifest_len);
+    if (!isPrintableCid(manifest)) {
+        return failWith(error_out, "backup pointer payload has a malformed manifest CID");
+    }
+    std::size_t offset = 2 + manifest_len;
+    if (total - offset < 2) {
+        return failWith(error_out, "backup pointer payload is truncated");
+    }
+    const std::size_t recovery_len = readBe16(plaintext.view(), offset);
+    offset += 2;
+    if (recovery_len < 1 || recovery_len > kMaxBackupPointerCidBytes ||
+        total - offset < recovery_len) {
+        return failWith(error_out, "backup pointer payload has a malformed recovery wrap CID");
+    }
+    std::string recovery(reinterpret_cast<const char*>(plaintext.data() + offset), recovery_len);
+    if (!isPrintableCid(recovery)) {
+        return failWith(error_out, "backup pointer payload has a malformed recovery wrap CID");
+    }
+    offset += recovery_len;
+    if (offset != total) {
+        return failWith(error_out, "backup pointer payload has trailing bytes");
+    }
+    frame.manifest_cid = std::move(manifest);
+    frame.recovery_wrap_cid = std::move(recovery);
     return true;
 }
 

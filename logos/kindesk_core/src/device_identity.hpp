@@ -364,6 +364,73 @@ bool decodeAndVerifyKeyUpdateFrame(const std::string& expected_topic_id_hex,
                                    std::span<const std::uint8_t> wire, KeyUpdateFrame& out,
                                    std::string* error_out);
 
+// ------------------------------------------------------------- KDB1 frames --
+
+/// `"KDB1"` + version(1) + epoch(4) + sender_ed25519_pub(32) + timestamp_ms(8)
+/// + nonce(12) + sealed_len(2) + sealed_payload + signature(64).
+///
+/// A `KDB1` frame advertises where a device's latest encrypted backup lives.
+/// The two Storage CIDs (`manifest_cid`, `recovery_wrap_cid`) are **sealed**
+/// with AES-256-GCM under an HKDF subkey of the epoch key, with
+/// `magic ‖ topic id ‖ epoch ‖ sender pub ‖ timestamp` as AAD, so LAN and Waku
+/// observers learn nothing about which blobs make up the backup. The whole
+/// frame is signed over `magic ‖ epoch ‖ sender pub ‖ timestamp ‖ nonce ‖
+/// ciphertext`, and the household topic id is folded into the signature
+/// domain, so a frame cannot be replayed onto another household.
+constexpr std::size_t kMaxBackupPointerFrameBytes = 2048;
+constexpr std::size_t kMaxBackupPointerCidBytes = 256;
+/// AEAD ciphertext plus the 16-byte GCM tag, upper-bounded by both CIDs at
+/// their maximum length and their two 2-byte length prefixes.
+constexpr std::size_t kMaxBackupPointerSealedBytes = 2 * kMaxBackupPointerCidBytes + 4 + 16;
+constexpr std::size_t kBackupPointerNonceBytes = 12;
+
+struct BackupPointerFrame {
+    std::uint32_t epoch = 0;
+    std::array<std::uint8_t, 32> sender_ed25519_pub{};
+    std::uint64_t timestamp_ms = 0;
+    std::array<std::uint8_t, kBackupPointerNonceBytes> nonce{};
+    /// AEAD ciphertext followed by the 16-byte GCM tag; never a plaintext CID.
+    std::vector<std::uint8_t> sealed_payload;
+    std::array<std::uint8_t, 64> signature{};
+    /// Only populated by `openBackupPointerFramePayload()`: a successful open is
+    /// what unseals the CIDs, so a structural parse alone never yields them.
+    std::string manifest_cid;
+    std::string recovery_wrap_cid;
+};
+
+/// Strictly bounds-checked structural parse of a `KDB1` frame. Performs no
+/// trust, signature or decryption check — see
+/// `decodeAndVerifyBackupPointerFrame()` and `openBackupPointerFramePayload()`.
+bool parseBackupPointerFrameWire(std::span<const std::uint8_t> wire, BackupPointerFrame& out,
+                                 std::string* error_out);
+
+/// Seals `{manifest_cid, recovery_wrap_cid}` under `epoch_key` and signs a
+/// `KDB1` frame binding it to `topic_id_hex`.
+///
+/// Requires a valid topic id, both CIDs to be 1..256 printable ASCII bytes, and
+/// a total frame within `kMaxBackupPointerFrameBytes`.
+bool encodeBackupPointerFrame(const DeviceIdentity& sender, const EpochKey& epoch_key,
+                              const std::string& topic_id_hex, std::uint64_t timestamp_ms,
+                              const std::string& manifest_cid,
+                              const std::string& recovery_wrap_cid,
+                              std::vector<std::uint8_t>& wire_out, std::string* error_out);
+
+/// Parses, trust-checks (a peer trusted for `frame.epoch`, so a revoked device
+/// cannot advertise a pointer at or after its revocation) and verifies the
+/// outer Ed25519 signature of a `KDB1` frame. Does not decrypt.
+bool decodeAndVerifyBackupPointerFrame(const std::string& expected_topic_id_hex,
+                                       const TrustedPeerSet& trusted_peers,
+                                       std::span<const std::uint8_t> wire,
+                                       BackupPointerFrame& out, std::string* error_out);
+
+/// Derives the epoch pointer key, authenticates `frame.sealed_payload` with the
+/// frame's AAD, and fills `frame.manifest_cid` / `frame.recovery_wrap_cid`.
+///
+/// The plaintext is parsed into strict temporaries first, so a frame that
+/// decrypts to malformed CIDs leaves the outputs untouched.
+bool openBackupPointerFramePayload(const EpochKey& epoch_key, const std::string& topic_id_hex,
+                                   BackupPointerFrame& frame, std::string* error_out);
+
 // --------------------------------------------------------------- KDS1 frames --
 
 /// One sealed event as it travels on Messaging, plus its provenance.
