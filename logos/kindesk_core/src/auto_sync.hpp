@@ -84,6 +84,9 @@ public:
     /// Any thread; lock-cheap. Runs a tick as soon as possible (an inbound
     /// frame just arrived). Never blocks the caller on the hooks.
     void wake();
+    /// Any thread: mark a catch-up pending (e.g. a peer reappeared) and wake.
+    /// It runs after the next `Ran` tick, still spaced by `min_catchup_gap_ms`.
+    void requestCatchup();
     AutoSyncSnapshot snapshot() const;
 
 private:
