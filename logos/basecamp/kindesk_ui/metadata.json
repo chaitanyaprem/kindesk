@@ -1,7 +1,7 @@
 {
   "name": "kindesk_ui",
   "display_name": "KinDesk",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "type": "ui_qml",
   "interface": "universal",
   "category": "general",

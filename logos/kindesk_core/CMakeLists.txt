@@ -171,6 +171,21 @@ if(KINDESK_ENABLE_E2E_TESTS)
                        PROPERTIES TIMEOUT 600)
 endif()
 
+add_executable(test_loam_transport tests/test_loam_transport.cpp)
+target_link_libraries(test_loam_transport PRIVATE kindesk_core_lib kindesk_strict_warnings)
+
+set(KINDESK_LOAM_TESTS
+  test_decode_loam_payload
+  test_loam_frame_hash
+  test_probe_backoff_schedule
+  test_choose_active_bearer
+  test_bridge_driven_by_loam_style_transport)
+
+foreach(test_name IN LISTS KINDESK_LOAM_TESTS)
+  add_test(NAME ${test_name} COMMAND test_loam_transport ${test_name})
+  set_tests_properties(${test_name} PROPERTIES TIMEOUT 120)
+endforeach()
+
 add_executable(test_phase4_gate tests/test_phase4_gate.cpp)
 target_link_libraries(test_phase4_gate PRIVATE kindesk_core_lib kindesk_strict_warnings)
 target_compile_definitions(test_phase4_gate PRIVATE

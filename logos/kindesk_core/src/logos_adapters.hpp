@@ -22,6 +22,7 @@
 //    closed, so a gateway that returns substituted bytes cannot inject content.
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -213,6 +214,76 @@ bool parseDeliveryContentTopic(const std::string& content_topic, std::string& to
 enum class DeliveryTransportMode { Auto, DeliveryOnly, SpoolOnly };
 enum class StorageBridgeMode { Auto, LogosOnly, LocalOnly };
 
+/// The bearer that currently carries KinDesk sync frames.
+///
+/// `Loam` is the preferred in-process `loam_core` facade (Delivery + LAN + …),
+/// `Delivery` is the direct `delivery_module` path, and `Spool` is the
+/// shared-directory fallback. Chosen at runtime by `chooseActiveBearer`.
+enum class ActiveBearer { Loam, Delivery, Spool };
+
+/// SDK-free probe scheduler with exponential backoff.
+///
+/// A fresh instance is due immediately (the first probe happens now).
+/// `failure()` schedules the next probe with the current interval and then
+/// doubles the interval up to `kMaxIntervalMs` (5s, 10s, 20s, 40s, 60s, 60s).
+/// `success()` resets the interval to `kInitialIntervalMs` and schedules the
+/// next probe one short interval out.
+class ProbeBackoff {
+public:
+    static constexpr std::uint64_t kInitialIntervalMs = 5000;
+    static constexpr std::uint64_t kMaxIntervalMs = 60000;
+
+    bool due(std::uint64_t now_ms) const { return now_ms >= next_due_ms_; }
+
+    void success(std::uint64_t now_ms) {
+        interval_ms_ = kInitialIntervalMs;
+        next_due_ms_ = now_ms + kInitialIntervalMs;
+    }
+
+    void failure(std::uint64_t now_ms) {
+        next_due_ms_ = now_ms + interval_ms_;
+        interval_ms_ = std::min(interval_ms_ * 2, kMaxIntervalMs);
+    }
+
+private:
+    std::uint64_t next_due_ms_ = 0;
+    std::uint64_t interval_ms_ = kInitialIntervalMs;
+};
+
+/// Largest base64 payload `decodeLoamPayload` will even look at (12 MiB),
+/// checked before any decoding so a hostile frame cannot make us allocate.
+constexpr std::size_t kMaxLoamPayloadB64 = 12u * 1024u * 1024u;
+
+/// Standard base64 (RFC 4648) of a byte span. Used to hand sealed bytes to
+/// `loam_core.sendSealed`, which moves them as base64 text.
+std::string base64Encode(std::span<const std::uint8_t> bytes);
+
+/// Decodes a `loam_core.received` payload into opaque sealed bytes.
+///
+/// Accepts standard and URL-safe base64, padded or not. A payload that is
+/// already a KinDesk wire frame (`KDS1` / `KDR1` / `KDK1`) is returned as-is;
+/// otherwise, when the decoded bytes are themselves valid base64 text, a
+/// second layer is peeled (peers may double-base64). At most two layers are
+/// peeled. Anything else fails closed with `error_out`, including an input
+/// over `kMaxLoamPayloadB64` and a decoded frame over
+/// `kMaxDeliveryMessageBytes`.
+bool decodeLoamPayload(const std::string& payload_b64, std::vector<std::uint8_t>& out,
+                       std::string& error_out);
+
+/// The same `frameId` `loam_core` dedups by: lowercase hex of the first 16
+/// bytes of `sha256(content_topic ‖ 0x00 ‖ bytes)`. Used as the Delivery
+/// bridge's dedup key so a frame seen on two loam bearers folds once.
+std::string loamFrameHash(const std::string& content_topic,
+                          std::span<const std::uint8_t> bytes);
+
+/// Picks the bearer for `mode` from the current module availability.
+///
+/// `SpoolOnly` always yields `Spool`. `DeliveryOnly` never yields `Spool`.
+/// In `Auto`, while `loam_core` is present but not connected the answer is
+/// `Spool` (never `Delivery`), so the host does not fight loam for the node.
+ActiveBearer chooseActiveBearer(bool loam_present, bool loam_connected,
+                                bool delivery_connected, DeliveryTransportMode mode);
+
 /// PHI-free operational counters for the Delivery bridge.
 struct DeliveryBridgeStatus {
     std::string effective_mode;  // "delivery", "shared_dir_fallback", or "offline"
@@ -222,6 +293,12 @@ struct DeliveryBridgeStatus {
     std::uint64_t tx_frames = 0;
     std::uint64_t dedup_dropped = 0;
     std::uint64_t overflow_dropped = 0;
+    // Filled by the host, not the bridge: which bearer is currently active, the
+    // ready bearer names reported by `loam_core.metricsJson()`, and how many
+    // malformed loam payloads were dropped before reaching the bridge.
+    std::string active_bearer;  // "loam_core", "delivery", "shared_dir_fallback", "offline"
+    std::vector<std::string> loam_bearers;
+    std::uint64_t loam_rx_dropped = 0;
 };
 
 /// PHI-free operational counters for the Storage bridge.
