@@ -14,7 +14,7 @@
     # loam_core (preferred transport; fork commit of vpavlin/loam-basecamp#11,
     # repin after merge)
     loam_core_src = {
-      url = "github:chaitanyaprem/loam-basecamp/4ba4d425b984f4fe7e8da57a5d62cde9e46025e2";
+      url = "github:chaitanyaprem/loam-basecamp/affca261cc08ddd9f1c7ae50d73548f12f5209ed";
       flake = false;
     };
     kindesk-core-src = {

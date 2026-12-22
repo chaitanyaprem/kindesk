@@ -32,17 +32,17 @@
     "loam_core_src": {
       "flake": false,
       "locked": {
-        "lastModified": 1797945945,
-        "narHash": "sha256-zvKsKZAPHUptMjjN5pqrx1nZp8w6HfusQazPRt8b7vo=",
+        "lastModified": 1797954707,
+        "narHash": "sha256-/T6sG/dAkEHtrpsJel2jZaDyMiQbep5HNlRFCJERnbM=",
         "owner": "chaitanyaprem",
         "repo": "loam-basecamp",
-        "rev": "4ba4d425b984f4fe7e8da57a5d62cde9e46025e2",
+        "rev": "affca261cc08ddd9f1c7ae50d73548f12f5209ed",
         "type": "github"
       },
       "original": {
         "owner": "chaitanyaprem",
         "repo": "loam-basecamp",
-        "rev": "4ba4d425b984f4fe7e8da57a5d62cde9e46025e2",
+        "rev": "affca261cc08ddd9f1c7ae50d73548f12f5209ed",
         "type": "github"
       }
     },
