@@ -194,6 +194,7 @@ set(KINDESK_AUTO_SYNC_TESTS
   test_auto_sync_worker_catchup_triggers
   test_auto_sync_worker_hook_exceptions
   test_controller_auto_sync_gating
+  test_controller_engine_stopped_outcome
   test_bridge_incoming_notifier)
 
 foreach(test_name IN LISTS KINDESK_AUTO_SYNC_TESTS)

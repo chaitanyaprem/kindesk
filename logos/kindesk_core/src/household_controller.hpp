@@ -57,8 +57,11 @@ namespace kindesk {
 ///  * `Locked`      — no live session (locked or idle-expired); nothing touched.
 ///  * `NotJoined`   — unlocked but this device is not in a household yet.
 ///  * `Unavailable` — no sync engine or transport is attached.
+///  * `EngineStopped` — unlocked and joined, but the local engine process is not
+///                     running. Inbound frames are still polled (and queued for
+///                     retry); only the local pull pass was skipped.
 ///  * `Error`       — the work started but failed; see `error_out`.
-enum class AutoSyncOutcome { Ran, Locked, NotJoined, Unavailable, Error };
+enum class AutoSyncOutcome { Ran, Locked, NotJoined, Unavailable, EngineStopped, Error };
 
 /// Spec A4: the read-only, session-authenticated view of the active pairing
 /// session. Never carries a code, a SAS or a key outside the session that is

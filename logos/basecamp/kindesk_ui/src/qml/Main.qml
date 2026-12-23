@@ -1078,6 +1078,8 @@ Item {
                         width: parent.width
                         text: root.autoSyncOutcome === "locked"
                               ? "Auto-sync paused (locked)"
+                              : root.autoSyncOutcome === "engine_stopped"
+                              ? "Auto-sync waiting (engine stopped)"
                               : (root.autoSync
                                  ? ("Auto-sync on"
                                     + (root.lastSyncAgeMs >= 0
