@@ -56,6 +56,14 @@ std::uint64_t nowMs() {
                                          .count());
 }
 
+/// Monotonic milliseconds for pending-apply retry pacing, so a wall-clock jump
+/// cannot make a retry wait (or run) at the wrong time.
+std::uint64_t steadyClockMs() {
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                         std::chrono::steady_clock::now().time_since_epoch())
+                                         .count());
+}
+
 std::span<const std::uint8_t> asBytes(const std::string& text) {
     return std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(text.data()),
                                          text.size());
@@ -591,8 +599,18 @@ SyncEngine::SyncEngine(const EngineSupervisor* supervisor, const DeviceIdentity&
 }
 
 SyncEngine::~SyncEngine() {
-    // Drops the only strong reference the subscription guard can observe, so a
-    // frame still in flight for this engine is ignored instead of dangling.
+    // Frames held for a retry are sealed wire bytes; wipe them rather than
+    // leaving them in freed heap, then drop the only strong reference the
+    // subscription guard can observe, so a frame still in flight for this
+    // engine is ignored instead of dangling.
+    for (PendingApply& entry : pending_apply_) {
+        if (!entry.wire.empty()) {
+            wipeBytes(entry.wire.data(), entry.wire.size());
+        }
+    }
+    pending_apply_.clear();
+    pending_apply_ids_.clear();
+    pending_apply_bytes_ = 0;
     alive_.reset();
 }
 
@@ -613,7 +631,18 @@ void SyncEngine::attachSubscription() {
         std::string error;
         const std::span<const std::uint8_t> magic = wire.subspan(0, kRbsrMagicBytes);
         if (std::memcmp(magic.data(), "KDS1", 4) == 0) {
-            self->handleIncomingWireFrame(wire, &stats, error);
+            bool transient = false;
+            if (!self->handleIncomingWireFrame(wire, &stats, error, &transient) && transient) {
+                // The frame fully verified but the local engine could not apply
+                // it. Keep the exact bytes for a retry: every peer re-send is
+                // byte-identical and would be dropped by the receive-side dedup
+                // caches for as long as the processes live.
+                SignedSealedEvent signed_ev;
+                std::string parse_error;
+                if (parseSignedEventWire(wire, signed_ev, &parse_error)) {
+                    self->enqueuePendingApply(signed_ev.event_id, wire);
+                }
+            }
             return;
         }
         if (std::memcmp(magic.data(), "KDR1", 4) == 0) {
@@ -1041,7 +1070,10 @@ bool SyncEngine::pullAndBroadcastLocalChanges(SyncStats& stats_out, std::string&
 }
 
 bool SyncEngine::handleIncomingWireFrame(std::span<const std::uint8_t> wire, SyncStats* stats_out,
-                                         std::string& error_out) {
+                                         std::string& error_out, bool* transient_out) {
+    if (transient_out != nullptr) {
+        *transient_out = false;
+    }
     if (!configured_) {
         return failWith(error_out, "sync engine topic id must be 64 lowercase hex characters");
     }
@@ -1106,7 +1138,7 @@ bool SyncEngine::handleIncomingWireFrame(std::span<const std::uint8_t> wire, Syn
         }
     }
 
-    if (supervisor_ != nullptr) {
+    if (apply_hook_ || supervisor_ != nullptr) {
         std::string body;
         WipedString body_guard(body);
         body.reserve(kApplyBodyPrefix.size() + opened.size() + kApplyBodySuffix.size());
@@ -1114,9 +1146,13 @@ bool SyncEngine::handleIncomingWireFrame(std::span<const std::uint8_t> wire, Syn
         body.append(reinterpret_cast<const char*>(opened.data()), opened.size());
         body.append(kApplyBodySuffix);
         std::string response;
-        const bool delivered = supervisor_->applySyncEventsJson(body, response, error_out);
+        const bool delivered = applyEventJson(body, response, error_out);
         WipedString response_guard(response);
         if (!delivered) {
+            // The engine never answered: transient, so a later pass may retry.
+            if (transient_out != nullptr) {
+                *transient_out = true;
+            }
             if (stats_out != nullptr) {
                 ++stats_out->rejected;
             }
@@ -1128,6 +1164,9 @@ bool SyncEngine::handleIncomingWireFrame(std::span<const std::uint8_t> wire, Syn
         std::string parse_error;
         if (!JsonParser(response).parse(reply, parse_error)) {
             error_out = "sync apply response is not valid JSON";
+            if (transient_out != nullptr) {
+                *transient_out = true;
+            }
             if (stats_out != nullptr) {
                 ++stats_out->rejected;
             }
@@ -1141,6 +1180,9 @@ bool SyncEngine::handleIncomingWireFrame(std::span<const std::uint8_t> wire, Syn
         const JsonValue* outcomes = findMember(reply, "outcomes");
         if (outcomes == nullptr || outcomes->type != JsonValue::Type::Object) {
             error_out = "sync apply response carries no per-event outcomes";
+            if (transient_out != nullptr) {
+                *transient_out = true;
+            }
             if (stats_out != nullptr) {
                 ++stats_out->rejected;
             }
@@ -1149,6 +1191,9 @@ bool SyncEngine::handleIncomingWireFrame(std::span<const std::uint8_t> wire, Syn
         const JsonValue* entry = findMember(*outcomes, signed_ev.event_id);
         if (entry == nullptr || entry->type != JsonValue::Type::String) {
             error_out = "engine reported no outcome for the event";
+            if (transient_out != nullptr) {
+                *transient_out = true;
+            }
             if (stats_out != nullptr) {
                 ++stats_out->rejected;
             }
@@ -1164,6 +1209,9 @@ bool SyncEngine::handleIncomingWireFrame(std::span<const std::uint8_t> wire, Syn
             // A transient rejection (a full deferred queue, say) must stay
             // retryable, so the frame is deliberately NOT indexed here.
             error_out = "engine rejected the event";
+            if (transient_out != nullptr) {
+                *transient_out = true;
+            }
             if (stats_out != nullptr) {
                 ++stats_out->rejected;
             }
@@ -1203,6 +1251,134 @@ bool SyncEngine::handleIncomingWireFrame(std::span<const std::uint8_t> wire, Syn
         }
     }
     return true;
+}
+
+void SyncEngine::enqueuePendingApply(const std::string& event_id,
+                                     std::span<const std::uint8_t> wire) {
+    if (event_id.empty() || wire.empty()) {
+        return;
+    }
+    if (pending_apply_ids_.count(event_id) != 0) {
+        // The same event is held once; a later duplicate replaces nothing.
+        return;
+    }
+    if (wire.size() > pending_apply_max_bytes_) {
+        // A single frame larger than the byte cap can never be held.
+        return;
+    }
+    // Make room for the new frame by wiping the oldest entries first.
+    while (!pending_apply_.empty() &&
+           (pending_apply_.size() >= pending_apply_max_frames_ ||
+            pending_apply_bytes_ + wire.size() > pending_apply_max_bytes_)) {
+        dropOldestPendingApply();
+    }
+    PendingApply entry;
+    entry.event_id = event_id;
+    entry.wire.assign(wire.begin(), wire.end());
+    pending_apply_bytes_ += entry.wire.size();
+    pending_apply_ids_.insert(event_id);
+    pending_apply_.push_back(std::move(entry));
+    // A fresh frame makes the next retry pass eligible immediately, so a frame
+    // that arrived while the engine was down is retried on the next tick rather
+    // than waiting out the pacing interval.
+    pending_apply_ready_ = true;
+}
+
+void SyncEngine::removeOldestPendingApply() {
+    if (pending_apply_.empty()) {
+        return;
+    }
+    PendingApply entry = std::move(pending_apply_.front());
+    pending_apply_.pop_front();
+    pending_apply_ids_.erase(entry.event_id);
+    pending_apply_bytes_ = entry.wire.size() <= pending_apply_bytes_
+                               ? pending_apply_bytes_ - entry.wire.size()
+                               : 0;
+    if (!entry.wire.empty()) {
+        wipeBytes(entry.wire.data(), entry.wire.size());
+    }
+}
+
+void SyncEngine::dropOldestPendingApply() {
+    removeOldestPendingApply();
+    ++pending_apply_dropped_;
+}
+
+std::uint64_t SyncEngine::currentSteadyMs() const {
+    if (steady_now_ms_fn_) {
+        return steady_now_ms_fn_();
+    }
+    return steadyClockMs();
+}
+
+bool SyncEngine::applyEventJson(const std::string& body, std::string& response_out,
+                                std::string& error_out) {
+    if (apply_hook_) {
+        return apply_hook_(body, response_out, error_out);
+    }
+    return supervisor_->applySyncEventsJson(body, response_out, error_out);
+}
+
+std::vector<std::vector<std::uint8_t>> SyncEngine::takePendingApplyFrames() {
+    std::vector<std::vector<std::uint8_t>> frames;
+    frames.reserve(pending_apply_.size());
+    for (PendingApply& entry : pending_apply_) {
+        frames.push_back(std::move(entry.wire));
+    }
+    pending_apply_.clear();
+    pending_apply_ids_.clear();
+    pending_apply_bytes_ = 0;
+    return frames;
+}
+
+void SyncEngine::restorePendingApplyFrames(std::vector<std::vector<std::uint8_t>> frames) {
+    for (std::vector<std::uint8_t>& wire : frames) {
+        SignedSealedEvent signed_ev;
+        std::string parse_error;
+        if (parseSignedEventWire(wire, signed_ev, &parse_error)) {
+            enqueuePendingApply(signed_ev.event_id, wire);
+        }
+        if (!wire.empty()) {
+            wipeBytes(wire.data(), wire.size());
+        }
+    }
+}
+
+std::size_t SyncEngine::retryPendingApplies(SyncStats& stats_out, std::string& error_out) {
+    error_out.clear();
+    if (pending_apply_.empty()) {
+        return 0;
+    }
+    const std::uint64_t now = currentSteadyMs();
+    if (!pending_apply_ready_ &&
+        now < last_pending_apply_ms_ + kPendingApplyRetryIntervalMs) {
+        return 0;
+    }
+    pending_apply_ready_ = false;
+    last_pending_apply_ms_ = now;
+
+    std::size_t applied = 0;
+    while (!pending_apply_.empty()) {
+        bool transient = false;
+        std::string frame_error;
+        const bool handled = handleIncomingWireFrame(pending_apply_.front().wire, &stats_out,
+                                                     frame_error, &transient);
+        if (handled) {
+            ++applied;
+            removeOldestPendingApply();
+            continue;
+        }
+        if (transient) {
+            // The engine is still down: keep this frame and stop the pass so a
+            // whole queue is not hammered against a failing engine.
+            error_out = frame_error;
+            break;
+        }
+        // Permanent failure (revoked sender, tampered frame): the frame can
+        // never apply, so drop it and keep walking.
+        removeOldestPendingApply();
+    }
+    return applied;
 }
 
 bool SyncEngine::compactStoreWithEngine(std::size_t* removed_out, std::string& error_out) {

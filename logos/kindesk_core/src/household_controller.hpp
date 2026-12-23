@@ -435,6 +435,10 @@ private:
     TrustedPeerSet trusted_peers_;
     std::unique_ptr<SealedEventStore> store_;
     std::unique_ptr<SyncEngine> sync_engine_;
+    /// Spec A2c: frames the engine still had queued for an apply retry when it
+    /// was destroyed (a lock). Sealed wire bytes only; handed back to the next
+    /// engine, because peer re-sends stay dropped by the dedup caches.
+    std::vector<std::vector<std::uint8_t>> held_pending_apply_;
 
     SecretKey32 wrap_key_;
     std::string session_token_;  ///< 64 lowercase hex characters; wiped on lock
