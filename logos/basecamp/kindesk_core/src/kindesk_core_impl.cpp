@@ -730,6 +730,16 @@ public:
     void onUploadDoneJson(const std::string& payload) { onDoneJson("u:", payload); }
     void onDownloadDoneJson(const std::string& payload) { onDoneJson("d:", payload); }
 
+    /// Drops a completion left by an abandoned download. storage_module uses the
+    /// CID as the session id, so a retry of one CID would otherwise consume it.
+    void forgetDownload(const std::string& session_id) {
+        const std::string key = "d:" + session_id;
+        std::lock_guard<std::mutex> lock(mu_);
+        if (completed_.erase(key) != 0) {
+            order_.erase(std::remove(order_.begin(), order_.end(), key), order_.end());
+        }
+    }
+
     bool waitForUpload(const std::string& session_id, std::chrono::milliseconds timeout,
                        Completion& out) {
         return waitFor("u:" + session_id, timeout, out);
@@ -830,6 +840,16 @@ private:
     bool cancelled_ = false;
     std::unordered_map<std::string, Completion> completed_;
     std::deque<std::string> order_;
+};
+
+/// Counts a Storage transfer in progress, during which the module may be too busy
+/// to answer an availability probe.
+struct StorageTransferGuard {
+    std::atomic<int>& count;
+    explicit StorageTransferGuard(std::atomic<int>& c) : count(c) { count.fetch_add(1); }
+    ~StorageTransferGuard() { count.fetch_sub(1); }
+    StorageTransferGuard(const StorageTransferGuard&) = delete;
+    StorageTransferGuard& operator=(const StorageTransferGuard&) = delete;
 };
 
 struct InitStorageGuard {
@@ -1297,10 +1317,11 @@ struct KinDeskCoreImpl::Host {
             }
             // A module busy with a transfer can miss one short probe. Marking
             // Storage offline on that fails the rest of a multi-part restore, so
-            // only a clear "not running" or three misses in a row count.
+            // only a clear "not running" or three misses in a row outside a
+            // transfer count.
             if (storage_answered) {
                 storage_probe_misses = 0;
-            } else if (++storage_probe_misses < 3) {
+            } else if (storage_transfers.load() > 0 || ++storage_probe_misses < 3) {
                 storage_running = cached_storage_available.load(std::memory_order_relaxed);
             }
         }
@@ -1365,6 +1386,7 @@ struct KinDeskCoreImpl::Host {
     std::atomic<bool> cached_delivery_available{false};
     std::atomic<bool> cached_storage_available{false};
     int storage_probe_misses = 0;  ///< consecutive unanswered probes; `probe_mu_`
+    std::atomic<int> storage_transfers{0};
     std::atomic<std::uint64_t> last_probe_ms{0};
 
     // Active transport bearer (loam_core preferred). `loam_probe_backoff`,
@@ -1646,9 +1668,17 @@ bool KinDeskCoreImpl::ensureConfiguredLocked(std::string& error) {
                 error_out = "storage download cancelled";
                 return false;
             }
+            const StorageTransferGuard transfer(host_->storage_transfers);
+            waiters->forgetDownload(remote_cid);
+            // The call only returns once the module has located the manifest and
+            // opened the dataset, each bounded by 30 s on its side. Giving up
+            // sooner leaves a download running that a retry would collide with.
+            const int start_timeout_ms = static_cast<int>(
+                std::min<std::uint64_t>(65000, remaining_idle));
             logos::CallError call_err;
             auto result = modules().storage_module.downloadToUrl(
-                remote_cid, dest_file_path, false, 65536, false, false, &call_err, 5000);
+                remote_cid, dest_file_path, false, 65536, false, false, &call_err,
+                start_timeout_ms);
             if (!call_err.ok() || !result.success) {
                 error_out = !result.error.empty()
                                 ? result.error
@@ -1678,6 +1708,13 @@ bool KinDeskCoreImpl::ensureConfiguredLocked(std::string& error) {
             if (!completion.success) {
                 error_out = completion.error.empty() ? std::string("storage download failed")
                                                      : completion.error;
+                return false;
+            }
+            // A cancelled stream also ends in "success", with an empty file. A
+            // sealed blob is never empty, so report it as a retryable miss.
+            struct stat dest_st {};
+            if (::stat(dest_file_path.c_str(), &dest_st) != 0 || dest_st.st_size == 0) {
+                error_out = "storage download returned no result";
                 return false;
             }
             return true;
