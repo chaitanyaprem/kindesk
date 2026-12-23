@@ -30,6 +30,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -43,6 +44,7 @@
 #include "device_identity.hpp"
 #include "engine_supervisor.hpp"
 #include "logos_adapters.hpp"
+#include "pairing_rendezvous.hpp"
 #include "storage_adapter.hpp"
 #include "sync_engine.hpp"
 #include "sync_store.hpp"
@@ -57,6 +59,22 @@ namespace kindesk {
 ///  * `Unavailable` — no sync engine or transport is attached.
 ///  * `Error`       — the work started but failed; see `error_out`.
 enum class AutoSyncOutcome { Ran, Locked, NotJoined, Unavailable, Error };
+
+/// Spec A4: the read-only, session-authenticated view of the active pairing
+/// session. Never carries a code, a SAS or a key outside the session that is
+/// authenticated to the caller that started it.
+struct PairingStatus {
+    /// "none" | "host" | "joiner".
+    std::string role = "none";
+    /// Machine name: none | sent_hello | waiting_for_joiner | sas_shown |
+    /// host_confirmed | joiner_confirmed | invite_sent | confirmed | done | failed.
+    std::string state = "none";
+    std::string sas;
+    std::string code;
+    std::uint64_t expires_in_s = 0;
+    std::string peer_device_id;
+    std::string message;
+};
 
 struct HouseholdControllerConfig {
     /// Private 0700 directory holding `household_auth.json`,
@@ -257,6 +275,25 @@ public:
     bool latestBackupJson(const std::string& session_token, std::string& json_out,
                           std::string& error_out);
 
+    // ------------------------------------------- one-step pairing (A4) ------
+
+    /// Starts the host half of a pairing rendezvous. Requires a joined,
+    /// currently active device. `code_out` is `KDP-XXXX-XXXX-XXXX`, `link_out`
+    /// is the `kindesk://pair?c=…` form.
+    bool startPairingHost(const std::string& session_token, std::string& code_out,
+                          std::string& link_out, std::uint64_t& expires_in_s_out,
+                          std::string& error_out);
+    /// Starts the joiner half from a code or link. Requires an unlocked device
+    /// that is not joined.
+    bool joinPairingByCode(const std::string& session_token, const std::string& code_input,
+                           std::string& error_out);
+    /// Answers the SAS prompt on whichever role is active.
+    bool confirmPairingSas(const std::string& session_token, bool match, std::string& error_out);
+    /// Cancels any active pairing session and wipes it.
+    bool cancelPairing(const std::string& session_token, std::string& error_out);
+    /// Drains the transport, runs retransmits/TTL and reports the session.
+    bool pairingStatus(const std::string& session_token, PairingStatus& out, std::string& error_out);
+
     /// The live sync engine, or null when locked. For tests and host wiring.
     SyncEngine* syncEngineForTesting();
 
@@ -345,6 +382,28 @@ private:
     void closeStoreAndEngineLocked();
     void wipeSecretsLocked();
     bool requireJoinedLocked(std::string& error_out) const;
+
+    // Token-free bodies, so the pairing driver can call them while `mu_` is held.
+    bool addTrustedPeerLocked(const std::string& ed25519_pub_hex,
+                              const std::string& x25519_pub_hex, std::string& error_out);
+    bool createPairingInviteLocked(const std::string& invitee_x25519_pub_hex,
+                                   std::string& invite_hex_out,
+                                   std::string& sender_ed25519_pub_hex_out,
+                                   std::string& error_out);
+    bool acceptPairingInviteLocked(const std::string& sender_ed25519_pub_hex,
+                                   const std::string& invite_hex, std::string& error_out);
+    /// Cancels and wipes the active pairing session. `abort_reason` (if non-zero)
+    /// is sent to the peer, best effort.
+    void cancelPairingLocked(std::uint8_t abort_reason);
+    /// Processes the pairing inbox, runs retransmits/TTL and performs the
+    /// trust/invite/adopt handshake. Appends frames to publish to `out_frames`.
+    /// Never throws; returns false only on an internal failure.
+    bool drivePairingLocked(std::uint64_t now_ms,
+                            std::vector<std::vector<std::uint8_t>>& out_frames);
+    void publishPairingFramesLocked(const std::vector<std::vector<std::uint8_t>>& frames);
+    void pairingInboxPush(const std::string& topic_hex, std::span<const std::uint8_t> frame);
+    /// Registers the pairing inbox callback for `topic_hex` on `transport_`.
+    void subscribePairingLocked(const std::string& topic_hex);
     /// Applies an authenticated inbound `KDK1` keyring update while `mu_` is
     /// already held by the calling sync entry point.
     bool handleInboundKeyUpdateLocked(const KeyUpdateFrame& frame, std::string& error_out);
@@ -398,6 +457,24 @@ private:
     // Older or repeated KDB1 pointers (normal catch-up re-publishes), kept apart
     // from real rejections (bad signature, untrusted, undecryptable).
     std::uint64_t kdb1_stale_ = 0;
+
+    // ---- one-step pairing (A4). At most one session, either role. ----
+    std::unique_ptr<PairingHostSession> pairing_host_;
+    std::unique_ptr<PairingJoinerSession> pairing_joiner_;
+    /// Guards the pairing inbox and the current rendezvous topic. Lock order is
+    /// always `mu_ -> pairing_inbox_mu_`; the transport callback locks only this
+    /// one, so it can never deadlock against a synchronous publish.
+    mutable std::mutex pairing_inbox_mu_;
+    std::string pairing_topic_hex_;
+    std::deque<std::vector<std::uint8_t>> pairing_inbox_;
+    /// Host-only display code; wiped when the session ends. Never emitted by an
+    /// unauthenticated status document.
+    std::string pairing_code_;
+    /// Kept alive by the controller; the transport callback holds a weak_ptr so
+    /// a frame delivered after destruction is a no-op.
+    std::shared_ptr<bool> pairing_alive_;
+    std::uint64_t pair_frames_rejected_ = 0;
+    std::uint64_t pairings_completed_ = 0;
 };
 
 }  // namespace kindesk

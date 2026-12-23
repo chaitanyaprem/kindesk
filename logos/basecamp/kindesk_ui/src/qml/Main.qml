@@ -91,6 +91,18 @@ Item {
     property string publicKeysText: ""
     property string inviteOutText: ""
 
+    // Spec A4: one-step pairing. The code and SAS are only ever read from the
+    // session-authenticated pairingStatus call, never from shared status.
+    property bool showManualPairing: false
+    property bool pairingActive: false
+    property string pairingRole: "none"
+    property string pairingState: "none"
+    property string pairingSas: ""
+    property string pairingCode: ""
+    property int pairingExpiresS: 0
+    property string pairingPeerId: ""
+    property string pairingMessage: ""
+
     function callVia(method, args, cb, timeoutMs) {
         var done = function (raw) {
             if (cb) {
@@ -253,10 +265,129 @@ Item {
         root.restoreInFlight = false
         root.restoreRetryable = false
         root.restoreRetryMessage = ""
+        root.resetPairingState()
         passphraseInput.text = ""
         phraseInput.text = ""
         inviteInput.text = ""
         rotatePhraseInput.text = ""
+    }
+
+    // ---------------- Spec A4: one-step pairing ----------------
+
+    function stopPairingPoll() {
+        root.pairingActive = false
+        pairingTimer.stop()
+    }
+
+    function resetPairingState() {
+        root.pairingRole = "none"
+        root.pairingState = "none"
+        root.pairingSas = ""
+        root.pairingCode = ""
+        root.pairingExpiresS = 0
+        root.pairingPeerId = ""
+        root.pairingMessage = ""
+        root.stopPairingPoll()
+    }
+
+    function applyPairing(obj) {
+        var wasDone = root.pairingState === "done"
+        root.pairingRole = obj.role ? String(obj.role) : "none"
+        root.pairingState = obj.state ? String(obj.state) : "none"
+        // A freshly joined device only syncs once its engine runs, so start it
+        // the moment pairing completes instead of waiting for a manual click.
+        if (!wasDone && root.pairingRole === "joiner" && root.pairingState === "done" && !root.running) {
+            var gen = root.sessionGen
+            root.callVia("startEngine", [root.sessionToken], function (raw) {
+                if (root.lockBusy || root.sessionGen !== gen) return
+                var started = root.asObject(raw)
+                if (started && started.ok === true && started.running !== undefined) root.applyStatus(started)
+                root.refresh()
+            }, 30000)
+        }
+        root.pairingSas = obj.sas ? String(obj.sas) : ""
+        if (obj.code !== undefined && String(obj.code).length > 0) root.pairingCode = String(obj.code)
+        if (obj.expires_in_s !== undefined) root.pairingExpiresS = Number(obj.expires_in_s) || 0
+        if (obj.peer_device_id !== undefined) root.pairingPeerId = String(obj.peer_device_id)
+        root.pairingMessage = obj.message ? String(obj.message) : ""
+        if (root.pairingState === "done" || root.pairingState === "failed" || root.pairingState === "none") {
+            root.stopPairingPoll()
+        }
+    }
+
+    function pollPairing() {
+        if (root.sessionToken.length === 0) {
+            root.stopPairingPoll()
+            return
+        }
+        var token = root.sessionToken
+        var gen = root.sessionGen
+        root.callVia("pairingStatus", [token], function (raw) {
+            if (root.lockBusy || root.sessionGen !== gen || root.sessionToken !== token) return
+            var obj = root.asObject(raw)
+            if (!obj || obj.ok !== true) {
+                root.stopPairingPoll()
+                return
+            }
+            root.applyPairing(obj)
+        }, 5000)
+    }
+
+    function beginAddDevice() {
+        if (root.lockBusy || root.busy) return
+        if (root.sessionToken.length === 0) { root.lastNote = "Unlock the session first"; return }
+        root.resetPairingState()
+        var gen = root.sessionGen
+        root.actAuthed("startPairingHost", [], 20000, function (obj) {
+            if (root.lockBusy || root.sessionGen !== gen) return
+            root.pairingCode = String(obj.code || "")
+            root.pairingExpiresS = Number(obj.expires_in_s) || 0
+            root.pairingRole = "host"
+            root.pairingState = "waiting_for_joiner"
+            root.pairingActive = true
+            pairingTimer.start()
+            root.lastNote = "Type this code on the new device"
+        })
+    }
+
+    function beginJoinWithCode() {
+        if (root.lockBusy || root.busy) return
+        if (root.sessionToken.length === 0) { root.lastNote = "Unlock the session first"; return }
+        var text = joinCodeInput.text.trim()
+        if (text.length === 0) { root.lastNote = "Enter the code from the other device"; return }
+        joinCodeInput.text = ""
+        root.resetPairingState()
+        var gen = root.sessionGen
+        root.actAuthed("joinPairingByCode", [text], 20000, function () {
+            if (root.lockBusy || root.sessionGen !== gen) return
+            root.pairingRole = "joiner"
+            root.pairingState = "sent_hello"
+            root.pairingActive = true
+            pairingTimer.start()
+            root.lastNote = "Looking for the other device"
+        })
+    }
+
+    function confirmPairingNow(match) {
+        if (root.lockBusy || root.busy) return
+        if (root.sessionToken.length === 0) return
+        var gen = root.sessionGen
+        root.actAuthed("confirmPairingSas", [match ? "true" : "false"], 20000, function () {
+            if (root.lockBusy || root.sessionGen !== gen) return
+            root.lastNote = match ? "Confirmed" : "Cancelled: the numbers did not match"
+            if (!pairingTimer.running) pairingTimer.start()
+        })
+    }
+
+    function cancelPairingNow() {
+        if (root.lockBusy || root.busy) return
+        if (root.sessionToken.length === 0) { root.resetPairingState(); return }
+        var gen = root.sessionGen
+        root.actAuthed("cancelPairing", [], 20000, function () {
+            if (root.lockBusy || root.sessionGen !== gen) return
+            root.resetPairingState()
+            root.lastNote = "Pairing cancelled"
+        })
     }
 
     // The device id is authenticated data: it is fetched with the session token
@@ -555,6 +686,15 @@ Item {
                 try { entry.cb(jsonReply === undefined || jsonReply === null ? "" : jsonReply) } catch (e) { root.lastNote = "The view could not read the reply" }
             }
         }
+    }
+
+    // Spec A4: poll pairingStatus once a second while a session is active.
+    Timer {
+        id: pairingTimer
+        interval: 1000
+        repeat: true
+        running: false
+        onTriggered: root.pollPairing()
     }
 
     Rectangle {
@@ -1009,7 +1149,7 @@ Item {
                         Text {
                             id: pairToggle
                             anchors.verticalCenter: parent.verticalCenter
-                            text: (root.showPairing ? "− " : "+ ") + "Pair a Device"
+                            text: (root.showPairing ? "− " : "+ ") + "Add Device"
                             color: "#f4f7f5"
                             font.pixelSize: 14
                             font.bold: true
@@ -1027,6 +1167,215 @@ Item {
                         visible: root.showPairing
                         width: parent.width
                         spacing: 8
+
+                        // -------- Spec A4: one-step pairing --------
+                        Text {
+                            width: parent.width
+                            visible: root.joined
+                            text: "Type this code on the new device. Both screens should show the same number."
+                            color: "#b7c4bc"
+                            wrapMode: Text.WordWrap
+                            textFormat: Text.PlainText
+                        }
+                        Rectangle {
+                            width: addDeviceLabel.implicitWidth + 22
+                            height: 34
+                            radius: 6
+                            visible: root.joined && !root.pairingActive
+                            opacity: root.busy || root.lockBusy || !root.unlocked ? 0.45 : 1
+                            color: addDeviceArea.pressed ? "#1f6f4a" : "#2f9e6b"
+                            Text {
+                                id: addDeviceLabel
+                                anchors.centerIn: parent
+                                text: "Add Device"
+                                color: "#f4f7f5"
+                                textFormat: Text.PlainText
+                            }
+                            MouseArea {
+                                id: addDeviceArea
+                                anchors.fill: parent
+                                enabled: !root.busy && !root.lockBusy && root.unlocked
+                                onClicked: root.beginAddDevice()
+                            }
+                        }
+                        Text {
+                            width: parent.width
+                            visible: root.pairingRole === "host" && root.pairingCode.length > 0
+                            text: root.pairingCode
+                            color: "#f4f7f5"
+                            font.pixelSize: 26
+                            font.bold: true
+                            textFormat: Text.PlainText
+                        }
+                        Text {
+                            width: parent.width
+                            visible: root.pairingRole === "host" && root.pairingCode.length > 0
+                            text: "Valid for " + root.pairingExpiresS + " s, single use"
+                            color: "#b7c4bc"
+                            textFormat: Text.PlainText
+                        }
+
+                        Text {
+                            width: parent.width
+                            visible: !root.joined
+                            text: "Type the code shown on the other device."
+                            color: "#b7c4bc"
+                            wrapMode: Text.WordWrap
+                            textFormat: Text.PlainText
+                        }
+                        Rectangle {
+                            width: parent.width
+                            height: 32
+                            radius: 4
+                            visible: !root.joined && !root.pairingActive
+                            color: "#0e1411"
+                            border.color: "#3d4a44"
+                            TextInput {
+                                id: joinCodeInput
+                                anchors.fill: parent
+                                anchors.margins: 6
+                                color: "#f4f7f5"
+                                clip: true
+                                selectByMouse: true
+                                font.pixelSize: 15
+                            }
+                        }
+                        Rectangle {
+                            width: joinCodeLabel.implicitWidth + 22
+                            height: 34
+                            radius: 6
+                            visible: !root.joined && !root.pairingActive
+                            color: joinCodeArea.pressed ? "#1f6f4a" : "#2f9e6b"
+                            opacity: root.busy || root.lockBusy || !root.unlocked ? 0.45 : 1
+                            Text {
+                                id: joinCodeLabel
+                                anchors.centerIn: parent
+                                text: "Join"
+                                color: "#f4f7f5"
+                                textFormat: Text.PlainText
+                            }
+                            MouseArea {
+                                id: joinCodeArea
+                                anchors.fill: parent
+                                enabled: !root.busy && !root.lockBusy && root.unlocked
+                                onClicked: root.beginJoinWithCode()
+                            }
+                        }
+
+                        Text {
+                            width: parent.width
+                            visible: root.pairingState === "sas_shown"
+                            text: "Do the numbers match on both devices?"
+                            color: "#f4f7f5"
+                            font.bold: true
+                            wrapMode: Text.WordWrap
+                            textFormat: Text.PlainText
+                        }
+                        Text {
+                            width: parent.width
+                            visible: root.pairingSas.length > 0
+                            text: root.pairingSas
+                            color: "#f4f7f5"
+                            font.pixelSize: 34
+                            font.bold: true
+                            textFormat: Text.PlainText
+                        }
+                        Row {
+                            spacing: 8
+                            visible: root.pairingState === "sas_shown"
+                            Rectangle {
+                                width: yesLabel.implicitWidth + 22
+                                height: 34
+                                radius: 6
+                                color: yesArea.pressed ? "#1f6f4a" : "#2f9e6b"
+                                Text { id: yesLabel; anchors.centerIn: parent; text: "Yes, they match"; color: "#f4f7f5"; textFormat: Text.PlainText }
+                                MouseArea { id: yesArea; anchors.fill: parent; onClicked: root.confirmPairingNow(true) }
+                            }
+                            Rectangle {
+                                width: noLabel.implicitWidth + 22
+                                height: 34
+                                radius: 6
+                                color: noArea.pressed ? "#7a2f2f" : "#a24b4b"
+                                Text { id: noLabel; anchors.centerIn: parent; text: "No"; color: "#f4f7f5"; textFormat: Text.PlainText }
+                                MouseArea { id: noArea; anchors.fill: parent; onClicked: root.confirmPairingNow(false) }
+                            }
+                        }
+                        Text {
+                            width: parent.width
+                            visible: root.pairingState === "waiting_for_joiner" && root.pairingRole === "host"
+                            text: "Waiting for the new device\u2026"
+                            color: "#b7c4bc"
+                            textFormat: Text.PlainText
+                        }
+                        Text {
+                            width: parent.width
+                            visible: root.pairingState === "sent_hello"
+                            text: "Looking for the other device\u2026"
+                            color: "#b7c4bc"
+                            textFormat: Text.PlainText
+                        }
+                        Text {
+                            width: parent.width
+                            visible: root.pairingState === "host_confirmed" || root.pairingState === "joiner_confirmed" || root.pairingState === "invite_sent" || root.pairingState === "confirmed"
+                            text: "Waiting for the other device\u2026"
+                            color: "#b7c4bc"
+                            textFormat: Text.PlainText
+                        }
+                        Text {
+                            width: parent.width
+                            visible: root.pairingState === "done"
+                            text: root.pairingRole === "joiner" ? "Paired. Syncing your household\u2026" : ("Paired with " + root.pairingPeerId)
+                            color: "#9fd8b8"
+                            wrapMode: Text.WordWrap
+                            textFormat: Text.PlainText
+                        }
+                        Text {
+                            width: parent.width
+                            visible: root.pairingState === "failed"
+                            text: root.pairingMessage
+                            color: "#e0b15a"
+                            wrapMode: Text.WordWrap
+                            textFormat: Text.PlainText
+                        }
+                        Rectangle {
+                            width: cancelLabel.implicitWidth + 22
+                            height: 34
+                            radius: 6
+                            visible: root.pairingActive || root.pairingState === "done" || root.pairingState === "failed"
+                            color: cancelArea.pressed ? "#1f6f4a" : "#244235"
+                            Text {
+                                id: cancelLabel
+                                anchors.centerIn: parent
+                                text: root.pairingState === "done" ? "Close" : (root.pairingState === "failed" ? "Start again" : "Cancel")
+                                color: "#f4f7f5"
+                                textFormat: Text.PlainText
+                            }
+                            MouseArea { id: cancelArea; anchors.fill: parent; onClicked: root.cancelPairingNow() }
+                        }
+
+                        // -------- Manual pairing (offline), unchanged --------
+                        Rectangle {
+                            width: parent.width
+                            height: manualToggle.implicitHeight + 8
+                            color: "transparent"
+                            Text {
+                                id: manualToggle
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: (root.showManualPairing ? "− " : "+ ") + "Manual pairing (offline)"
+                                color: "#d5e2da"
+                                font.pixelSize: 13
+                                font.bold: true
+                                textFormat: Text.PlainText
+                            }
+                            MouseArea {
+                                anchors.fill: parent
+                                onClicked: root.showManualPairing = !root.showManualPairing
+                            }
+                        }
+                        Column {
+                            visible: root.showManualPairing
+                            width: parent.width
+                            spacing: 8
 
                         Text {
                             width: parent.width
@@ -1275,6 +1624,7 @@ Item {
                                 }
                             }
                         }
+                        }  // Column (manual pairing)
                     }
 
                     Rectangle {

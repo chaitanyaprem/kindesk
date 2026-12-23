@@ -43,6 +43,14 @@ public:
     void acceptPairingInvite(QString request_id, QString session_token,
                              QString sender_ed25519_pub_hex, QString invite_hex,
                              int timeout_ms) override;
+    void startPairingHost(QString request_id, QString session_token, int timeout_ms) override;
+    void joinPairingByCode(QString request_id, QString session_token, QString code,
+                           int timeout_ms) override;
+    void pairingStatus(QString request_id, QString session_token, int timeout_ms) override;
+    void confirmPairingSas(QString request_id, QString session_token, QString match,
+                           int timeout_ms) override;
+    void cancelPairing(QString request_id, QString session_token, int timeout_ms) override;
+    void latestBackupJson(QString request_id, QString session_token, int timeout_ms) override;
     void rotateEpoch(QString request_id, QString session_token, QString recovery_phrase,
                      QString revoked_ed25519_pub_hex, int timeout_ms) override;
     void syncNow(QString request_id, QString session_token, int timeout_ms) override;

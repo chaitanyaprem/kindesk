@@ -40,6 +40,7 @@ add_library(kindesk_core_lib STATIC
   src/logos_adapters.cpp
   src/household_controller.cpp
   src/auto_sync.cpp
+  src/pairing_rendezvous.cpp
   src/kindesk_core_module.cpp)
 target_include_directories(kindesk_core_lib PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(kindesk_core_lib PUBLIC Threads::Threads OpenSSL::Crypto)
@@ -219,6 +220,31 @@ set(KINDESK_BACKUP_POINTER_TESTS
 foreach(test_name IN LISTS KINDESK_BACKUP_POINTER_TESTS)
   add_test(NAME ${test_name} COMMAND test_backup_pointer ${test_name})
   set_tests_properties(${test_name} PROPERTIES TIMEOUT 120)
+endforeach()
+
+add_executable(test_pairing_rendezvous tests/test_pairing_rendezvous.cpp)
+target_link_libraries(test_pairing_rendezvous PRIVATE kindesk_core_lib kindesk_strict_warnings)
+
+set(KINDESK_PAIRING_TESTS
+  test_pairing_code_round_trip_and_parse
+  test_happy_path_same_sas_and_invite_order
+  test_mitm_sas_never_matches
+  test_either_confirm_order_and_single_sided_no_invite
+  test_commit_mismatch_fails_without_sas
+  test_wrong_code_frames_rejected
+  test_expiry_and_no_answer
+  test_replay_and_duplicates
+  test_revoked_joiner_refused
+  test_parser_rejects_without_crash
+  test_controller_end_to_end_and_sync
+  test_lock_mid_pairing_wipes_session
+  test_code_starting_with_kdp_parses_bare
+  test_host_confirm_before_sas_refused
+  test_retransmits_survive_byte_dedup)
+
+foreach(test_name IN LISTS KINDESK_PAIRING_TESTS)
+  add_test(NAME ${test_name} COMMAND test_pairing_rendezvous ${test_name})
+  set_tests_properties(${test_name} PROPERTIES TIMEOUT 180)
 endforeach()
 
 add_executable(test_phase4_gate tests/test_phase4_gate.cpp)

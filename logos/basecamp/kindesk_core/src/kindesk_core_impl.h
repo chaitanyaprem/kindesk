@@ -49,6 +49,13 @@ public:
     std::string addTrustedPeer(const std::string& session_token, const std::string& ed25519_pub_hex, const std::string& x25519_pub_hex);
     std::string createPairingInvite(const std::string& session_token, const std::string& invitee_x25519_pub_hex);
     std::string acceptPairingInvite(const std::string& session_token, const std::string& sender_ed25519_pub_hex, const std::string& invite_hex);
+    // Spec A4: one-step pairing. The code and SAS are only ever returned by
+    // these session-authenticated calls, never by a status document.
+    std::string startPairingHost(const std::string& session_token);
+    std::string joinPairingByCode(const std::string& session_token, const std::string& code);
+    std::string pairingStatus(const std::string& session_token);
+    std::string confirmPairingSas(const std::string& session_token, const std::string& match);
+    std::string cancelPairing(const std::string& session_token);
     std::string rotateEpoch(const std::string& session_token, const std::string& recovery_phrase, const std::string& revoked_ed25519_pub_hex);
     std::string syncNow(const std::string& session_token);
     std::string reconcileNow(const std::string& session_token);

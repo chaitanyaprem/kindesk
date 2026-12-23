@@ -65,6 +65,9 @@ constexpr std::uint32_t kMaxStateTopicBytes = 64;
 /// A `KDB1` timestamp more than 10 minutes ahead of local wall time is refused,
 /// so a peer with a wildly wrong clock cannot pin a bogus pointer.
 constexpr std::uint64_t kBackupPointerMaxFutureSkewMs = 600'000;
+/// Bounded pairing inbox: a hostile peer cannot make the controller queue
+/// without bound while a session is active.
+constexpr std::size_t kMaxPairingInboxFrames = 64;
 
 constexpr char kStateAadContext[] = "kindesk:local-state:v1";
 constexpr char kAuthFileName[] = "household_auth.json";
@@ -110,6 +113,15 @@ std::uint64_t wallClockMs() {
     return static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::system_clock::now().time_since_epoch())
+            .count());
+}
+
+/// Monotonic milliseconds for pairing rendezvous TTLs. A wall-clock jump must
+/// never shorten (or silently extend) a code's 5-minute life.
+std::uint64_t steadyNowMs() {
+    return static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
             .count());
 }
 
@@ -427,7 +439,8 @@ HouseholdController::HouseholdController(HouseholdControllerConfig config,
                                          const EngineSupervisor* supervisor,
                                          StorageAdapter* external_storage,
                                          MessagingTransport* external_transport)
-    : config_(std::move(config)), supervisor_(supervisor) {
+    : config_(std::move(config)), supervisor_(supervisor),
+      pairing_alive_(std::make_shared<bool>(true)) {
     std::lock_guard<std::mutex> guard(mu_);
 
     std::string ignored;
@@ -459,7 +472,12 @@ HouseholdController::HouseholdController(HouseholdControllerConfig config,
     }
 }
 
-HouseholdController::~HouseholdController() { forceLock(); }
+HouseholdController::~HouseholdController() {
+    // Drop the only strong reference the pairing transport callback can observe,
+    // so a frame still in flight is ignored instead of using a dangling `this`.
+    pairing_alive_.reset();
+    forceLock();
+}
 
 // ------------------------------------------------------ private helpers -----
 
@@ -1146,6 +1164,9 @@ void HouseholdController::closeStoreAndEngineLocked() {
 }
 
 void HouseholdController::wipeSecretsLocked() {
+    // Wipe any pairing session first (no ABORT: the transport may already be
+    // gone, and a lock is local).
+    cancelPairingLocked(0);
     closeStoreAndEngineLocked();
     identity_.clear();
     keyring_.clear();
@@ -1293,6 +1314,10 @@ std::string HouseholdController::syncStatusJson() {
     document += std::to_string(kdb1_rejected);
     document += ",\"kdb1_stale\":";
     document += std::to_string(kdb1_stale_);
+    document += ",\"pair_frames_rejected\":";
+    document += std::to_string(pair_frames_rejected_);
+    document += ",\"pairings_completed\":";
+    document += std::to_string(pairings_completed_);
     document += "}";
     return document;
 }
@@ -1624,7 +1649,12 @@ bool HouseholdController::addTrustedPeer(const std::string& session_token,
     if (!validateSessionLocked(session_token, error_out)) {
         return false;
     }
+    return addTrustedPeerLocked(ed25519_pub_hex, x25519_pub_hex, error_out);
+}
 
+bool HouseholdController::addTrustedPeerLocked(const std::string& ed25519_pub_hex,
+                                               const std::string& x25519_pub_hex,
+                                               std::string& error_out) {
     std::vector<std::uint8_t> ed25519_pub;
     std::vector<std::uint8_t> x25519_pub;
     if (!fromHex(ed25519_pub_hex, ed25519_pub) || ed25519_pub.size() != 32) {
@@ -1671,15 +1701,22 @@ bool HouseholdController::createPairingInvite(const std::string& session_token,
                                               std::string& sender_ed25519_pub_hex_out,
                                               std::string& error_out) {
     std::lock_guard<std::mutex> guard(mu_);
-    invite_hex_out.clear();
-    sender_ed25519_pub_hex_out.clear();
     if (!validateSessionLocked(session_token, error_out)) {
         return false;
     }
     if (!requireJoinedLocked(error_out)) {
         return false;
     }
+    return createPairingInviteLocked(invitee_x25519_pub_hex, invite_hex_out, sender_ed25519_pub_hex_out,
+                                     error_out);
+}
 
+bool HouseholdController::createPairingInviteLocked(const std::string& invitee_x25519_pub_hex,
+                                                    std::string& invite_hex_out,
+                                                    std::string& sender_ed25519_pub_hex_out,
+                                                    std::string& error_out) {
+    invite_hex_out.clear();
+    sender_ed25519_pub_hex_out.clear();
     std::vector<std::uint8_t> invitee_pub;
     if (!fromHex(invitee_x25519_pub_hex, invitee_pub) || invitee_pub.size() != 32) {
         return setError(error_out, "invitee x25519 public key must be 32 bytes of hex");
@@ -1710,7 +1747,12 @@ bool HouseholdController::acceptPairingInvite(const std::string& session_token,
     if (!validateSessionLocked(session_token, error_out)) {
         return false;
     }
+    return acceptPairingInviteLocked(sender_ed25519_pub_hex, invite_hex, error_out);
+}
 
+bool HouseholdController::acceptPairingInviteLocked(const std::string& sender_ed25519_pub_hex,
+                                                    const std::string& invite_hex,
+                                                    std::string& error_out) {
     std::vector<std::uint8_t> sender_pub;
     if (!fromHex(sender_ed25519_pub_hex, sender_pub) || sender_pub.size() != 32) {
         return setError(error_out, "sender ed25519 public key must be 32 bytes of hex");
@@ -2497,6 +2539,350 @@ bool HouseholdController::latestBackupJson(const std::string& session_token,
     json_out += ",\"from_this_device\":";
     json_out += boolJson(from_this_device);
     json_out += "}";
+    return true;
+}
+
+// --------------------------------------------------- one-step pairing (A4) --
+
+void HouseholdController::pairingInboxPush(const std::string& topic_hex,
+                                           std::span<const std::uint8_t> frame) {
+    std::lock_guard<std::mutex> guard(pairing_inbox_mu_);
+    if (pairing_topic_hex_.empty() || topic_hex != pairing_topic_hex_) {
+        return;
+    }
+    if (pairing_inbox_.size() >= kMaxPairingInboxFrames) {
+        return;
+    }
+    pairing_inbox_.emplace_back(frame.begin(), frame.end());
+}
+
+void HouseholdController::subscribePairingLocked(const std::string& topic_hex) {
+    if (transport_ == nullptr || topic_hex.empty()) {
+        return;
+    }
+    std::weak_ptr<bool> guard = pairing_alive_;
+    std::string topic = topic_hex;
+    transport_->subscribe(topic_hex, [this, guard, topic](std::span<const std::uint8_t> wire) {
+        if (guard.lock() == nullptr) {
+            return;
+        }
+        pairingInboxPush(topic, wire);
+    });
+}
+
+void HouseholdController::publishPairingFramesLocked(
+    const std::vector<std::vector<std::uint8_t>>& frames) {
+    if (transport_ == nullptr || frames.empty()) {
+        return;
+    }
+    std::string topic;
+    {
+        std::lock_guard<std::mutex> guard(pairing_inbox_mu_);
+        topic = pairing_topic_hex_;
+    }
+    if (topic.empty()) {
+        return;
+    }
+    for (const std::vector<std::uint8_t>& frame : frames) {
+        std::string publish_error;
+        (void)transport_->publish(topic, frame, publish_error);
+    }
+}
+
+void HouseholdController::cancelPairingLocked(std::uint8_t abort_reason) {
+    if (abort_reason != 0 && transport_ != nullptr &&
+        (pairing_host_ != nullptr || pairing_joiner_ != nullptr)) {
+        std::string topic;
+        {
+            std::lock_guard<std::mutex> guard(pairing_inbox_mu_);
+            topic = pairing_topic_hex_;
+        }
+        std::vector<std::uint8_t> abort_wire;
+        std::string abort_error;
+        bool built = false;
+        if (pairing_host_ != nullptr) {
+            built = pairing_host_->buildAbort(abort_reason, abort_wire, abort_error);
+        } else {
+            built = pairing_joiner_->buildAbort(abort_reason, abort_wire, abort_error);
+        }
+        if (built && !topic.empty() && !abort_wire.empty()) {
+            std::string publish_error;
+            (void)transport_->publish(topic, abort_wire, publish_error);
+        }
+    }
+    pairing_host_.reset();
+    pairing_joiner_.reset();
+    {
+        std::lock_guard<std::mutex> guard(pairing_inbox_mu_);
+        wipeString(pairing_topic_hex_);
+        pairing_inbox_.clear();
+    }
+    wipeString(pairing_code_);
+}
+
+bool HouseholdController::drivePairingLocked(
+    std::uint64_t now_ms, std::vector<std::vector<std::uint8_t>>& out_frames) {
+    if (pairing_host_ == nullptr && pairing_joiner_ == nullptr) {
+        return true;
+    }
+
+    std::deque<std::vector<std::uint8_t>> inbox;
+    {
+        std::lock_guard<std::mutex> guard(pairing_inbox_mu_);
+        inbox.swap(pairing_inbox_);
+    }
+    for (const std::vector<std::uint8_t>& frame : inbox) {
+        std::string frame_error;
+        bool ok = false;
+        if (pairing_host_ != nullptr) {
+            ok = pairing_host_->handleInbound(frame, now_ms, out_frames, frame_error);
+        } else {
+            ok = pairing_joiner_->handleInbound(frame, now_ms, out_frames, frame_error);
+        }
+        if (!ok) {
+            ++pair_frames_rejected_;
+        }
+    }
+
+    std::string tick_error;
+    if (pairing_host_ != nullptr) {
+        (void)pairing_host_->tick(now_ms, out_frames, tick_error);
+    } else if (pairing_joiner_ != nullptr) {
+        (void)pairing_joiner_->tick(now_ms, out_frames, tick_error);
+    }
+
+    // Host: trust the joiner and send the signed KDP2 invite only once both the
+    // host user and the joiner have confirmed.
+    if (pairing_host_ != nullptr && pairing_host_->wantsInvite()) {
+        const std::array<std::uint8_t, 32> j_ed = pairing_host_->joinerEd25519();
+        const std::array<std::uint8_t, 32> j_x = pairing_host_->joinerX25519();
+        const std::string j_ed_hex = toHex(j_ed);
+        const std::string j_x_hex = toHex(j_x);
+        const bool already_trusted = trusted_peers_.contains(j_ed);
+        std::string error;
+        std::string invite_hex;
+        std::string sender_hex;
+        bool trusted_now = false;
+        if (!already_trusted) {
+            if (!addTrustedPeerLocked(j_ed_hex, j_x_hex, error)) {
+                std::string ignore;
+                (void)pairing_host_->failInvite("Pairing could not be completed. Start again.",
+                                                out_frames, ignore);
+                return true;
+            }
+            trusted_now = true;
+        }
+        const auto rollback = [&]() {
+            if (!trusted_now) {
+                return;
+            }
+            trusted_peers_.remove(j_ed);
+            std::string ignore;
+            (void)sealStateLocked(ignore);
+        };
+        std::vector<std::uint8_t> invite;
+        if (!createPairingInviteLocked(j_x_hex, invite_hex, sender_hex, error) ||
+            !fromHex(invite_hex, invite) || invite.empty()) {
+            rollback();
+            std::string ignore;
+            (void)pairing_host_->failInvite("Pairing could not be completed. Start again.",
+                                            out_frames, ignore);
+            return true;
+        }
+        const std::size_t max_invite =
+            kMaxPairingFrameBytes - kPairingFramePrefixBytes - 4 - kPairingTagBytes;
+        if (invite.size() > max_invite) {
+            rollback();
+            std::string ignore;
+            (void)pairing_host_->failInvite(
+                "This household is too large for quick pairing. Use Manual pairing.", out_frames,
+                ignore);
+            return true;
+        }
+        std::string invite_error;
+        (void)pairing_host_->provideInvite(invite, out_frames, invite_error);
+    }
+
+    // Joiner: adopt the invite once its own user confirmed.
+    if (pairing_joiner_ != nullptr && pairing_joiner_->wantsAdopt()) {
+        const std::string sender_hex = pairing_joiner_->expectedSenderEd25519Hex();
+        const std::string invite_hex = pairing_joiner_->pendingInviteHex();
+        std::string error;
+        if (acceptPairingInviteLocked(sender_hex, invite_hex, error)) {
+            std::string done_error;
+            (void)pairing_joiner_->inviteAdopted(out_frames, done_error);
+        } else {
+            std::string fail_error;
+            (void)pairing_joiner_->inviteFailed(error, out_frames, fail_error);
+        }
+    }
+
+    if (pairing_host_ != nullptr && pairing_host_->takeCompletionFlag()) {
+        ++pairings_completed_;
+    }
+    if (pairing_joiner_ != nullptr && pairing_joiner_->takeCompletionFlag()) {
+        ++pairings_completed_;
+    }
+    return true;
+}
+
+bool HouseholdController::startPairingHost(const std::string& session_token,
+                                           std::string& code_out, std::string& link_out,
+                                           std::uint64_t& expires_in_s_out,
+                                           std::string& error_out) {
+    std::lock_guard<std::mutex> guard(mu_);
+    code_out.clear();
+    link_out.clear();
+    expires_in_s_out = 0;
+    if (!validateSessionLocked(session_token, error_out)) {
+        return false;
+    }
+    if (!requireJoinedLocked(error_out)) {
+        return false;
+    }
+    if (active_epoch_ == 0) {
+        return setError(error_out, "this device has no active household key");
+    }
+    if (transport_ == nullptr) {
+        return setError(error_out, "no messaging transport is configured");
+    }
+    cancelPairingLocked(static_cast<std::uint8_t>(PairingAbortReason::Cancelled));
+
+    std::array<std::uint8_t, kPairingCodeBytes> code8{};
+    std::string display;
+    std::string link;
+    std::string error;
+    if (!generatePairingCode(code8, display, link, &error)) {
+        return setError(error_out, "failed to create a pairing code: " + error);
+    }
+    auto session = std::make_unique<PairingHostSession>();
+    if (!session->init(code8, identity_, steadyNowMs(), &error)) {
+        return setError(error_out, "failed to start pairing: " + error);
+    }
+    session->setIsRevokedFn([this](const std::array<std::uint8_t, 32>& pub) {
+        return trusted_peers_.contains(pub) && !trusted_peers_.isCurrentlyActive(pub);
+    });
+    pairing_host_ = std::move(session);
+    pairing_code_ = display;
+    {
+        std::lock_guard<std::mutex> inbox_guard(pairing_inbox_mu_);
+        pairing_topic_hex_ = pairing_host_->topicHex();
+        pairing_inbox_.clear();
+    }
+    subscribePairingLocked(pairing_topic_hex_);
+    code_out = display;
+    link_out = link;
+    expires_in_s_out = pairing_host_->expiresInS(steadyNowMs());
+    return true;
+}
+
+bool HouseholdController::joinPairingByCode(const std::string& session_token,
+                                            const std::string& code_input,
+                                            std::string& error_out) {
+    std::lock_guard<std::mutex> guard(mu_);
+    if (!validateSessionLocked(session_token, error_out)) {
+        return false;
+    }
+    if (joined_) {
+        return setError(error_out, "This device is already in a household.");
+    }
+    if (transport_ == nullptr) {
+        return setError(error_out, "no messaging transport is configured");
+    }
+    std::array<std::uint8_t, kPairingCodeBytes> code8{};
+    if (!parsePairingCode(code_input, code8, &error_out)) {
+        return false;
+    }
+    cancelPairingLocked(static_cast<std::uint8_t>(PairingAbortReason::Cancelled));
+
+    auto session = std::make_unique<PairingJoinerSession>();
+    std::vector<std::vector<std::uint8_t>> hello;
+    std::string error;
+    if (!session->init(code8, identity_, steadyNowMs(), hello, &error)) {
+        return setError(error_out, "failed to start pairing: " + error);
+    }
+    pairing_joiner_ = std::move(session);
+    {
+        std::lock_guard<std::mutex> inbox_guard(pairing_inbox_mu_);
+        pairing_topic_hex_ = pairing_joiner_->topicHex();
+        pairing_inbox_.clear();
+    }
+    subscribePairingLocked(pairing_topic_hex_);
+    publishPairingFramesLocked(hello);
+    return true;
+}
+
+bool HouseholdController::confirmPairingSas(const std::string& session_token, bool match,
+                                            std::string& error_out) {
+    std::lock_guard<std::mutex> guard(mu_);
+    if (!validateSessionLocked(session_token, error_out)) {
+        return false;
+    }
+    if (pairing_host_ == nullptr && pairing_joiner_ == nullptr) {
+        return setError(error_out, "no pairing session is active");
+    }
+    const std::uint64_t now = steadyNowMs();
+    std::vector<std::vector<std::uint8_t>> frames;
+    std::string error;
+    if (pairing_host_ != nullptr) {
+        if (!pairing_host_->confirmUser(match, now, frames, error)) {
+            return setError(error_out, error);
+        }
+    } else if (!pairing_joiner_->confirmUser(match, now, frames, error)) {
+        return setError(error_out, error);
+    }
+    (void)drivePairingLocked(now, frames);
+    publishPairingFramesLocked(frames);
+    return true;
+}
+
+bool HouseholdController::cancelPairing(const std::string& session_token,
+                                        std::string& error_out) {
+    std::lock_guard<std::mutex> guard(mu_);
+    if (!validateSessionLocked(session_token, error_out)) {
+        return false;
+    }
+    cancelPairingLocked(static_cast<std::uint8_t>(PairingAbortReason::Cancelled));
+    return true;
+}
+
+bool HouseholdController::pairingStatus(const std::string& session_token, PairingStatus& out,
+                                        std::string& error_out) {
+    std::lock_guard<std::mutex> guard(mu_);
+    out = PairingStatus{};
+    // A 1 s poll is background work: it must never refresh the idle timer.
+    if (!validateSessionLocked(session_token, error_out, false)) {
+        return false;
+    }
+    if (transport_ != nullptr) {
+        std::string poll_error;
+        (void)transport_->pollIncoming(&poll_error);
+    }
+    std::vector<std::vector<std::uint8_t>> frames;
+    const std::uint64_t now = steadyNowMs();
+    (void)drivePairingLocked(now, frames);
+    publishPairingFramesLocked(frames);
+
+    if (pairing_host_ != nullptr) {
+        out.role = "host";
+        out.state = pairingStateName(pairing_host_->state());
+        if (pairing_host_->sasShown()) {
+            out.sas = pairing_host_->sasText();
+        }
+        if (pairing_host_->state() == PairingState::WaitingForJoiner) {
+            out.code = pairing_code_;
+            out.expires_in_s = pairing_host_->expiresInS(now);
+        }
+        out.peer_device_id = pairing_host_->peerDeviceId();
+        out.message = pairing_host_->failureMessage();
+    } else if (pairing_joiner_ != nullptr) {
+        out.role = "joiner";
+        out.state = pairingStateName(pairing_joiner_->state());
+        if (pairing_joiner_->sasShown()) {
+            out.sas = pairing_joiner_->sasText();
+        }
+        out.message = pairing_joiner_->failureMessage();
+    }
     return true;
 }
 

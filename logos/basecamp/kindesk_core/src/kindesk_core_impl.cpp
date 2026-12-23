@@ -2560,6 +2560,106 @@ std::string KinDeskCoreImpl::acceptPairingInvite(const std::string& session_toke
     return "{\"ok\":true}";
 }
 
+std::string KinDeskCoreImpl::startPairingHost(const std::string& session_token) {
+    std::lock_guard<std::mutex> lock(host_->mu);
+    std::string error;
+    if (!ensureConfiguredLocked(error)) {
+        return failJson(error);
+    }
+    if (!authorizeLocked(session_token, error)) {
+        return failJson(host_->redactError(error));
+    }
+    std::string code;
+    std::string link;
+    std::uint64_t expires_in_s = 0;
+    if (!host_->controller->startPairingHost(session_token, code, link, expires_in_s, error)) {
+        return failJson(host_->redactError(error));
+    }
+    return std::string("{\"ok\":true,\"code\":\"") + jsonEscape(code) + "\",\"link\":\"" +
+           jsonEscape(link) + "\",\"expires_in_s\":" + std::to_string(expires_in_s) + "}";
+}
+
+std::string KinDeskCoreImpl::joinPairingByCode(const std::string& session_token,
+                                               const std::string& code) {
+    std::lock_guard<std::mutex> lock(host_->mu);
+    std::string error;
+    if (!ensureConfiguredLocked(error)) {
+        return failJson(error);
+    }
+    if (!authorizeLocked(session_token, error)) {
+        return failJson(host_->redactError(error));
+    }
+    if (!host_->controller->joinPairingByCode(session_token, code, error)) {
+        return failJson(host_->redactError(error));
+    }
+    return "{\"ok\":true}";
+}
+
+std::string KinDeskCoreImpl::pairingStatus(const std::string& session_token) {
+    std::lock_guard<std::mutex> lock(host_->mu);
+    std::string error;
+    if (!ensureConfiguredLocked(error)) {
+        return failJson(error);
+    }
+    if (!authorizeLocked(session_token, error)) {
+        return failJson(host_->redactError(error));
+    }
+    kindesk::PairingStatus status;
+    if (!host_->controller->pairingStatus(session_token, status, error)) {
+        return failJson(host_->redactError(error));
+    }
+    std::string document = "{\"ok\":true";
+    document += ",\"role\":\"" + jsonEscape(status.role) + "\"";
+    document += ",\"state\":\"" + jsonEscape(status.state) + "\"";
+    if (!status.sas.empty()) {
+        document += ",\"sas\":\"" + jsonEscape(status.sas) + "\"";
+    }
+    if (!status.code.empty()) {
+        document += ",\"code\":\"" + jsonEscape(status.code) + "\"";
+        document += ",\"expires_in_s\":" + std::to_string(status.expires_in_s);
+    }
+    if (!status.peer_device_id.empty()) {
+        document += ",\"peer_device_id\":\"" + jsonEscape(status.peer_device_id) + "\"";
+    }
+    if (!status.message.empty()) {
+        document += ",\"message\":\"" + jsonEscape(status.message) + "\"";
+    }
+    document += "}";
+    return document;
+}
+
+std::string KinDeskCoreImpl::confirmPairingSas(const std::string& session_token,
+                                               const std::string& match) {
+    std::lock_guard<std::mutex> lock(host_->mu);
+    std::string error;
+    if (!ensureConfiguredLocked(error)) {
+        return failJson(error);
+    }
+    if (!authorizeLocked(session_token, error)) {
+        return failJson(host_->redactError(error));
+    }
+    const bool matched = match == "true" || match == "1";
+    if (!host_->controller->confirmPairingSas(session_token, matched, error)) {
+        return failJson(host_->redactError(error));
+    }
+    return "{\"ok\":true}";
+}
+
+std::string KinDeskCoreImpl::cancelPairing(const std::string& session_token) {
+    std::lock_guard<std::mutex> lock(host_->mu);
+    std::string error;
+    if (!ensureConfiguredLocked(error)) {
+        return failJson(error);
+    }
+    if (!authorizeLocked(session_token, error)) {
+        return failJson(host_->redactError(error));
+    }
+    if (!host_->controller->cancelPairing(session_token, error)) {
+        return failJson(host_->redactError(error));
+    }
+    return "{\"ok\":true}";
+}
+
 std::string KinDeskCoreImpl::rotateEpoch(const std::string& session_token,
                                          const std::string& recovery_phrase,
                                          const std::string& revoked_ed25519_pub_hex) {

@@ -112,6 +112,15 @@ bool fromHex(std::string_view hex, std::vector<std::uint8_t>& out);
 std::array<std::uint8_t, 32> sha256(std::span<const std::uint8_t> data);
 std::string sha256Hex(std::span<const std::uint8_t> data);
 
+/// HKDF-SHA256 with an explicit salt and info string.
+///
+/// Domain-separates independent subkeys from one input keying material (the
+/// pairing rendezvous topic, session id and directional AEAD keys, for
+/// example). `out_len` must be non-zero and fit in `int`.
+bool hkdfSha256WithSalt(std::span<const std::uint8_t> ikm, std::string_view salt,
+                        std::string_view info, std::uint8_t* out, std::size_t out_len,
+                        std::string* error_out);
+
 /// Streaming SHA-256 for data that must never be buffered whole.
 class Sha256Hasher {
 public:

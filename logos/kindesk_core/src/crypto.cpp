@@ -112,50 +112,6 @@ const std::unordered_map<std::string, std::uint16_t>& wordIndex() {
     return index;
 }
 
-/// HKDF-SHA256 with an explicit salt. `out_len` must fit in `int`.
-bool hkdfSha256WithSalt(std::span<const std::uint8_t> ikm, std::string_view salt,
-                        std::string_view info, std::uint8_t* out, std::size_t out_len,
-                        std::string* error_out) {
-    if (out == nullptr || out_len == 0 || out_len > static_cast<std::size_t>(INT_MAX)) {
-        return fail(error_out, "invalid HKDF output length");
-    }
-    EVP_KDF* kdf = EVP_KDF_fetch(nullptr, "HKDF", nullptr);
-    if (kdf == nullptr) {
-        return fail(error_out, "EVP_KDF_fetch(HKDF) failed");
-    }
-    EVP_KDF_CTX* ctx = EVP_KDF_CTX_new(kdf);
-    EVP_KDF_free(kdf);
-    if (ctx == nullptr) {
-        return fail(error_out, "EVP_KDF_CTX_new failed");
-    }
-
-    char digest_name[] = "SHA256";
-    char info_buffer[128];
-    if (info.size() >= sizeof(info_buffer)) {
-        EVP_KDF_CTX_free(ctx);
-        return fail(error_out, "HKDF info string is too long");
-    }
-    std::memcpy(info_buffer, info.data(), info.size());
-
-    OSSL_PARAM params[5];
-    params[0] = OSSL_PARAM_construct_utf8_string(OSSL_KDF_PARAM_DIGEST, digest_name, 0);
-    params[1] = OSSL_PARAM_construct_octet_string(
-        OSSL_KDF_PARAM_KEY, const_cast<std::uint8_t*>(ikm.data()), ikm.size());
-    params[2] = OSSL_PARAM_construct_octet_string(
-        OSSL_KDF_PARAM_SALT, const_cast<char*>(salt.data()), salt.size());
-    params[3] = OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_INFO, info_buffer, info.size());
-    params[4] = OSSL_PARAM_construct_end();
-
-    const int rc = EVP_KDF_derive(ctx, out, out_len, params);
-    EVP_KDF_CTX_free(ctx);
-    OPENSSL_cleanse(info_buffer, sizeof(info_buffer));
-    if (rc != 1) {
-        OPENSSL_cleanse(out, out_len);
-        return fail(error_out, "EVP_KDF_derive(HKDF) failed");
-    }
-    return true;
-}
-
 /// HKDF-SHA256 with the fixed domain salt. `out_len` must fit in `int`.
 bool hkdfSha256(std::span<const std::uint8_t> ikm, std::string_view info, std::uint8_t* out,
                 std::size_t out_len, std::string* error_out) {
@@ -285,6 +241,51 @@ bool isKnownKind(std::uint8_t raw) {
 }
 
 }  // namespace
+
+// ------------------------------------------------------------ HKDF --------
+
+bool hkdfSha256WithSalt(std::span<const std::uint8_t> ikm, std::string_view salt,
+                        std::string_view info, std::uint8_t* out, std::size_t out_len,
+                        std::string* error_out) {
+    if (out == nullptr || out_len == 0 || out_len > static_cast<std::size_t>(INT_MAX)) {
+        return fail(error_out, "invalid HKDF output length");
+    }
+    EVP_KDF* kdf = EVP_KDF_fetch(nullptr, "HKDF", nullptr);
+    if (kdf == nullptr) {
+        return fail(error_out, "EVP_KDF_fetch(HKDF) failed");
+    }
+    EVP_KDF_CTX* ctx = EVP_KDF_CTX_new(kdf);
+    EVP_KDF_free(kdf);
+    if (ctx == nullptr) {
+        return fail(error_out, "EVP_KDF_CTX_new failed");
+    }
+
+    char digest_name[] = "SHA256";
+    char info_buffer[128];
+    if (info.size() >= sizeof(info_buffer)) {
+        EVP_KDF_CTX_free(ctx);
+        return fail(error_out, "HKDF info string is too long");
+    }
+    std::memcpy(info_buffer, info.data(), info.size());
+
+    OSSL_PARAM params[5];
+    params[0] = OSSL_PARAM_construct_utf8_string(OSSL_KDF_PARAM_DIGEST, digest_name, 0);
+    params[1] = OSSL_PARAM_construct_octet_string(
+        OSSL_KDF_PARAM_KEY, const_cast<std::uint8_t*>(ikm.data()), ikm.size());
+    params[2] = OSSL_PARAM_construct_octet_string(
+        OSSL_KDF_PARAM_SALT, const_cast<char*>(salt.data()), salt.size());
+    params[3] = OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_INFO, info_buffer, info.size());
+    params[4] = OSSL_PARAM_construct_end();
+
+    const int rc = EVP_KDF_derive(ctx, out, out_len, params);
+    EVP_KDF_CTX_free(ctx);
+    OPENSSL_cleanse(info_buffer, sizeof(info_buffer));
+    if (rc != 1) {
+        OPENSSL_cleanse(out, out_len);
+        return fail(error_out, "EVP_KDF_derive(HKDF) failed");
+    }
+    return true;
+}
 
 // ---------------------------------------------------------------- secrets --
 
