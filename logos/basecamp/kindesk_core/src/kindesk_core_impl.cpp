@@ -1212,6 +1212,7 @@ struct KinDeskCoreImpl::Host {
             loam_connected_flag && loam_connected_flag->load(std::memory_order_relaxed);
         bool delivery_connected = cached_delivery_connected.load(std::memory_order_relaxed);
         bool storage_running = false;
+        bool storage_answered = false;
 
         if (self->isContextReady()) {
             // loam_core is probed on its own backoff schedule so an absent
@@ -1288,9 +1289,19 @@ struct KinDeskCoreImpl::Host {
                 logos::CallError call_err;
                 const bool running =
                     self->modules().storage_module.isRunning(&call_err, 1500);
-                storage_running = call_err.ok() && running;
+                storage_answered = call_err.ok();
+                storage_running = storage_answered && running;
             } catch (...) {
+                storage_answered = false;
                 storage_running = false;
+            }
+            // A module busy with a transfer can miss one short probe. Marking
+            // Storage offline on that fails the rest of a multi-part restore, so
+            // only a clear "not running" or three misses in a row count.
+            if (storage_answered) {
+                storage_probe_misses = 0;
+            } else if (++storage_probe_misses < 3) {
+                storage_running = cached_storage_available.load(std::memory_order_relaxed);
             }
         }
 
@@ -1353,6 +1364,7 @@ struct KinDeskCoreImpl::Host {
     std::mutex probe_mu_;
     std::atomic<bool> cached_delivery_available{false};
     std::atomic<bool> cached_storage_available{false};
+    int storage_probe_misses = 0;  ///< consecutive unanswered probes; `probe_mu_`
     std::atomic<std::uint64_t> last_probe_ms{0};
 
     // Active transport bearer (loam_core preferred). `loam_probe_backoff`,
