@@ -510,6 +510,44 @@ void test_controller_auto_sync_gating() {
     kindesk::wipeString(session_token);
 }
 
+// A joined, unlocked device whose engine process is not running reports
+// `EngineStopped`, not `Error`, and still polls the transport so frames that
+// arrive meanwhile reach the pending-apply queue.
+void test_controller_engine_stopped_outcome() {
+    TempDir scratch("/tmp/kd-a2-stopped-XXXXXX");
+    REQUIRE(!scratch.path().empty());
+
+    kindesk::HouseholdControllerConfig config;
+    config.state_dir = scratch.path() + "/state";
+    config.storage_dir = scratch.path() + "/storage";
+    config.transport_dir = scratch.path() + "/transport";
+    config.kdf_iterations = kindesk::kMinPassphraseKdfIterations;
+
+    CountingTransport transport;
+    kindesk::LocalDirStorageAdapter storage(config.storage_dir);
+    const kindesk::EngineSupervisor stopped_supervisor;  // never started
+    REQUIRE(!stopped_supervisor.isRunning());
+    kindesk::HouseholdController controller(config, &stopped_supervisor, &storage, &transport);
+
+    std::string session_token;
+    std::string recovery_phrase;
+    std::string recovery_wrap_cid;
+    std::string error;
+    REQUIRE(controller.initializeHousehold(kSyntheticPassphrase, session_token, recovery_phrase,
+                                           recovery_wrap_cid, error));
+
+    kindesk::SyncStats stats;
+    bool online = false;
+    const int polls_before = transport.poll_calls.load();
+    CHECK(controller.autoSyncTick(stats, online, error) ==
+          kindesk::AutoSyncOutcome::EngineStopped);
+    CHECK(error.empty());
+    CHECK(transport.poll_calls.load() > polls_before);
+
+    kindesk::wipeString(recovery_phrase);
+    kindesk::wipeString(session_token);
+}
+
 // ------------------------------------------- 6. bridge incoming notifier ----
 
 void test_bridge_incoming_notifier() {
@@ -561,6 +599,7 @@ const TestCase kTests[] = {
     {"test_auto_sync_worker_hook_exceptions",
      &test_auto_sync_worker_hook_exceptions},
     {"test_controller_auto_sync_gating", &test_controller_auto_sync_gating},
+    {"test_controller_engine_stopped_outcome", &test_controller_engine_stopped_outcome},
     {"test_bridge_incoming_notifier", &test_bridge_incoming_notifier},
 };
 

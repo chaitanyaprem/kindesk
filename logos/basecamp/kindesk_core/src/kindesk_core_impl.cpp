@@ -79,6 +79,8 @@ const char* autoSyncOutcomeName(kindesk::AutoSyncOutcome outcome) {
         return "not_joined";
     case kindesk::AutoSyncOutcome::Unavailable:
         return "unavailable";
+    case kindesk::AutoSyncOutcome::EngineStopped:
+        return "engine_stopped";
     case kindesk::AutoSyncOutcome::Error:
         return "error";
     }
@@ -1167,7 +1169,8 @@ struct KinDeskCoreImpl::Host {
     }
 
     /// Fills the host-owned `active_bearer` / `loam_bearers` / `loam_rx_dropped`
-    /// fields on a bridge status document.
+    /// fields on a bridge status document, and reports `effective_mode` "loam"
+    /// while loam is the active bearer.
     void fillDeliveryStatus(kindesk::DeliveryBridgeStatus& status) {
         std::vector<std::string> bearers;
         {
@@ -1176,6 +1179,9 @@ struct KinDeskCoreImpl::Host {
         }
         const kindesk::ActiveBearer bearer = active_bearer.load(std::memory_order_acquire);
         if (bearer == kindesk::ActiveBearer::Loam) {
+            // The Delivery bridge only knows its own mode; while loam carries
+            // the traffic, the effective transport is loam.
+            status.effective_mode = "loam";
             status.active_bearer = "loam_core";
             status.loam_bearers = std::move(bearers);
             status.loam_rx_dropped =

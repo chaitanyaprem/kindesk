@@ -2957,6 +2957,12 @@ AutoSyncOutcome HouseholdController::autoSyncTick(SyncStats& stats_out,
 
     SyncStats stats;
     if (!sync_engine_->pullAndBroadcastLocalChanges(stats, error_out)) {
+        // A stopped engine is a normal state (the user has not started it yet,
+        // or stopped it), not a sync failure: report it as such.
+        if (supervisor_ != nullptr && !supervisor_->isRunning()) {
+            error_out.clear();
+            return AutoSyncOutcome::EngineStopped;
+        }
         return AutoSyncOutcome::Error;
     }
     error_out.clear();

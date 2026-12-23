@@ -294,7 +294,7 @@ ActiveBearer chooseActiveBearer(bool loam_present, bool loam_connected,
 
 /// PHI-free operational counters for the Delivery bridge.
 struct DeliveryBridgeStatus {
-    std::string effective_mode;  // "delivery", "shared_dir_fallback", or "offline"
+    std::string effective_mode;  // "delivery", "shared_dir_fallback", or "offline"; the host reports "loam"
     bool delivery_available = false;
     std::size_t queued_inbound = 0;
     std::uint64_t rx_frames = 0;
