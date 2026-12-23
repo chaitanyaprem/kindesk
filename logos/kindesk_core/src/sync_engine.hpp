@@ -61,6 +61,14 @@ constexpr std::size_t kMaxOffloadChunks = 512;
 /// event that every peer — itself included — rejects with HTTP 413.
 constexpr std::size_t kMaxEventPlaintextBytes = 7u * 1024u * 1024u;
 
+/// Caps on the bounded in-memory pending-apply queue. A frame whose apply
+/// stage failed transiently is held here — never on disk — and retried through
+/// the normal handler. On overflow the oldest entry is wiped and dropped.
+constexpr std::size_t kMaxPendingApplyFrames = 1024;
+constexpr std::size_t kMaxPendingApplyBytes = 16u * 1024u * 1024u;
+/// Minimum steady-clock spacing between two pending-apply retry passes.
+constexpr std::uint64_t kPendingApplyRetryIntervalMs = 5000;
+
 // ------------------------------------------------------------- transport ----
 
 /// The Logos Delivery surface, narrowed to exactly what the sync engine needs.
@@ -283,12 +291,63 @@ public:
     /// A frame that fails verification, decryption or apply is counted in
     /// `stats_out->rejected` and reported through `false`; it never aborts a
     /// batch, so one hostile or corrupt frame cannot stall a whole catch-up.
+    ///
+    /// When `transient_out` is non-null it is set `true` only for a failure at
+    /// the **apply stage** — after the frame fully verified and opened — such
+    /// as the engine being unreachable, an invalid apply response, a missing
+    /// per-event outcome, or an engine `"rejected"` outcome. Those may be
+    /// retried. Every other failure (bad frame, untrusted or revoked sender,
+    /// decrypt failure, indexing failure) is permanent and leaves it `false`.
     bool handleIncomingWireFrame(std::span<const std::uint8_t> wire, SyncStats* stats_out,
-                                 std::string& error_out);
+                                 std::string& error_out, bool* transient_out = nullptr);
 
     /// Handles one inbound `KDR1` reconciliation frame.
     bool handleIncomingRbsrFrame(std::span<const std::uint8_t> wire, SyncStats* stats_out,
                                  std::string& error_out);
+
+    /// Retries frames whose apply stage failed transiently (the local engine
+    /// was stopped or rejected the event) while the peer's re-sends were being
+    /// dropped by the receive-side dedup caches.
+    ///
+    /// A no-op when the queue is empty, and otherwise at most once every
+    /// `kPendingApplyRetryIntervalMs` on the steady clock; a fresh enqueue makes
+    /// the next pass eligible immediately. Walks the queue oldest first through
+    /// `handleIncomingWireFrame`, so trust and `hasEventId` are re-checked. A
+    /// success or a permanent failure removes (and wipes) the entry; a transient
+    /// failure keeps it and stops the pass. Returns how many entries applied.
+    std::size_t retryPendingApplies(SyncStats& stats_out, std::string& error_out);
+
+    /// Number of frames currently held for a retry. PHI-free.
+    std::size_t pendingApplyCount() const { return pending_apply_.size(); }
+    /// Number of frames dropped because the queue caps were exceeded. PHI-free.
+    std::size_t pendingApplyDropped() const { return pending_apply_dropped_; }
+
+    /// Moves every held frame out, oldest first, leaving the queue empty. The
+    /// controller keeps them across a lock, which destroys this engine: the
+    /// peer's re-sends would still be dropped by the dedup caches.
+    std::vector<std::vector<std::uint8_t>> takePendingApplyFrames();
+    /// Re-queues frames from `takePendingApplyFrames()` (sealed wire bytes, so
+    /// every one is re-verified on retry). Frames that no longer parse are
+    /// dropped.
+    void restorePendingApplyFrames(std::vector<std::vector<std::uint8_t>> frames);
+
+    /// Test-only seam: route the apply stage through `hook` instead of
+    /// `EngineSupervisor::applySyncEventsJson`. Leaves production untouched
+    /// when unset.
+    void setApplyHookForTesting(
+        std::function<bool(const std::string&, std::string&, std::string&)> hook) {
+        apply_hook_ = std::move(hook);
+    }
+    /// Test-only seam: replace the steady clock used by the retry pacing.
+    void setSteadyClockForTesting(std::function<std::uint64_t()> fn) {
+        steady_now_ms_fn_ = std::move(fn);
+    }
+    /// Test-only seam: shrink the queue caps so overflow is exercised without
+    /// minting a thousand frames.
+    void setPendingApplyCapsForTesting(std::size_t max_frames, std::size_t max_bytes) {
+        pending_apply_max_frames_ = max_frames;
+        pending_apply_max_bytes_ = max_bytes;
+    }
 
     /// Publishes a single root `KDR1` range request for `[-inf, +inf)`.
     ///
@@ -405,6 +464,25 @@ private:
     bool chargeRbsrReplyBudget(const std::array<std::uint8_t, 32>& signer);
     /// Records `digest` in the bounded replay cache; false when already seen.
     bool rememberRbsrFrame(const std::array<std::uint8_t, 32>& digest);
+    /// Holds one verified frame whose apply stage failed transiently, keyed by
+    /// event id so the same event is only ever held once.
+    struct PendingApply {
+        std::string event_id;
+        std::vector<std::uint8_t> wire;
+    };
+    /// Adds (or refreshes) one pending retry, dropping the oldest entries when
+    /// the frame or byte cap would be exceeded. Never logs frame contents.
+    void enqueuePendingApply(const std::string& event_id, std::span<const std::uint8_t> wire);
+    /// Wipes and removes the oldest queued frame (no dropped counter change).
+    void removeOldestPendingApply();
+    /// Overflow variant of `removeOldestPendingApply()` that also counts the
+    /// drop in `pending_apply_dropped_`.
+    void dropOldestPendingApply();
+    /// Steady-clock milliseconds, from the injected test clock when set.
+    std::uint64_t currentSteadyMs() const;
+    /// The apply stage: the injected test hook when set, else the supervisor.
+    bool applyEventJson(const std::string& body, std::string& response_out,
+                        std::string& error_out);
 
     const EngineSupervisor* supervisor_;
     const DeviceIdentity& identity_;
@@ -455,6 +533,25 @@ private:
     BackupPointerCallback backup_pointer_callback_;
     /// PHI-free count of rejected `KDB1` frames (decode, trust or callback).
     std::uint64_t kdb1_rejected_ = 0;
+
+    /// Bounded in-memory pending-apply queue, oldest first. Holds only sealed
+    /// wire bytes, keyed by event id; every byte is wiped as it leaves. Lives
+    /// and dies with the engine, so a lock (which destroys the engine) also
+    /// clears it — the peer's later catch-up repairs the gap by then.
+    std::deque<PendingApply> pending_apply_;
+    std::set<std::string> pending_apply_ids_;
+    std::size_t pending_apply_bytes_ = 0;
+    std::size_t pending_apply_dropped_ = 0;
+    /// Effective caps; production defaults, shrinkable in tests.
+    std::size_t pending_apply_max_frames_ = kMaxPendingApplyFrames;
+    std::size_t pending_apply_max_bytes_ = kMaxPendingApplyBytes;
+    /// Steady-clock pacing: the last retry pass and whether a fresh enqueue
+    /// has made the next pass immediately eligible.
+    std::uint64_t last_pending_apply_ms_ = 0;
+    bool pending_apply_ready_ = true;
+    /// Test-only overrides; empty in production.
+    std::function<bool(const std::string&, std::string&, std::string&)> apply_hook_;
+    std::function<std::uint64_t()> steady_now_ms_fn_;
 };
 
 }  // namespace kindesk

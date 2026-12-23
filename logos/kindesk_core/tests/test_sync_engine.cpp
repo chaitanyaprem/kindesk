@@ -34,6 +34,7 @@
 #include "crypto.hpp"
 #include "device_identity.hpp"
 #include "engine_supervisor.hpp"
+#include "household_controller.hpp"
 #include "secret_wipe.hpp"
 #include "storage_adapter.hpp"
 #include "sync_engine.hpp"
@@ -2166,6 +2167,499 @@ void test_auto_sync_workers_converge_without_manual_sync_e2e() {
     worker_b.stop();
 }
 
+// --------------- A2c: bounded pending-apply retry queue (no redelivery) -----
+
+/// Two synthetic devices wired over the in-memory bus, with no real engine: a
+/// test-only apply hook stands in for `EngineSupervisor::applySyncEventsJson`.
+struct PendingApplyPair {
+    std::string topic = syntheticTopicIdHex();
+    InMemoryMessagingBus bus;
+    SyntheticDevice device_a;
+    SyntheticDevice device_b;
+    std::unique_ptr<LocalDirStorageAdapter> storage;
+    std::unique_ptr<MessagingTransport> transport_a;
+    std::unique_ptr<MessagingTransport> transport_b;
+    std::unique_ptr<SyncEngine> engine_a;
+    std::unique_ptr<SyncEngine> engine_b;
+
+    bool init(const std::string& root, std::string& error) {
+        if (!DeviceIdentity::generate(device_a.identity, &error) ||
+            !DeviceIdentity::generate(device_b.identity, &error)) {
+            return false;
+        }
+        if (!device_a.trusted_peers.add(device_b.identity.publicPeer(), &error) ||
+            !device_b.trusted_peers.add(device_a.identity.publicPeer(), &error)) {
+            return false;
+        }
+        EpochKey epoch_one;
+        if (!makeEpochKey(1, epoch_one)) {
+            error = "could not mint a synthetic epoch key";
+            return false;
+        }
+        if (!device_a.keyring.addEpochKey(cloneEpochKey(epoch_one)) ||
+            !device_b.keyring.addEpochKey(cloneEpochKey(epoch_one))) {
+            error = "could not add the synthetic epoch key";
+            return false;
+        }
+        if (!device_a.store.open(root + "/store-a", &error) ||
+            !device_b.store.open(root + "/store-b", &error)) {
+            return false;
+        }
+        storage = std::make_unique<LocalDirStorageAdapter>(root + "/storage");
+        transport_a = bus.attachPeer("device-a");
+        transport_b = bus.attachPeer("device-b");
+        if (transport_a == nullptr || transport_b == nullptr) {
+            error = "could not attach the synthetic peers";
+            return false;
+        }
+        engine_a = std::make_unique<SyncEngine>(nullptr, device_a.identity, device_a.trusted_peers,
+                                                device_a.keyring, 1, topic, device_a.store,
+                                                *storage, *transport_a);
+        engine_b = std::make_unique<SyncEngine>(nullptr, device_b.identity, device_b.trusted_peers,
+                                                device_b.keyring, 1, topic, device_b.store,
+                                                *storage, *transport_b);
+        return true;
+    }
+};
+
+/// The exact `POST /sync/apply` answer shape the engine returns.
+std::string applyOutcomeResponse(const std::string& event_id, const std::string& outcome) {
+    return "{\"outcomes\":{\"" + event_id + "\":\"" + outcome + "\"}}";
+}
+
+/// Seals one synthetic event, indexes it on the sender, and publishes it so the
+/// peer's subscription callback handles it.
+bool sealAndPublishForPending(SyncEngine& engine, SyntheticDevice& device,
+                              MessagingTransport& transport, const std::string& topic,
+                              const std::string& event_id, const std::string& hlc,
+                              std::vector<std::uint8_t>* wire_out, std::string& error) {
+    const std::string json = buildEventJson(event_id, hlc, 1024u, {});
+    if (json.empty()) {
+        error = "synthetic event build failed";
+        return false;
+    }
+    SignedSealedEvent signed_ev;
+    bool offloaded = false;
+    std::vector<std::uint8_t> wire;
+    if (!engine.sealAndSignEventJson(event_id, hlc, json, signed_ev, wire, &offloaded, error)) {
+        return false;
+    }
+    if (!device.store.put(signed_ev, &error)) {
+        return false;
+    }
+    if (wire_out != nullptr) {
+        *wire_out = wire;
+    }
+    return transport.publish(topic, wire, error);
+}
+
+void test_pending_apply_retries_transient_failure_without_redelivery() {
+    TempDir scratch("/tmp/kd-a2c-pending-retry-XXXXXX");
+    REQUIRE(!scratch.path().empty());
+    PendingApplyPair pair;
+    std::string error;
+    REQUIRE(pair.init(scratch.path(), error));
+
+    const std::string event_id = "pend-evt-0001";
+    bool engine_up = false;
+    pair.engine_b->setApplyHookForTesting(
+        [&engine_up, &event_id](const std::string&, std::string& response, std::string& err) {
+            if (!engine_up) {
+                err = "engine is not running";
+                return false;
+            }
+            response = applyOutcomeResponse(event_id, "applied");
+            return true;
+        });
+
+    // The peer delivers the frame exactly once; the local engine is stopped, so
+    // the apply stage fails after the frame fully verified.
+    std::vector<std::uint8_t> wire;
+    REQUIRE(sealAndPublishForPending(*pair.engine_a, pair.device_a, *pair.transport_a, pair.topic,
+                                     event_id, hlcFor("device-a", event_id), &wire, error));
+    CHECK(!pair.device_b.store.hasEventId(event_id));
+    CHECK(pair.engine_b->pendingApplyCount() == 1);
+
+    std::uint64_t now = 500'000;
+    pair.engine_b->setSteadyClockForTesting([&now]() { return now; });
+
+    // Still down: the retry keeps the frame and stops the pass.
+    SyncStats down_stats;
+    std::string down_error;
+    CHECK(pair.engine_b->retryPendingApplies(down_stats, down_error) == 0);
+    CHECK(pair.engine_b->pendingApplyCount() == 1);
+    CHECK(!down_error.empty());
+
+    // A second immediate retry is paced out and touches nothing.
+    SyncStats paced_stats;
+    std::string paced_error;
+    CHECK(pair.engine_b->retryPendingApplies(paced_stats, paced_error) == 0);
+    CHECK(pair.engine_b->pendingApplyCount() == 1);
+
+    // The engine comes back. No peer re-sends anything; the held frame applies.
+    engine_up = true;
+    now += 6000;
+    SyncStats retry_stats;
+    std::string retry_error;
+    CHECK(pair.engine_b->retryPendingApplies(retry_stats, retry_error) == 1);
+    CHECK(pair.device_b.store.hasEventId(event_id));
+    CHECK(pair.engine_b->pendingApplyCount() == 0);
+    CHECK(pair.engine_b->pendingApplyDropped() == 0);
+}
+
+/// The controller hands the queue from the engine it destroys on lock to the
+/// engine it builds on unlock; the frames must survive that round trip.
+void test_pending_apply_frames_survive_take_and_restore() {
+    TempDir scratch("/tmp/kd-a2c-pending-handoff-XXXXXX");
+    REQUIRE(!scratch.path().empty());
+    PendingApplyPair pair;
+    std::string error;
+    REQUIRE(pair.init(scratch.path(), error));
+
+    const std::string event_id = "pend-evt-handoff";
+    bool engine_up = false;
+    pair.engine_b->setApplyHookForTesting(
+        [&engine_up, &event_id](const std::string&, std::string& response, std::string& err) {
+            if (!engine_up) {
+                err = "engine is not running";
+                return false;
+            }
+            response = applyOutcomeResponse(event_id, "applied");
+            return true;
+        });
+    std::vector<std::uint8_t> wire;
+    REQUIRE(sealAndPublishForPending(*pair.engine_a, pair.device_a, *pair.transport_a, pair.topic,
+                                     event_id, hlcFor("device-a", event_id), &wire, error));
+    REQUIRE(pair.engine_b->pendingApplyCount() == 1);
+
+    std::vector<std::vector<std::uint8_t>> held = pair.engine_b->takePendingApplyFrames();
+    CHECK(held.size() == 1);
+    CHECK(pair.engine_b->pendingApplyCount() == 0);
+    pair.engine_b->restorePendingApplyFrames(std::move(held));
+    CHECK(pair.engine_b->pendingApplyCount() == 1);
+
+    engine_up = true;
+    SyncStats stats;
+    std::string retry_error;
+    CHECK(pair.engine_b->retryPendingApplies(stats, retry_error) == 1);
+    CHECK(pair.device_b.store.hasEventId(event_id));
+}
+
+void test_pending_apply_rejected_outcome_is_transient() {
+    TempDir scratch("/tmp/kd-a2c-pending-rejected-XXXXXX");
+    REQUIRE(!scratch.path().empty());
+    PendingApplyPair pair;
+    std::string error;
+    REQUIRE(pair.init(scratch.path(), error));
+
+    const std::string event_id = "pend-evt-rejected";
+    bool rejecting = true;
+    pair.engine_b->setApplyHookForTesting(
+        [&rejecting, &event_id](const std::string&, std::string& response, std::string& err) {
+            (void)err;
+            response = applyOutcomeResponse(event_id, rejecting ? "rejected" : "applied");
+            return true;
+        });
+
+    REQUIRE(sealAndPublishForPending(*pair.engine_a, pair.device_a, *pair.transport_a, pair.topic,
+                                     event_id, hlcFor("device-a", event_id), nullptr, error));
+    CHECK(pair.engine_b->pendingApplyCount() == 1);
+    CHECK(!pair.device_b.store.hasEventId(event_id));
+
+    std::uint64_t now = 800'000;
+    pair.engine_b->setSteadyClockForTesting([&now]() { return now; });
+    rejecting = false;
+    now += 6000;
+    SyncStats stats;
+    std::string retry_error;
+    CHECK(pair.engine_b->retryPendingApplies(stats, retry_error) == 1);
+    CHECK(pair.device_b.store.hasEventId(event_id));
+    CHECK(pair.engine_b->pendingApplyCount() == 0);
+}
+
+void test_pending_apply_permanent_failures_are_never_queued() {
+    TempDir scratch("/tmp/kd-a2c-pending-permanent-XXXXXX");
+    REQUIRE(!scratch.path().empty());
+    PendingApplyPair pair;
+    std::string error;
+    REQUIRE(pair.init(scratch.path(), error));
+
+    // A tampered frame never verifies, so it is permanent and not queued.
+    {
+        const std::string event_id = "pend-evt-tamper";
+        const std::string hlc = hlcFor("device-a", event_id);
+        const std::string json = buildEventJson(event_id, hlc, 1024u, {});
+        REQUIRE(!json.empty());
+        SignedSealedEvent signed_ev;
+        bool offloaded = false;
+        std::vector<std::uint8_t> wire;
+        REQUIRE(pair.engine_a->sealAndSignEventJson(event_id, hlc, json, signed_ev, wire,
+                                                    &offloaded, error));
+        std::vector<std::uint8_t> tampered = wire;
+        tampered.back() ^= 0x01;
+        REQUIRE(pair.transport_a->publish(pair.topic, tampered, error));
+        CHECK(pair.engine_b->pendingApplyCount() == 0);
+    }
+
+    // An untrusted sender's genuine frame is refused before apply too.
+    {
+        SyntheticDevice stranger;
+        REQUIRE(DeviceIdentity::generate(stranger.identity, &error));
+        EpochKey stranger_key;
+        REQUIRE(makeEpochKey(1, stranger_key));
+        kindesk::SubKey subkey;
+        REQUIRE(kindesk::deriveSyncSubKey(stranger_key, subkey, &error));
+        const std::string event_id = "pend-evt-stranger";
+        const std::string hlc = hlcFor("device-x", event_id);
+        const std::string json = buildEventJson(event_id, hlc, 1024u, {});
+        REQUIRE(!json.empty());
+        std::vector<std::uint8_t> sealed;
+        REQUIRE(kindesk::sealEnvelope(subkey, kindesk::EnvelopeKind::SyncEvent, bytesOf(json),
+                                      4096u,
+                                      "kindesk:sync:event:" + pair.topic + ":" + event_id +
+                                          ":" + hlc,
+                                      sealed, &error));
+        std::vector<std::uint8_t> wire;
+        REQUIRE(kindesk::encodeSignedEvent(stranger.identity, pair.topic, event_id, hlc, sealed,
+                                           wire, &error));
+        REQUIRE(pair.transport_a->publish(pair.topic, wire, error));
+        CHECK(pair.engine_b->pendingApplyCount() == 0);
+    }
+}
+
+void test_pending_apply_same_event_is_queued_once() {
+    TempDir scratch("/tmp/kd-a2c-pending-dup-XXXXXX");
+    REQUIRE(!scratch.path().empty());
+    PendingApplyPair pair;
+    std::string error;
+    REQUIRE(pair.init(scratch.path(), error));
+
+    const std::string event_id = "pend-evt-duplicate";
+    pair.engine_b->setApplyHookForTesting(
+        [](const std::string&, std::string&, std::string& err) {
+            err = "engine is not running";
+            return false;
+        });
+
+    std::vector<std::uint8_t> wire;
+    REQUIRE(sealAndPublishForPending(*pair.engine_a, pair.device_a, *pair.transport_a, pair.topic,
+                                     event_id, hlcFor("device-a", event_id), &wire, error));
+    CHECK(pair.engine_b->pendingApplyCount() == 1);
+    // The byte-identical re-send is held once, not twice.
+    REQUIRE(pair.transport_a->publish(pair.topic, wire, error));
+    CHECK(pair.engine_b->pendingApplyCount() == 1);
+}
+
+void test_pending_apply_overflow_drops_oldest() {
+    TempDir scratch("/tmp/kd-a2c-pending-overflow-XXXXXX");
+    REQUIRE(!scratch.path().empty());
+    PendingApplyPair pair;
+    std::string error;
+    REQUIRE(pair.init(scratch.path(), error));
+
+    // The production caps are the spec's, and the test shrinks them only to
+    // avoid minting a thousand frames.
+    CHECK(kindesk::kMaxPendingApplyFrames == 1024);
+    CHECK(kindesk::kMaxPendingApplyBytes == 16u * 1024u * 1024u);
+    pair.engine_b->setPendingApplyCapsForTesting(3, 16u * 1024u * 1024u);
+    pair.engine_b->setApplyHookForTesting(
+        [](const std::string&, std::string&, std::string& err) {
+            err = "engine is not running";
+            return false;
+        });
+
+    for (int i = 0; i < 4; ++i) {
+        const std::string event_id = "pend-overflow-" + std::to_string(i);
+        REQUIRE(sealAndPublishForPending(*pair.engine_a, pair.device_a, *pair.transport_a,
+                                         pair.topic, event_id, hlcFor("device-a", event_id),
+                                         nullptr, error));
+    }
+    CHECK(pair.engine_b->pendingApplyCount() == 3);
+    CHECK(pair.engine_b->pendingApplyDropped() == 1);
+}
+
+void test_pending_apply_transient_during_retry_stops_pass() {
+    TempDir scratch("/tmp/kd-a2c-pending-stop-XXXXXX");
+    REQUIRE(!scratch.path().empty());
+    PendingApplyPair pair;
+    std::string error;
+    REQUIRE(pair.init(scratch.path(), error));
+
+    const std::string first_id = "pend-stop-evt-1";
+    const std::string second_id = "pend-stop-evt-2";
+    pair.engine_b->setApplyHookForTesting(
+        [](const std::string&, std::string&, std::string& err) {
+            err = "engine is not running";
+            return false;
+        });
+    REQUIRE(sealAndPublishForPending(*pair.engine_a, pair.device_a, *pair.transport_a, pair.topic,
+                                     first_id, hlcFor("device-a", first_id), nullptr, error));
+    REQUIRE(sealAndPublishForPending(*pair.engine_a, pair.device_a, *pair.transport_a, pair.topic,
+                                     second_id, hlcFor("device-a", second_id), nullptr, error));
+    CHECK(pair.engine_b->pendingApplyCount() == 2);
+
+    // The oldest still fails transiently; the second would apply. The pass must
+    // stop at the first frame and leave both in the queue.
+    pair.engine_b->setApplyHookForTesting(
+        [&first_id, &second_id](const std::string& body, std::string& response,
+                                std::string& err) {
+            if (body.find(first_id) != std::string::npos) {
+                err = "engine is not running";
+                return false;
+            }
+            response = applyOutcomeResponse(second_id, "applied");
+            return true;
+        });
+    std::uint64_t now = 900'000;
+    pair.engine_b->setSteadyClockForTesting([&now]() { return now; });
+    SyncStats stats;
+    std::string retry_error;
+    CHECK(pair.engine_b->retryPendingApplies(stats, retry_error) == 0);
+    CHECK(pair.engine_b->pendingApplyCount() == 2);
+    CHECK(!pair.device_b.store.hasEventId(first_id));
+    CHECK(!pair.device_b.store.hasEventId(second_id));
+
+    // Once the engine is fully up both apply.
+    pair.engine_b->setApplyHookForTesting(
+        [&first_id, &second_id](const std::string& body, std::string& response,
+                                std::string& err) {
+            (void)err;
+            const std::string& id = body.find(first_id) != std::string::npos ? first_id : second_id;
+            response = applyOutcomeResponse(id, "applied");
+            return true;
+        });
+    now += 6000;
+    SyncStats done_stats;
+    std::string done_error;
+    CHECK(pair.engine_b->retryPendingApplies(done_stats, done_error) == 2);
+    CHECK(pair.device_b.store.hasEventId(first_id));
+    CHECK(pair.device_b.store.hasEventId(second_id));
+    CHECK(pair.engine_b->pendingApplyCount() == 0);
+}
+
+void test_pending_apply_revoked_sender_is_dropped_on_retry() {
+    TempDir scratch("/tmp/kd-a2c-pending-revoked-XXXXXX");
+    REQUIRE(!scratch.path().empty());
+    PendingApplyPair pair;
+    std::string error;
+    REQUIRE(pair.init(scratch.path(), error));
+
+    const std::string event_id = "pend-evt-revoked";
+    pair.engine_b->setApplyHookForTesting(
+        [](const std::string&, std::string&, std::string& err) {
+            err = "engine is not running";
+            return false;
+        });
+    REQUIRE(sealAndPublishForPending(*pair.engine_a, pair.device_a, *pair.transport_a, pair.topic,
+                                     event_id, hlcFor("device-a", event_id), nullptr, error));
+    CHECK(pair.engine_b->pendingApplyCount() == 1);
+
+    // The sender is revoked before the retry. Re-running the full handler must
+    // refuse it and drop the entry permanently.
+    const std::array<std::uint8_t, 32> a_pub = pair.device_a.identity.ed25519PublicKey();
+    REQUIRE(pair.device_b.trusted_peers.revokePeer(a_pub, 1));
+    CHECK(!pair.device_b.trusted_peers.isTrustedForEpoch(a_pub, 1));
+
+    std::uint64_t now = 1'100'000;
+    pair.engine_b->setSteadyClockForTesting([&now]() { return now; });
+    SyncStats stats;
+    std::string retry_error;
+    CHECK(pair.engine_b->retryPendingApplies(stats, retry_error) == 0);
+    CHECK(pair.engine_b->pendingApplyCount() == 0);
+    CHECK(!pair.device_b.store.hasEventId(event_id));
+    CHECK(pair.engine_b->pendingApplyDropped() == 0);
+}
+
+void test_pending_apply_controller_status_and_autosync_tick() {
+    TempDir scratch("/tmp/kd-a2c-pending-controller-XXXXXX");
+    REQUIRE(!scratch.path().empty());
+
+    InMemoryMessagingBus bus;
+    std::unique_ptr<MessagingTransport> transport_a = bus.attachPeer("peer-a");
+    std::unique_ptr<MessagingTransport> transport_b = bus.attachPeer("peer-b");
+    REQUIRE(transport_a != nullptr && transport_b != nullptr);
+    LocalDirStorageAdapter storage(scratch.path() + "/storage");
+    const auto make_config = [&](const std::string& name) {
+        kindesk::HouseholdControllerConfig config;
+        config.state_dir = scratch.path() + "/state-" + name;
+        config.kdf_iterations = kindesk::kMinPassphraseKdfIterations;
+        config.session_idle_timeout_ms = 3'600'000;
+        return config;
+    };
+    kindesk::HouseholdController controller_a(make_config("a"), nullptr, &storage,
+                                              transport_a.get());
+    kindesk::HouseholdController controller_b(make_config("b"), nullptr, &storage,
+                                              transport_b.get());
+
+    std::string token_a;
+    std::string recovery_phrase;
+    std::string wrap_a;
+    std::string error;
+    REQUIRE(controller_a.initializeHousehold(kSyntheticPassphrase, token_a, recovery_phrase, wrap_a,
+                                             error));
+    std::string token_b;
+    REQUIRE(controller_b.prepareJoinerIdentity(kSyntheticPassphrase, token_b, error));
+    std::string b_id;
+    std::string b_ed;
+    std::string b_x;
+    REQUIRE(controller_b.getDevicePublicIdentity(token_b, b_id, b_ed, b_x, error));
+    REQUIRE(controller_a.addTrustedPeer(token_a, b_ed, b_x, error));
+    std::string invite_b;
+    std::string sender_ed;
+    REQUIRE(controller_a.createPairingInvite(token_a, b_x, invite_b, sender_ed, error));
+    REQUIRE(controller_b.acceptPairingInvite(token_b, sender_ed, invite_b, error));
+
+    SyncEngine* engine_a = controller_a.syncEngineForTesting();
+    SyncEngine* engine_b = controller_b.syncEngineForTesting();
+    REQUIRE(engine_a != nullptr);
+    REQUIRE(engine_b != nullptr);
+
+    const std::string event_id = "a2c-controller-evt-1";
+    const std::string hlc = hlcFor("device-a", event_id);
+    bool engine_up = false;
+    engine_b->setApplyHookForTesting(
+        [&engine_up, &event_id](const std::string&, std::string& response, std::string& err) {
+            if (!engine_up) {
+                err = "engine is not running";
+                return false;
+            }
+            response = applyOutcomeResponse(event_id, "applied");
+            return true;
+        });
+
+    const std::string json = buildEventJson(event_id, hlc, 1024u, {});
+    REQUIRE(!json.empty());
+    kindesk::SignedSealedEvent signed_ev;
+    std::vector<std::uint8_t> wire;
+    bool offloaded = false;
+    REQUIRE(engine_a->sealAndSignEventJson(event_id, hlc, json, signed_ev, wire, &offloaded,
+                                           error));
+    REQUIRE(transport_a->publish(engine_a->topicIdHex(), wire, error));
+
+    CHECK(engine_b->pendingApplyCount() == 1);
+    const std::string status_pending = controller_b.syncStatusJson();
+    CHECK(status_pending.find("\"sync_pending_apply\":1") != std::string::npos);
+    CHECK(status_pending.find("\"sync_pending_dropped\":0") != std::string::npos);
+
+    // The background tick retries before the pull that fails closed with no
+    // engine supervisor, so the held frame still lands.
+    std::uint64_t now = 1'000'000;
+    engine_b->setSteadyClockForTesting([&now]() { return now; });
+    engine_up = true;
+    now += 6000;
+    SyncStats stats;
+    bool online = false;
+    std::string tick_error;
+    (void)controller_b.autoSyncTick(stats, online, tick_error);
+    CHECK(engine_b->store().hasEventId(event_id));
+    CHECK(engine_b->pendingApplyCount() == 0);
+    CHECK(controller_b.syncStatusJson().find("\"sync_pending_apply\":0") != std::string::npos);
+
+    kindesk::wipeString(recovery_phrase);
+    kindesk::wipeString(token_a);
+    kindesk::wipeString(token_b);
+}
+
 struct TestCase {
     const char* name;
     void (*fn)();
@@ -2194,6 +2688,23 @@ const TestCase kTests[] = {
      &test_rotate_active_epoch_is_atomic_for_unknown_revokee},
     {"test_auto_sync_workers_converge_without_manual_sync_e2e",
      &test_auto_sync_workers_converge_without_manual_sync_e2e},
+    {"test_pending_apply_retries_transient_failure_without_redelivery",
+     &test_pending_apply_retries_transient_failure_without_redelivery},
+    {"test_pending_apply_rejected_outcome_is_transient",
+     &test_pending_apply_rejected_outcome_is_transient},
+    {"test_pending_apply_permanent_failures_are_never_queued",
+     &test_pending_apply_permanent_failures_are_never_queued},
+    {"test_pending_apply_same_event_is_queued_once",
+     &test_pending_apply_same_event_is_queued_once},
+    {"test_pending_apply_overflow_drops_oldest", &test_pending_apply_overflow_drops_oldest},
+    {"test_pending_apply_transient_during_retry_stops_pass",
+     &test_pending_apply_transient_during_retry_stops_pass},
+    {"test_pending_apply_revoked_sender_is_dropped_on_retry",
+     &test_pending_apply_revoked_sender_is_dropped_on_retry},
+    {"test_pending_apply_controller_status_and_autosync_tick",
+     &test_pending_apply_controller_status_and_autosync_tick},
+    {"test_pending_apply_frames_survive_take_and_restore",
+     &test_pending_apply_frames_survive_take_and_restore},
 };
 
 }  // namespace

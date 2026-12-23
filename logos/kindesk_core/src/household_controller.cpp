@@ -477,6 +477,11 @@ HouseholdController::~HouseholdController() {
     // so a frame still in flight is ignored instead of using a dangling `this`.
     pairing_alive_.reset();
     forceLock();
+    for (std::vector<std::uint8_t>& wire : held_pending_apply_) {
+        if (!wire.empty()) {
+            wipeBytes(wire.data(), wire.size());
+        }
+    }
 }
 
 // ------------------------------------------------------ private helpers -----
@@ -1145,6 +1150,8 @@ bool HouseholdController::openStoreAndEngineLocked(std::string& error_out) {
                                                 active_epoch_, topic_id_hex_, *store_, *storage_,
                                                 *transport_);
     sync_engine_->setHouseholdAuthorityPublicKey(authority_pub_);
+    sync_engine_->restorePendingApplyFrames(std::move(held_pending_apply_));
+    held_pending_apply_.clear();
     sync_engine_->setKeyUpdateCallback(
         [this](const KeyUpdateFrame& frame, std::string& callback_error) {
             return handleInboundKeyUpdateLocked(frame, callback_error);
@@ -1158,7 +1165,16 @@ bool HouseholdController::openStoreAndEngineLocked(std::string& error_out) {
 
 void HouseholdController::closeStoreAndEngineLocked() {
     // The engine holds references to the store, keyring, roster and identity,
-    // so it must be destroyed first.
+    // so it must be destroyed first. Its pending-apply frames outlive it.
+    if (sync_engine_ != nullptr) {
+        for (std::vector<std::uint8_t>& wire : sync_engine_->takePendingApplyFrames()) {
+            held_pending_apply_.push_back(std::move(wire));
+        }
+        while (held_pending_apply_.size() > kMaxPendingApplyFrames) {
+            wipeBytes(held_pending_apply_.front().data(), held_pending_apply_.front().size());
+            held_pending_apply_.erase(held_pending_apply_.begin());
+        }
+    }
     sync_engine_.reset();
     store_.reset();
 }
@@ -1250,6 +1266,8 @@ std::string HouseholdController::syncStatusJson() {
     long long latest_backup_age_ms = -1;
     std::uint32_t latest_backup_epoch = 0;
     std::uint64_t kdb1_rejected = 0;
+    std::size_t sync_pending_apply = 0;
+    std::size_t sync_pending_dropped = 0;
 
     if (unlocked) {
         active_epoch = active_epoch_;
@@ -1279,6 +1297,8 @@ std::string HouseholdController::syncStatusJson() {
         }
         if (sync_engine_ != nullptr) {
             kdb1_rejected = sync_engine_->kdb1RejectedCount();
+            sync_pending_apply = sync_engine_->pendingApplyCount();
+            sync_pending_dropped = sync_engine_->pendingApplyDropped();
         }
     }
 
@@ -1312,6 +1332,10 @@ std::string HouseholdController::syncStatusJson() {
     document += std::to_string(latest_backup_epoch);
     document += ",\"kdb1_rejected\":";
     document += std::to_string(kdb1_rejected);
+    document += ",\"sync_pending_apply\":";
+    document += std::to_string(sync_pending_apply);
+    document += ",\"sync_pending_dropped\":";
+    document += std::to_string(sync_pending_dropped);
     document += ",\"kdb1_stale\":";
     document += std::to_string(kdb1_stale_);
     document += ",\"pair_frames_rejected\":";
@@ -2922,6 +2946,15 @@ AutoSyncOutcome HouseholdController::autoSyncTick(SyncStats& stats_out,
     std::string poll_error;
     const std::size_t polled_before = transport_->pollIncoming(&poll_error);
 
+    // A frame whose apply stage failed transiently (the engine was unreachable)
+    // is retried before `pullAndBroadcastLocalChanges`, which itself fails closed
+    // while the engine is down. A fresh enqueue makes this pass eligible; the
+    // 5 s pacing still bounds how often it runs.
+    SyncStats retry_stats_before;
+    std::string retry_error_before;
+    const std::size_t retried_before =
+        sync_engine_->retryPendingApplies(retry_stats_before, retry_error_before);
+
     SyncStats stats;
     if (!sync_engine_->pullAndBroadcastLocalChanges(stats, error_out)) {
         return AutoSyncOutcome::Error;
@@ -2929,15 +2962,24 @@ AutoSyncOutcome HouseholdController::autoSyncTick(SyncStats& stats_out,
     error_out.clear();
     const std::size_t polled_after = transport_->pollIncoming(&poll_error);
 
+    // Frames that just arrived through the second poll may need a retry too; run
+    // again so they do not wait a whole pacing interval longer than needed.
+    SyncStats retry_stats_after;
+    std::string retry_error_after;
+    const std::size_t retried_after =
+        sync_engine_->retryPendingApplies(retry_stats_after, retry_error_after);
+
     stats_out.pulled += stats.pulled;
     stats_out.broadcast += stats.broadcast;
     // The engine folds every frame it *handled* into `stats.received`; the poll
     // counts frames handed to the subscription. Folding both in keeps one
     // observable "inbound work" total for the background pass.
-    stats_out.received += stats.received + polled_before + polled_after;
-    stats_out.applied += stats.applied;
-    stats_out.skipped += stats.skipped;
-    stats_out.rejected += stats.rejected;
+    stats_out.received += stats.received + retry_stats_before.received +
+                          retry_stats_after.received + polled_before + polled_after;
+    stats_out.applied += retried_before + retried_after + stats.applied;
+    stats_out.skipped += stats.skipped + retry_stats_before.skipped + retry_stats_after.skipped;
+    stats_out.rejected +=
+        stats.rejected + retry_stats_before.rejected + retry_stats_after.rejected;
     stats_out.offloaded_blobs += stats.offloaded_blobs;
     stats_out.compacted += stats.compacted;
     return AutoSyncOutcome::Ran;
