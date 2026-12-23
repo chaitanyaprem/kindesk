@@ -108,6 +108,7 @@ set(KINDESK_BACKUP_TESTS
   test_backup_dedup_and_epoch_rotation
   test_no_plaintext_egress_byte_scan
   test_restore_is_atomic_when_a_chunk_is_corrupt
+  test_failed_restore_keeps_the_live_vault
   test_epoch_key_isolation_and_recovery
   test_json_parser_rejects_malformed_documents)
 

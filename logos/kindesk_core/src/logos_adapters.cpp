@@ -1528,6 +1528,14 @@ bool LogosStorageBridge::getBlobImpl(const std::string& locator,
         return true;
     }
 
+    // The blob exists remotely but cannot be fetched now: say so instead of
+    // surfacing the local cache miss as a missing file.
+    if (!remote_cid.empty() && mode_ != StorageBridgeMode::LocalOnly) {
+        return failWith(error_out,
+                        "Logos Storage is offline on this device, so the backup cannot be "
+                        "downloaded. Try again once Storage is online.");
+    }
+
     return failWith(error_out, local_error.empty()
                                   ? std::string("blob is not available")
                                   : local_error);

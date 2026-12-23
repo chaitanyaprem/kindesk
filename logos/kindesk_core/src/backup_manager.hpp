@@ -102,6 +102,13 @@ private:
     std::map<std::string, std::vector<std::string>> dedup_;
 };
 
+/// Atomically puts `staged_dir` in the place of `live_dir`. When `live_dir`
+/// exists the two are exchanged, so afterwards `staged_dir` holds the previous
+/// contents for the caller to remove; otherwise `staged_dir` is moved. Both must
+/// be on one filesystem. On failure neither directory has changed.
+bool replaceDirectory(const std::string& staged_dir, const std::string& live_dir,
+                      std::string& error_out);
+
 /// True when a Storage download error is transient — a Logos Storage P2P miss
 /// that may resolve if the restore is retried shortly: no result, a timeout,
 /// "not found", or "no providers".
