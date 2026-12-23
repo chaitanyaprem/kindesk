@@ -283,6 +283,52 @@ void KindeskUiBackend::acceptPairingInvite(QString request_id, QString session_t
                   });
 }
 
+void KindeskUiBackend::startPairingHost(QString request_id, QString session_token,
+                                        int timeout_ms) {
+    dispatchAsync(request_id, timeout_ms, [this, session_token](auto&& callback, Timeout timeout) {
+        modules().kindesk_core.startPairingHostAsyncResult(session_token, callback, timeout);
+    });
+}
+
+void KindeskUiBackend::joinPairingByCode(QString request_id, QString session_token, QString code,
+                                         int timeout_ms) {
+    dispatchAsync(request_id, timeout_ms,
+                  [this, session_token, code](auto&& callback, Timeout timeout) {
+                      modules().kindesk_core.joinPairingByCodeAsyncResult(session_token, code,
+                                                                          callback, timeout);
+                  });
+}
+
+void KindeskUiBackend::pairingStatus(QString request_id, QString session_token, int timeout_ms) {
+    dispatchAsync(request_id, timeout_ms, [this, session_token](auto&& callback, Timeout timeout) {
+        modules().kindesk_core.pairingStatusAsyncResult(session_token, callback, timeout);
+    });
+}
+
+void KindeskUiBackend::confirmPairingSas(QString request_id, QString session_token,
+                                         QString match, int timeout_ms) {
+    dispatchAsync(request_id, timeout_ms,
+                  [this, session_token, match](auto&& callback, Timeout timeout) {
+                      modules().kindesk_core.confirmPairingSasAsyncResult(session_token, match,
+                                                                          callback, timeout);
+                  });
+}
+
+void KindeskUiBackend::cancelPairing(QString request_id, QString session_token,
+                                     int timeout_ms) {
+    dispatchAsync(request_id, timeout_ms, [this, session_token](auto&& callback, Timeout timeout) {
+        modules().kindesk_core.cancelPairingAsyncResult(session_token, callback, timeout);
+    });
+}
+
+// Spec A3: relays the authenticated latest-backup pointer that Main.qml reads.
+void KindeskUiBackend::latestBackupJson(QString request_id, QString session_token,
+                                        int timeout_ms) {
+    dispatchAsync(request_id, timeout_ms, [this, session_token](auto&& callback, Timeout timeout) {
+        modules().kindesk_core.latestBackupJsonAsyncResult(session_token, callback, timeout);
+    });
+}
+
 void KindeskUiBackend::rotateEpoch(QString request_id, QString session_token,
                                    QString recovery_phrase, QString revoked_ed25519_pub_hex,
                                    int timeout_ms) {
