@@ -1200,6 +1200,48 @@ void test_restore_is_atomic_when_a_chunk_is_corrupt() {
     CHECK(!hasEntryWithPrefix(scratch.path(), ".kindesk-restore-"));
 }
 
+void test_failed_restore_keeps_the_live_vault() {
+    TempDir scratch("/tmp/kd-replace-XXXXXX");
+    REQUIRE(!scratch.path().empty());
+    const std::string live = scratch.path() + "/vault";
+    const std::string staged = live + ".restore-incoming";
+    const std::string marker = "/marker";
+    std::vector<std::uint8_t> bytes;
+    std::string error;
+
+    REQUIRE(::mkdir(live.c_str(), 0700) == 0);
+    REQUIRE(writePrivateFile(live + marker, bytesOf("old")));
+
+    // Nothing staged (the download failed): the live vault is untouched.
+    CHECK(!kindesk::replaceDirectory(staged, live, error));
+    CHECK(!error.empty());
+    REQUIRE(readFileBytes(live + marker, &bytes));
+    CHECK(bytes == bytesOf("old"));
+
+    // Staged: exchanged, with the previous vault left for the caller.
+    REQUIRE(::mkdir(staged.c_str(), 0700) == 0);
+    REQUIRE(writePrivateFile(staged + marker, bytesOf("new")));
+    REQUIRE(kindesk::replaceDirectory(staged, live, error));
+    REQUIRE(readFileBytes(live + marker, &bytes));
+    CHECK(bytes == bytesOf("new"));
+    REQUIRE(readFileBytes(staged + marker, &bytes));
+    CHECK(bytes == bytesOf("old"));
+
+    // No live vault (a fresh or already emptied device): moved into place.
+    const std::string fresh = scratch.path() + "/fresh";
+    REQUIRE(kindesk::replaceDirectory(staged, fresh, error));
+    CHECK(!std::filesystem::exists(staged));
+    REQUIRE(readFileBytes(fresh + marker, &bytes));
+    CHECK(bytes == bytesOf("old"));
+
+    // A symlink is never replaced.
+    const std::string link = scratch.path() + "/link";
+    REQUIRE(::symlink(live.c_str(), link.c_str()) == 0);
+    CHECK(!kindesk::replaceDirectory(fresh, link, error));
+    CHECK(std::filesystem::is_symlink(link));
+    CHECK(std::filesystem::exists(fresh + marker));
+}
+
 // --------------------------- 7. cryptographic epoch isolation + recovery ---
 
 void test_epoch_key_isolation_and_recovery() {
@@ -1434,6 +1476,7 @@ const TestCase kTests[] = {
     {"test_aead_envelope_padding_and_tamper", &test_aead_envelope_padding_and_tamper},
     {"test_backup_dedup_and_epoch_rotation", &test_backup_dedup_and_epoch_rotation},
     {"test_no_plaintext_egress_byte_scan", &test_no_plaintext_egress_byte_scan},
+    {"test_failed_restore_keeps_the_live_vault", &test_failed_restore_keeps_the_live_vault},
     {"test_restore_is_atomic_when_a_chunk_is_corrupt",
      &test_restore_is_atomic_when_a_chunk_is_corrupt},
     {"test_epoch_key_isolation_and_recovery", &test_epoch_key_isolation_and_recovery},

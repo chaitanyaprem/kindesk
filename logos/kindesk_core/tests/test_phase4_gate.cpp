@@ -3428,6 +3428,10 @@ void test_logos_storage_bridge_write_through_cross_device_and_tamper() {
         }
     }
 
+    // Stored by another device while Storage is online; used below.
+    std::string peer_locator;
+    REQUIRE(bridge_a.adapter().putBlob(bytesOf("synthetic-peer-blob-1b"), peer_locator, error));
+
     // Auto falls back to the local cache when Logos Storage is unavailable.
     available.store(false);
     kindesk::LogosStorageBridge offline_auto(scratch.path() + "/cache-d", make_upload(4),
@@ -3448,6 +3452,20 @@ void test_logos_storage_bridge_write_through_cross_device_and_tamper() {
         CHECK(!status.storage_available);
         CHECK(status.uploads_ok == 0);
         CHECK(status.uploads_fallback == 1);
+    }
+
+    // A device that never cached a remote blob reports Storage as offline, not a
+    // missing local file, and fetches the blob once Storage is back.
+    {
+        std::vector<std::uint8_t> fetched;
+        std::string fetch_error;
+        CHECK(!offline_auto.adapter().getBlob(peer_locator, fetched, fetch_error));
+        CHECK(fetch_error.find("Logos Storage is offline") != std::string::npos);
+        CHECK(fetch_error.find("No such file") == std::string::npos);
+        available.store(true);
+        CHECK(offline_auto.adapter().getBlob(peer_locator, fetched, fetch_error));
+        CHECK(!fetched.empty());
+        available.store(false);
     }
 
     // LogosOnly fails closed when the module is unavailable.
@@ -3478,7 +3496,7 @@ void test_logos_storage_bridge_write_through_cross_device_and_tamper() {
     CHECK(local_only.status().uploads_ok == 0);
     {
         std::lock_guard<std::mutex> lock(remote.mu);
-        CHECK(remote.blobs.size() == 1);
+        CHECK(remote.blobs.size() == 2);
     }
 
     // A malformed remote CID is a hard error in LogosOnly and falls back in Auto.

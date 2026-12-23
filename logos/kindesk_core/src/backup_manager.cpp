@@ -4,6 +4,7 @@
 #include <array>
 #include <cctype>
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <functional>
@@ -1234,6 +1235,42 @@ bool BackupManager::restoreBackupToDir(const std::string& manifest_cid,
     }
 
     result_out.epoch = header.epoch;
+    return true;
+}
+
+bool replaceDirectory(const std::string& staged_dir, const std::string& live_dir,
+                      std::string& error_out) {
+    error_out.clear();
+    struct stat staged_st {};
+    if (::lstat(staged_dir.c_str(), &staged_st) != 0 || !S_ISDIR(staged_st.st_mode)) {
+        return fail(error_out, "the staged directory is missing");
+    }
+    struct stat live_st {};
+    if (::lstat(live_dir.c_str(), &live_st) != 0) {
+        if (errno != ENOENT) {
+            return fail(error_out, errnoText("lstat " + live_dir));
+        }
+        if (!renameNoReplace(AT_FDCWD, staged_dir, AT_FDCWD, live_dir, error_out)) {
+            return false;
+        }
+    } else {
+        if (!S_ISDIR(live_st.st_mode)) {
+            return fail(error_out, "refusing to replace a path that is not a directory: " +
+                                       live_dir);
+        }
+#if defined(__APPLE__)
+        const long rc = ::renamex_np(staged_dir.c_str(), live_dir.c_str(), RENAME_SWAP);
+#else
+        const long rc = ::syscall(SYS_renameat2, AT_FDCWD, staged_dir.c_str(), AT_FDCWD,
+                                  live_dir.c_str(), static_cast<unsigned int>(RENAME_EXCHANGE));
+#endif
+        if (rc != 0) {
+            return fail(error_out, errnoText("exchange " + live_dir));
+        }
+    }
+    // The swap is already visible; a failed directory sync only weakens its
+    // durability across a power cut, so it must not be reported as "unchanged".
+    (void)fsyncDirPath(parentDirOf(live_dir));
     return true;
 }
 

@@ -138,10 +138,9 @@ std::string failWiped(const std::string& error) {
 }
 
 /// A transient Storage miss the caller can retry: `{"ok":false,"retryable":true,
-/// "error":"…"}`, with the optional `wiped` flag for the wipe-and-restore path.
-std::string failRetryable(const std::string& error, bool wiped) {
-    return std::string("{\"ok\":false,") + (wiped ? "\"wiped\":true," : "") +
-           "\"retryable\":true,\"error\":\"" + jsonEscape(error) + "\"}";
+/// "error":"…"}`. The local vault is unchanged.
+std::string failRetryable(const std::string& error) {
+    return std::string("{\"ok\":false,\"retryable\":true,\"error\":\"") + jsonEscape(error) + "\"}";
 }
 
 /// Runs one restore, retrying up to two extra times (4 s, then 8 s backoff) on
@@ -2416,7 +2415,7 @@ std::string KinDeskCoreImpl::restoreBackup(const std::string& session_token,
     bool retryable = false;
     if (!restoreWithRetry(*host_->controller, session_token, manifest_cid, wrap_cids, phrase,
                           target_dir, result, retryable, error)) {
-        return retryable ? failRetryable(error, false) : failJson(host_->redactError(error));
+        return retryable ? failRetryable(error) : failJson(host_->redactError(error));
     }
     return std::string("{\"ok\":true,\"epoch\":") + std::to_string(result.epoch) +
            ",\"db_size\":" + std::to_string(result.db_size) +
@@ -2473,29 +2472,37 @@ std::string KinDeskCoreImpl::wipeAndRestoreTest(const std::string& session_token
     if (recovery_phrase.empty()) {
         return failJson("recovery phrase is empty");
     }
-    if (host_->module.isRunning() && !host_->module.stopEngine()) {
-        return failJson("Stop the engine before wiping the synthetic vault");
-    }
-    if (host_->module.isRunning()) {
-        return failJson("the engine is still running");
-    }
-    struct stat st {};
-    if (::lstat(host_->vault_dir.c_str(), &st) == 0 && S_ISLNK(st.st_mode)) {
-        return failJson("refusing to wipe a symlink");
-    }
-    if (!removeTree(host_->vault_dir, 0, true, error)) {
+    if (!targetAllowedLocked(host_->vault_dir, error)) {
         return failJson(error);
     }
-    if (!targetAllowedLocked(host_->vault_dir, error)) {
-        return failWiped(error);
+    // The whole backup is downloaded and verified beside the live vault first,
+    // so a failed restore leaves the vault and the running engine untouched.
+    const std::string staged_dir = host_->vault_dir + ".restore-incoming";
+    if (!removeTree(staged_dir, 0, true, error)) {
+        return failJson(error);
     }
     std::string phrase = recovery_phrase;
     WipeString wipe_phrase{phrase};
     kindesk::RestoreResult result;
     bool retryable = false;
     if (!restoreWithRetry(*host_->controller, session_token, manifest_cid, wrap_cids, phrase,
-                          host_->vault_dir, result, retryable, error)) {
-        return retryable ? failRetryable(error, true) : failWiped(host_->redactError(error));
+                          staged_dir, result, retryable, error)) {
+        return retryable ? failRetryable(error) : failJson(host_->redactError(error));
+    }
+    std::string cleanup_error;
+    if ((host_->module.isRunning() && !host_->module.stopEngine()) ||
+        host_->module.isRunning()) {
+        (void)removeTree(staged_dir, 0, true, cleanup_error);
+        return failJson("the engine could not be stopped; the vault was not changed");
+    }
+    if (!kindesk::replaceDirectory(staged_dir, host_->vault_dir, error)) {
+        (void)removeTree(staged_dir, 0, true, cleanup_error);
+        return failJson(host_->redactError(error));
+    }
+    // After the exchange `staged_dir` holds the previous vault.
+    if (!removeTree(staged_dir, 0, true, error)) {
+        return failWiped("the backup was restored, but the previous vault copy could not be "
+                         "removed: " + error);
     }
     return std::string("{\"ok\":true,\"wiped\":true,\"epoch\":") + std::to_string(result.epoch) +
            ",\"db_size\":" + std::to_string(result.db_size) +
