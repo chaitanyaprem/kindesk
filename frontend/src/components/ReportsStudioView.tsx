@@ -64,6 +64,7 @@ import {
   patchDocument,
   patchMember,
   patchScenario,
+  downloadDocumentFiles,
   reextractDocument,
   searchDocuments,
   streamGetSSE,
@@ -2009,6 +2010,45 @@ export function ReportsStudioView(props: Props) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedDocId, docStatus])
 
+  // Files of a report added on another device arrive after its records do.
+  const filesState = detail?.files.state ?? null
+  const filesPending = filesState === 'waiting' || filesState === 'held_back'
+  const [filesError, setFilesError] = useState<string | null>(null)
+  useEffect(() => {
+    setFilesError(null)
+    if (!selectedDocId || !filesPending) return
+    let stopped = false
+    const poll = window.setInterval(async () => {
+      try {
+        const res = await getDocument(memberId, selectedDocId)
+        if (stopped) return
+        setDetail((prev) =>
+          prev && prev.document.id === res.document.id
+            ? { ...prev, files: res.files, pages: res.pages }
+            : prev,
+        )
+      } catch {
+        /* transient */
+      }
+    }, 5000)
+    return () => {
+      stopped = true
+      window.clearInterval(poll)
+    }
+  }, [memberId, selectedDocId, filesPending])
+
+  const onDownloadFiles = async () => {
+    if (!detail) return
+    const docId = detail.document.id
+    setFilesError(null)
+    try {
+      const files = await downloadDocumentFiles(memberId, docId)
+      setDetail((prev) => (prev && prev.document.id === docId ? { ...prev, files } : prev))
+    } catch (err) {
+      setFilesError(err instanceof Error ? err.message : 'Could not start the download.')
+    }
+  }
+
   // Escape closes the page-zoom lightbox.
   useEffect(() => {
     if (!lightbox) return
@@ -2972,6 +3012,39 @@ export function ReportsStudioView(props: Props) {
               </div>
             )}
 
+            {/* Files still on another household device */}
+            {detail && filesPending && (
+              <div className="kd-card flex flex-wrap items-center gap-3 p-4 text-sm" role="status">
+                <div className="min-w-0 flex-1">
+                  <p className="font-semibold">
+                    {filesState === 'held_back' ? 'Large scan not downloaded' : 'Waiting for files'}
+                  </p>
+                  <p className="mt-1 text-ink2">
+                    {filesState === 'held_back'
+                      ? `This scan${
+                          detail.files.missing_bytes
+                            ? ` (${Math.round(detail.files.missing_bytes / (1024 * 1024))} MB)`
+                            : ''
+                        } is on another device. Download it to view it here.`
+                      : `${detail.files.total - detail.files.missing} of ${detail.files.total} files are on this device. The rest arrive when a device that has them is unlocked on the same network.`}
+                  </p>
+                  {filesError && (
+                    <p role="alert" className="mt-1" style={{ color: 'var(--kd-bad)' }}>
+                      {filesError}
+                    </p>
+                  )}
+                </div>
+                {filesState === 'held_back' && (
+                  <button
+                    className="kd-btn kd-btn-outline px-3 py-1.5 text-xs"
+                    onClick={() => void onDownloadFiles()}
+                  >
+                    <Download size={13} /> Download
+                  </button>
+                )}
+              </div>
+            )}
+
             {/* =================================================== LAB / REPORT MODE */}
             {reportMode && (doc.status === 'completed' || doc.status === 'not_analyzed') && (
               <>
@@ -3096,6 +3169,7 @@ export function ReportsStudioView(props: Props) {
                         ).map((n) => (
                           <figure key={n} className="overflow-hidden rounded-xl border border-line bg-backdrop">
                             <img
+                              key={detail?.files.missing}
                               src={pageUrl(memberId, doc.id, n)}
                               alt={`Source document page ${n}`}
                               className="mx-auto max-h-[70vh] w-auto max-w-full object-contain"
@@ -3248,13 +3322,14 @@ export function ReportsStudioView(props: Props) {
             )}
 
             {/* ================================================= DICOM MODE */}
-            {dicomMode && doc.status === 'completed' && (
+            {dicomMode && doc.status === 'completed' && !filesPending && (
               <DicomViewport key={doc.id} memberId={memberId} docId={doc.id} />
             )}
 
             {/* ================================================== SCAN MODE */}
             {!reportMode && !dicomMode && (
               <>
+                {!filesPending && (
                 <div className="kd-card p-5">
                   <h2 className="mb-3 text-[11px] font-semibold uppercase tracking-[0.18em] text-ink3">
                     {doc.modality ?? 'Medical scan'} viewer
@@ -3266,6 +3341,7 @@ export function ReportsStudioView(props: Props) {
                     pageKey={`${doc.id}-${doc.updated_at}`}
                   />
                 </div>
+                )}
 
                 <div
                   className="rounded-2xl border p-5"

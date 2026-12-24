@@ -14,7 +14,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string>
+#include <vector>
 
 namespace kindesk {
 
@@ -57,6 +59,10 @@ public:
     static constexpr int kSyncMaxPageLimit = 1000;
     /// Mirrors the engine's own page bounds for `GET /sync/event-ids`.
     static constexpr int kSyncMaxEventIdsLimit = 10000;
+    /// Spec B1b/B1c bounds for the file-sync endpoints.
+    static constexpr std::size_t kFilePieceMaxBytes = 1u << 20;  // 1 MiB
+    static constexpr int kFileMissingMaxLimit = 500;
+    static constexpr std::size_t kFileDescribeMaxKeys = 16;
 
     UdsControlClient(std::string socket_path, std::string bearer_token);
     /// Wipes the in-memory bearer token.
@@ -100,6 +106,21 @@ public:
     /// `POST /sync/genesis` — emits one event per pre-existing row.
     HttpResponse triggerSyncGenesis();
 
+    /// `GET /sync/files/missing?limit=N[&after=KEY]`.
+    HttpResponse listMissingFiles(const std::string& after, int limit = 100);
+    /// `POST /sync/files/describe` with `{"keys":[...]}`.
+    HttpResponse describeFiles(const std::vector<std::string>& keys);
+    /// `GET /sync/files/piece?key=&offset=&length=` (binary-safe response).
+    HttpResponse readFilePiece(const std::string& key, std::uint64_t offset,
+                               std::uint32_t length);
+    /// `POST /sync/files/piece?...` with an `application/octet-stream` body.
+    HttpResponse submitFilePiece(const std::string& key, const std::string& sha256,
+                                 std::uint64_t total, std::uint64_t offset,
+                                 std::span<const std::uint8_t> body);
+    HttpResponse submitFilePiece(const std::string& key, const std::string& sha256,
+                                 std::uint64_t total, std::uint64_t offset,
+                                 const std::string& body);
+
     HttpResponse health();               // GET  /control/health
     HttpResponse requestLoginHandoff();  // POST /control/login-handoff
     HttpResponse shutdown();             // POST /control/shutdown
@@ -118,6 +139,10 @@ private:
     HttpResponse requestWithBody(const char* method, const std::string& path,
                                  const std::string& body, bool json_content_type, int timeout_ms,
                                  std::size_t max_response_bytes);
+    HttpResponse requestWithBodyContentType(const char* method, const std::string& path,
+                                            const std::string& body,
+                                            const char* content_type, int timeout_ms,
+                                            std::size_t max_response_bytes);
 
     std::string socket_path_;
     std::string bearer_token_;  // in-memory only, never logged or persisted

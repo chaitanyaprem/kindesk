@@ -14,7 +14,9 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -30,6 +32,8 @@
 #include "auto_sync.hpp"
 #include "crypto.hpp"
 #include "engine_supervisor.hpp"
+#include "file_frames.hpp"
+#include "file_sync_worker.hpp"
 #include "household_controller.hpp"
 #include "json_min.hpp"
 #include "kindesk_core_module.hpp"
@@ -868,16 +872,46 @@ std::uint64_t steadyNowMs() {
         std::chrono::duration_cast<std::chrono::milliseconds>(now).count());
 }
 
+std::uint64_t wallClockMs() {
+    const auto now = std::chrono::system_clock::now().time_since_epoch();
+    return static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(now).count());
+}
+
+bool parseDecimalU64(const std::string& text, std::uint64_t& out) {
+    if (text.empty()) {
+        return false;
+    }
+    std::uint64_t value = 0;
+    for (const char c : text) {
+        if (c < '0' || c > '9') {
+            return false;
+        }
+        const std::uint64_t digit = static_cast<std::uint64_t>(c - '0');
+        if (value > (UINT64_MAX - digit) / 10) {
+            return false;
+        }
+        value = value * 10 + digit;
+    }
+    out = value;
+    return true;
+}
+
 }  // namespace
 
 struct KinDeskCoreImpl::Host {
     ~Host() {
-        // The worker must be joined before the controller or the delivery
-        // bridge is destroyed: its hooks reach both. Stop it first, then drop
-        // the bridge's wake-up hint so no late SDK delivery can touch it.
+        // The workers must be joined before the controller or the delivery
+        // bridge is destroyed: their hooks reach both. Stop them first, then
+        // drop the bridge's wake-up hint so no late SDK delivery can touch it.
+        // `auto_sync` goes first because its hooks wake `file_sync`.
         if (auto_sync) {
             auto_sync->stop();
             auto_sync.reset();
+        }
+        if (file_sync) {
+            file_sync->stop();
+            file_sync.reset();
         }
         if (delivery_bridge) {
             delivery_bridge->setIncomingNotifier(nullptr);
@@ -895,6 +929,10 @@ struct KinDeskCoreImpl::Host {
                 cancelHandle(loam_received_sub);
                 cancelHandle(loam_status_sub);
                 loam_events_armed = false;
+            }
+            if (lan_mesh_events_armed) {
+                cancelHandle(lan_mesh_frame_sub);
+                lan_mesh_events_armed = false;
             }
             if (storage_events_armed) {
                 cancelHandle(storage_upload_sub);
@@ -1054,6 +1092,11 @@ struct KinDeskCoreImpl::Host {
                                                      const std::string& /*sender_id*/,
                                                      const std::string& payload_b64,
                                                      int64_t /*ts*/) {
+                            // File frames travel on their own LAN topic and are
+                            // never part of the sync-event stream.
+                            if (topic.rfind("/kindesk-files/", 0) == 0) {
+                                return;
+                            }
                             // The module is evidently back: probe it on the next
                             // availability refresh instead of waiting out the
                             // backoff.
@@ -1132,6 +1175,49 @@ struct KinDeskCoreImpl::Host {
         } catch (...) {
         }
         loam_bring_up_done = true;
+    }
+
+    /// Subscribes `lan_mesh.frameReceived` once the module answers, and re-arms
+    /// it after a restart. The event callback keeps only a weak_ptr to the file
+    /// worker. Caller holds `probe_mu_`.
+    void ensureLanMeshSubscription(KinDeskCoreImpl* self, bool rearm) {
+        if (!self->isContextReady() || !file_sync) {
+            return;
+        }
+        std::weak_ptr<kindesk::FileSyncWorker> weak = file_sync;
+        std::shared_ptr<std::atomic<bool>> probe_due = lan_mesh_probe_due;
+        std::lock_guard<std::mutex> lock(sdk_sub_mu_);
+        if (rearm && lan_mesh_events_armed) {
+            cancelHandle(lan_mesh_frame_sub);
+            lan_mesh_events_armed = false;
+        }
+        if (lan_mesh_events_armed) {
+            return;
+        }
+        try {
+            lan_mesh_frame_sub = self->modules().lan_mesh.onFrameReceived(
+                [weak, probe_due](const std::string& topic, const std::string& /*sender_id*/,
+                                  const std::string& payload_b64, int64_t /*ts*/) {
+                    if (probe_due) {
+                        probe_due->store(true, std::memory_order_release);
+                    }
+                    auto worker = weak.lock();
+                    if (!worker) {
+                        return;
+                    }
+                    std::vector<std::uint8_t> wire;
+                    std::string decode_error;
+                    if (!kindesk::decodeLanMeshPayload(payload_b64, wire,
+                                                       kindesk::kMaxFileFrameBytes,
+                                                       decode_error)) {
+                        return;
+                    }
+                    worker->onFrame(topic, wire);
+                });
+            lan_mesh_events_armed = static_cast<bool>(lan_mesh_frame_sub);
+        } catch (...) {
+            lan_mesh_events_armed = false;
+        }
     }
 
     /// Reads the ready bearer names from `loam_core.metricsJson()` for the
@@ -1282,6 +1368,58 @@ struct KinDeskCoreImpl::Host {
                     loam_connected = (status == "Connected") || !loam_bearer_names.empty();
                 }
             }
+            bool lan_event_due = false;
+            if (lan_mesh_probe_due) {
+                lan_event_due =
+                    lan_mesh_probe_due->exchange(false, std::memory_order_acq_rel);
+            }
+            if (force || lan_event_due || lan_mesh_probe_backoff.due(now)) {
+                bool answered = false;
+                try {
+                    logos::CallError call_err;
+                    (void)self->modules().lan_mesh.status(&call_err, 1500);
+                    answered = call_err.ok();
+                } catch (...) {
+                    answered = false;
+                }
+                if (answered) {
+                    lan_mesh_probe_backoff.success(now);
+                } else {
+                    lan_mesh_probe_backoff.failure(now);
+                }
+                const bool lan_rose = answered && !lan_mesh_present;
+                if (lan_rose) {
+                    lan_mesh_bring_up_done = false;
+                }
+                lan_mesh_present = answered;
+                if (answered && !lan_mesh_bring_up_done) {
+                    ensureLanMeshSubscription(self, lan_rose);
+                    bool armed = false;
+                    {
+                        std::lock_guard<std::mutex> sub_lock(sdk_sub_mu_);
+                        armed = lan_mesh_events_armed;
+                    }
+                    if (armed) {
+                        lan_mesh_bring_up_done = true;
+                    }
+                }
+                if (answered) {
+                    try {
+                        logos::CallError call_err;
+                        const std::string count_text =
+                            self->modules().lan_mesh.reachablePeers(&call_err, 1500);
+                        std::uint64_t count = 0;
+                        if (call_err.ok() && parseDecimalU64(count_text, count)) {
+                            if (count > static_cast<std::uint64_t>(lan_mesh_peer_total)) {
+                                lan_peer_rose.store(true, std::memory_order_release);
+                            }
+                            lan_mesh_peer_total = static_cast<long>(std::min<std::uint64_t>(
+                                count, static_cast<std::uint64_t>(1000000)));
+                        }
+                    } catch (...) {
+                    }
+                }
+            }
             if (force || delivery_probe_backoff.due(now)) {
                 bool answered = false;
                 bool connected = false;
@@ -1368,6 +1506,9 @@ struct KinDeskCoreImpl::Host {
     /// Background auto-sync worker. Stopped (joined) before `controller` and
     /// `delivery_bridge` are destroyed.
     std::shared_ptr<kindesk::AutoSyncWorker> auto_sync;
+    /// Background file-transfer worker. Stopped before the controller and the
+    /// LAN subscription callback targets are destroyed.
+    std::shared_ptr<kindesk::FileSyncWorker> file_sync;
     std::atomic<bool> configured{false};
     std::atomic<bool> controller_ready{false};
     std::atomic<bool> allow_init_storage{false};
@@ -1412,6 +1553,12 @@ struct KinDeskCoreImpl::Host {
     // set when it rises; the auto-sync worker consumes the flag and catches up.
     long loam_peer_total = 0;
     std::atomic<bool> loam_peer_rose{false};
+    kindesk::ProbeBackoff lan_mesh_probe_backoff{kLoamProbeMaxIntervalMs};
+    bool lan_mesh_present = false;
+    bool lan_mesh_bring_up_done = false;
+    long lan_mesh_peer_total = 0;
+    std::atomic<bool> lan_peer_rose{false};
+    std::shared_ptr<std::atomic<bool>> lan_mesh_probe_due;
     kindesk::DeliveryTransportMode transport_mode = kindesk::DeliveryTransportMode::Auto;
 
     std::mutex sdk_sub_mu_;
@@ -1423,6 +1570,8 @@ struct KinDeskCoreImpl::Host {
     logos::SubHandle storage_download_sub;
     logos::SubHandle loam_received_sub;
     logos::SubHandle loam_status_sub;
+    logos::SubHandle lan_mesh_frame_sub;
+    bool lan_mesh_events_armed = false;
 
     /// Strips every host path from an error before it crosses the Logos API.
     std::string redactError(std::string error) const {
@@ -1556,6 +1705,7 @@ bool KinDeskCoreImpl::ensureConfiguredLocked(std::string& error) {
     host_->loam_rx_dropped = std::make_shared<std::atomic<std::uint64_t>>(0);
     host_->loam_connected_flag = std::make_shared<std::atomic<bool>>(false);
     host_->loam_probe_due = std::make_shared<std::atomic<bool>>(false);
+    host_->lan_mesh_probe_due = std::make_shared<std::atomic<bool>>(false);
 
     auto waiters = std::make_shared<StorageWaiterTable>();
     host_->storage_waiters = waiters;
@@ -1841,6 +1991,113 @@ bool KinDeskCoreImpl::ensureConfiguredLocked(std::string& error) {
         host_->delivery_bridge.get());
     host_->controller_ready.store(true, std::memory_order_release);
 
+    // Background file transfer worker: one thread, one event loop, every
+    // dependency injected. Controller hooks gate on the live session, so a lock
+    // stops transfers by itself and the idle timer is never refreshed.
+    host_->file_sync = std::make_shared<kindesk::FileSyncWorker>(
+        kindesk::FileSyncHooks{
+            [this](std::string& lan_topic, std::string& own_pub_hex,
+                   std::uint64_t& session_gen) {
+                if (!host_ || !host_->controller) {
+                    return kindesk::AutoSyncOutcome::Unavailable;
+                }
+                return host_->controller->fileSyncReady(lan_topic, own_pub_hex, session_gen);
+            },
+            [this](std::uint64_t session_gen,
+                   const std::array<std::uint8_t, kindesk::kFileRequestIdBytes>& request_id,
+                   std::span<const std::uint8_t> plaintext, std::vector<std::uint8_t>& wire,
+                   std::string& error) {
+                if (!host_ || !host_->controller) {
+                    error = "controller is not available";
+                    return false;
+                }
+                return host_->controller->sealFileFrame(session_gen, request_id, plaintext, wire,
+                                                        error);
+            },
+            [this](std::uint64_t session_gen, std::span<const std::uint8_t> wire,
+                   kindesk::OpenedFileFrame& out, std::string& error) {
+                if (!host_ || !host_->controller) {
+                    error = "controller is not available";
+                    return false;
+                }
+                return host_->controller->openFileFrame(session_gen, wire, out, error);
+            },
+            [this](const std::string& after, int limit) {
+                std::string json;
+                std::string error;
+                if (!host_->module.hostEngine().listMissingFiles(after, limit, json, error)) {
+                    throw std::runtime_error(error);
+                }
+                return json;
+            },
+            [this](const std::vector<std::string>& keys) {
+                std::string json;
+                std::string error;
+                if (!host_->module.hostEngine().describeFiles(keys, json, error)) {
+                    throw std::runtime_error(error);
+                }
+                return json;
+            },
+            [this](const std::string& key, std::uint64_t offset,
+                   std::uint32_t length) -> std::optional<std::vector<std::uint8_t>> {
+                std::string bytes;
+                std::string error;
+                bool not_found = false;
+                if (!host_->module.hostEngine().readFilePiece(key, offset, length, bytes, error,
+                                                              &not_found)) {
+                    if (not_found) {
+                        return std::nullopt;
+                    }
+                    throw std::runtime_error(error);
+                }
+                return std::vector<std::uint8_t>(bytes.begin(), bytes.end());
+            },
+            [this](const std::string& key, const std::string& sha256, std::uint64_t total,
+                   std::uint64_t offset, std::span<const std::uint8_t> data) {
+                std::string response;
+                std::string error;
+                if (!host_->module.hostEngine().submitFilePiece(key, sha256, total, offset, data,
+                                                                response, error)) {
+                    throw std::runtime_error(error);
+                }
+                return response;
+            },
+            [this](const std::string& topic, std::span<const std::uint8_t> wire) {
+                if (!isContextReady()) {
+                    throw std::runtime_error("lan_mesh is not available");
+                }
+                const std::string payload = kindesk::base64Encode(wire);
+                logos::CallError call_err;
+                const std::string reply =
+                    modules().lan_mesh.flood(topic, payload, &call_err, 5000);
+                if (!call_err.ok()) {
+                    throw std::runtime_error(call_err.message.empty() ? "lan_mesh flood failed"
+                                                                      : call_err.message);
+                }
+                if (!reply.empty()) {
+                    throw std::runtime_error(reply);
+                }
+            },
+            [this]() -> std::uint64_t {
+                if (!isContextReady()) {
+                    return 0;
+                }
+                logos::CallError call_err;
+                const std::string text =
+                    modules().lan_mesh.reachablePeers(&call_err, 1500);
+                if (!call_err.ok()) {
+                    return 0;
+                }
+                std::uint64_t count = 0;
+                if (!parseDecimalU64(text, count)) {
+                    throw std::runtime_error("lan_mesh returned an invalid peer count");
+                }
+                return count;
+            },
+            [this]() { return wallClockMs(); }},
+        kindesk::FileSyncConfig{});
+    host_->file_sync->start();
+
     // Background auto-sync: a tick every 2 s plus a wake-up whenever an inbound
     // frame is accepted, so day-to-day use never needs "Sync Now". The hooks
     // never take `host_->mu`, so there is no lock-order inversion with the
@@ -1852,14 +2109,27 @@ bool KinDeskCoreImpl::ensureConfiguredLocked(std::string& error) {
             [this]() {
                 host_->refreshAvailabilityUnlocked(this, false);
                 // Runs on the worker thread, outside the worker's mutex.
-                if (host_->loam_peer_rose.exchange(false, std::memory_order_acq_rel) &&
-                    host_->auto_sync) {
-                    host_->auto_sync->requestCatchup();
+                const bool peer_rose =
+                    host_->loam_peer_rose.exchange(false, std::memory_order_acq_rel) |
+                    host_->lan_peer_rose.exchange(false, std::memory_order_acq_rel);
+                if (peer_rose) {
+                    if (host_->auto_sync) {
+                        host_->auto_sync->requestCatchup();
+                    }
+                    if (host_->file_sync) {
+                        host_->file_sync->wake();
+                    }
                 }
             },
             [this](kindesk::SyncStats& stats, bool& transport_online,
                    std::string& hook_error) {
-                return host_->controller->autoSyncTick(stats, transport_online, hook_error);
+                const kindesk::AutoSyncOutcome outcome =
+                    host_->controller->autoSyncTick(stats, transport_online, hook_error);
+                if (outcome == kindesk::AutoSyncOutcome::Ran && stats.applied > 0 &&
+                    host_->file_sync) {
+                    host_->file_sync->wake();
+                }
+                return outcome;
             },
             [this](std::string& hook_error) {
                 return host_->controller->autoSyncCatchup(hook_error);
@@ -2118,7 +2388,26 @@ std::string KinDeskCoreImpl::syncStatusJson(const std::string& request) {
     document += std::to_string(last_sync_age_ms);
     document += ",\"last_catchup_age_ms\":";
     document += std::to_string(last_catchup_age_ms);
-    document += "}";
+    const kindesk::FileSyncSnapshot files =
+        host_->file_sync ? host_->file_sync->snapshot() : kindesk::FileSyncSnapshot{};
+    document += ",\"files\":{";
+    document += "\"running\":";
+    document += files.running ? "true" : "false";
+    document += ",\"lan_peers\":" + std::to_string(files.lan_peers);
+    document += ",\"files_missing\":" + std::to_string(files.files_missing);
+    document += ",\"files_held_back\":" + std::to_string(files.files_held_back);
+    document += ",\"files_received\":" + std::to_string(files.files_received);
+    document += ",\"files_sent\":" + std::to_string(files.files_sent);
+    document += ",\"bytes_received\":" + std::to_string(files.bytes_received);
+    document += ",\"bytes_sent\":" + std::to_string(files.bytes_sent);
+    document += ",\"active\":";
+    document += files.active ? "true" : "false";
+    document += ",\"no_space\":";
+    document += files.no_space ? "true" : "false";
+    document += ",\"inbox_dropped\":" + std::to_string(files.inbox_dropped);
+    document += ",\"frames_rejected\":" + std::to_string(files.frames_rejected);
+    document += ",\"errors\":" + std::to_string(files.errors);
+    document += "}}";
     return wrapOk(document);
 }
 
@@ -2179,6 +2468,9 @@ std::string KinDeskCoreImpl::initializeHousehold(const std::string& passphrase) 
         engine_error = "the engine is still running and could not be reconfigured";
     } else {
         engine_configured = configureEngineLocked(pass, engine_error);
+    }
+    if (host_->file_sync) {
+        host_->file_sync->wake();
     }
     if (!engine_configured) {
         return std::string("{\"ok\":true,\"engine_configured\":false,\"engine_error\":\"") +
@@ -2259,6 +2551,9 @@ std::string KinDeskCoreImpl::unlockSession(const std::string& passphrase) {
         engine_error = "the engine is still running and could not be reconfigured";
     } else {
         engine_configured = configureEngineLocked(pass, engine_error);
+    }
+    if (host_->file_sync) {
+        host_->file_sync->wake();
     }
     return std::string("{\"ok\":true,\"engine_configured\":") +
            (engine_configured ? "true" : "false") + ",\"session_token\":\"" +

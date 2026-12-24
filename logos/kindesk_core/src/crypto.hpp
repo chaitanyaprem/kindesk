@@ -223,6 +223,9 @@ bool deriveBackupSubKey(const EpochKey& epoch_key, SubKey& out, std::string* err
 /// Messaging/sync epoch key for `epoch_key.epoch`.
 bool deriveSyncSubKey(const EpochKey& epoch_key, SubKey& out, std::string* error_out);
 
+/// File-transfer epoch key for `epoch_key.epoch`: independent of the sync key.
+bool deriveFileSubKey(const EpochKey& epoch_key, SubKey& out, std::string* error_out);
+
 /// AEAD key that seals a `KDB1` backup pointer: `HKDF-SHA256` over an epoch
 /// key with the domain label `"kindesk/backup-pointer/v1"`.
 bool deriveBackupPointerKey(const EpochKey& epoch_key, SecretKey32& key_out,
@@ -358,6 +361,8 @@ enum class EnvelopeKind : std::uint8_t {
     /// SubKey. Never leaves the device: it is never uploaded to Storage and
     /// never published to Messaging.
     LocalKeyringState = 5,
+    /// One KDF1 file-transfer frame payload, sealed under the file subkey.
+    FilePiece = 6,
 };
 
 struct EnvelopeHeader {

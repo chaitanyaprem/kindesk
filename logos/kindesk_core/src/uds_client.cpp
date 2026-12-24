@@ -31,6 +31,43 @@ constexpr std::size_t kReadChunkBytes = 8192;
 // short cadence (bounded by the request deadline) is cheaper than a busy loop.
 constexpr int kConnectRetryDelayMs = 5;
 
+bool isValidFileSyncKey(const std::string& key) {
+    std::size_t prefix = 0;
+    if (key.compare(0, 9, "original:") == 0) {
+        prefix = 9;
+    } else if (key.compare(0, 5, "page:") == 0) {
+        prefix = 5;
+    } else if (key.compare(0, 6, "dicom:") == 0) {
+        prefix = 6;
+    } else {
+        return false;
+    }
+    if (key.size() != prefix + 36) {
+        return false;
+    }
+    for (std::size_t i = prefix; i < key.size(); ++i) {
+        const char c = key[i];
+        const bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+                        (c >= 'A' && c <= 'F') || c == '-';
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool isLowerHex64Text(const std::string& value) {
+    if (value.size() != 64) {
+        return false;
+    }
+    for (const char c : value) {
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+            return false;
+        }
+    }
+    return true;
+}
+
 using Clock = std::chrono::steady_clock;
 
 static_assert(UdsControlClient::kMaxSocketPathBytes < sizeof(sockaddr_un::sun_path),
@@ -782,9 +819,119 @@ HttpResponse UdsControlClient::triggerSyncGenesis() {
                            std::max(max_response_bytes_, kSyncMaxResponseBytes));
 }
 
+HttpResponse UdsControlClient::listMissingFiles(const std::string& after, int limit) {
+    HttpResponse response;
+    if (!after.empty() && !isValidFileSyncKey(after)) {
+        response.error = "invalid file key";
+        return response;
+    }
+    if (limit < 1 || limit > kFileMissingMaxLimit) {
+        response.error = "file missing limit must be between 1 and " +
+                         std::to_string(kFileMissingMaxLimit);
+        return response;
+    }
+    std::string path = "/sync/files/missing?limit=" + std::to_string(limit);
+    if (!after.empty()) {
+        path += "&after=" + after;
+    }
+    return requestWithBody("GET", path, std::string(), false,
+                           std::max(timeout_ms_, kSyncTimeoutMs),
+                           std::max(max_response_bytes_, kSyncMaxResponseBytes));
+}
+
+HttpResponse UdsControlClient::describeFiles(const std::vector<std::string>& keys) {
+    HttpResponse response;
+    if (keys.empty() || keys.size() > kFileDescribeMaxKeys) {
+        response.error = "describe requires between 1 and " +
+                         std::to_string(kFileDescribeMaxKeys) + " keys";
+        return response;
+    }
+    std::string body = "{\"keys\":[";
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+        if (!isValidFileSyncKey(keys[i])) {
+            response.error = "invalid file key";
+            return response;
+        }
+        if (i != 0) {
+            body += ",";
+        }
+        body += "\"" + keys[i] + "\"";
+    }
+    body += "]}";
+    return requestWithBody("POST", "/sync/files/describe", body, true,
+                           std::max(timeout_ms_, kSyncTimeoutMs),
+                           std::max(max_response_bytes_, kSyncMaxResponseBytes));
+}
+
+HttpResponse UdsControlClient::readFilePiece(const std::string& key, std::uint64_t offset,
+                                             std::uint32_t length) {
+    HttpResponse response;
+    if (!isValidFileSyncKey(key)) {
+        response.error = "invalid file key";
+        return response;
+    }
+    if (length < 1 || length > kFilePieceMaxBytes) {
+        response.error = "file piece length is out of range";
+        return response;
+    }
+    const std::string path = "/sync/files/piece?key=" + key +
+                             "&offset=" + std::to_string(offset) +
+                             "&length=" + std::to_string(length);
+    return requestWithBody("GET", path, std::string(), false,
+                           std::max(timeout_ms_, kSyncTimeoutMs), kFilePieceMaxBytes);
+}
+
+HttpResponse UdsControlClient::submitFilePiece(const std::string& key,
+                                               const std::string& sha256,
+                                               std::uint64_t total, std::uint64_t offset,
+                                               std::span<const std::uint8_t> body) {
+    const std::string bytes(body.begin(), body.end());
+    return submitFilePiece(key, sha256, total, offset, bytes);
+}
+
+HttpResponse UdsControlClient::submitFilePiece(const std::string& key,
+                                               const std::string& sha256,
+                                               std::uint64_t total, std::uint64_t offset,
+                                               const std::string& body) {
+    HttpResponse response;
+    if (!isValidFileSyncKey(key)) {
+        response.error = "invalid file key";
+        return response;
+    }
+    if (!isLowerHex64Text(sha256)) {
+        response.error = "invalid file sha256";
+        return response;
+    }
+    if (total == 0) {
+        response.error = "file total must be positive";
+        return response;
+    }
+    if (body.size() > kFilePieceMaxBytes) {
+        response.error = "file piece body exceeds the 1 MiB cap";
+        return response;
+    }
+    const std::string path = "/sync/files/piece?key=" + key + "&sha256=" + sha256 +
+                             "&total=" + std::to_string(total) +
+                             "&offset=" + std::to_string(offset);
+    return requestWithBodyContentType("POST", path, body, "application/octet-stream",
+                                      std::max(timeout_ms_, kSyncTimeoutMs),
+                                      std::max(max_response_bytes_, kSyncMaxResponseBytes));
+}
+
 HttpResponse UdsControlClient::requestWithBody(const char* method, const std::string& path,
                                                const std::string& body, bool json_content_type,
                                                int timeout_ms, std::size_t max_response_bytes) {
+    return requestWithBodyContentType(method, path, body,
+                                      json_content_type ? "application/json" : nullptr,
+                                      timeout_ms, max_response_bytes);
+}
+
+HttpResponse UdsControlClient::requestWithBodyContentType(const char* method,
+                                                          const std::string& path,
+                                                          const std::string& body,
+                                                          const char* content_type,
+                                                          int timeout_ms,
+                                                          std::size_t max_response_bytes) {
     HttpResponse response;
 
     std::string error;
@@ -853,8 +1000,10 @@ HttpResponse UdsControlClient::requestWithBody(const char* method, const std::st
     request_text += bearer_token_;
     request_text += "\r\nConnection: close\r\n";
     if (has_body) {
-        if (json_content_type) {
-            request_text += "Content-Type: application/json\r\n";
+        if (content_type != nullptr && content_type[0] != '\0') {
+            request_text += "Content-Type: ";
+            request_text += content_type;
+            request_text += "\r\n";
         }
         request_text += "Content-Length: " + std::to_string(body.size()) + "\r\n";
     }

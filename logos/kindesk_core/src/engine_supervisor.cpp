@@ -754,7 +754,15 @@ bool EngineSupervisor::isRunning() const {
     return isRunningLocked();
 }
 
+void EngineSupervisor::setRunningForTesting(bool running) {
+    std::lock_guard<std::mutex> lock(mu_);
+    test_running_ = running ? 1 : 0;
+}
+
 bool EngineSupervisor::isRunningLocked() const {
+    if (test_running_ >= 0) {
+        return test_running_ != 0;
+    }
     if (pid_ <= 0) {
         return false;
     }
@@ -1378,6 +1386,171 @@ bool EngineSupervisor::triggerSyncGenesis(std::string& response_out,
     }
     response_out = std::move(response.body);
     return true;
+}
+
+bool EngineSupervisor::listMissingFiles(const std::string& after, int limit,
+                                        std::string& json_out, std::string& error_out) const {
+    json_out.clear();
+    error_out.clear();
+    std::string uds_path;
+    std::string token;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!isRunningLocked()) {
+            error_out = "engine is not running";
+            return false;
+        }
+        uds_path = resolvedUdsPathLocked();
+        token = control_token_;
+    }
+    const ScopedTokenWipe token_wipe(token);
+    UdsControlClient client(uds_path, token);
+    client.setTimeoutMs(UdsControlClient::kSyncTimeoutMs);
+    client.setMaxResponseBytes(UdsControlClient::kSyncMaxResponseBytes);
+    HttpResponse response = client.listMissingFiles(after, limit);
+    if (!response.error.empty()) {
+        error_out = "control file missing-list failed: " + response.error;
+        wipeString(response.body);
+        return false;
+    }
+    if (response.status_code != 200) {
+        error_out = "control file missing-list returned HTTP " +
+                    std::to_string(response.status_code);
+        wipeString(response.body);
+        return false;
+    }
+    json_out = std::move(response.body);
+    return true;
+}
+
+bool EngineSupervisor::describeFiles(const std::vector<std::string>& keys,
+                                     std::string& json_out, std::string& error_out) const {
+    json_out.clear();
+    error_out.clear();
+    std::string uds_path;
+    std::string token;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!isRunningLocked()) {
+            error_out = "engine is not running";
+            return false;
+        }
+        uds_path = resolvedUdsPathLocked();
+        token = control_token_;
+    }
+    const ScopedTokenWipe token_wipe(token);
+    UdsControlClient client(uds_path, token);
+    client.setTimeoutMs(UdsControlClient::kSyncTimeoutMs);
+    client.setMaxResponseBytes(UdsControlClient::kSyncMaxResponseBytes);
+    HttpResponse response = client.describeFiles(keys);
+    if (!response.error.empty()) {
+        error_out = "control file describe failed: " + response.error;
+        wipeString(response.body);
+        return false;
+    }
+    if (response.status_code != 200) {
+        error_out = "control file describe returned HTTP " +
+                    std::to_string(response.status_code);
+        wipeString(response.body);
+        return false;
+    }
+    json_out = std::move(response.body);
+    return true;
+}
+
+bool EngineSupervisor::readFilePiece(const std::string& key, std::uint64_t offset,
+                                     std::uint32_t length, std::string& bytes_out,
+                                     std::string& error_out,
+                                     bool* not_found_out) const {
+    bytes_out.clear();
+    error_out.clear();
+    if (not_found_out != nullptr) {
+        *not_found_out = false;
+    }
+    std::string uds_path;
+    std::string token;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!isRunningLocked()) {
+            error_out = "engine is not running";
+            return false;
+        }
+        uds_path = resolvedUdsPathLocked();
+        token = control_token_;
+    }
+    const ScopedTokenWipe token_wipe(token);
+    UdsControlClient client(uds_path, token);
+    client.setTimeoutMs(UdsControlClient::kSyncTimeoutMs);
+    client.setMaxResponseBytes(UdsControlClient::kFilePieceMaxBytes);
+    HttpResponse response = client.readFilePiece(key, offset, length);
+    if (!response.error.empty()) {
+        error_out = "control file piece read failed: " + response.error;
+        wipeString(response.body);
+        return false;
+    }
+    if (response.status_code == 404) {
+        if (not_found_out != nullptr) {
+            *not_found_out = true;
+        }
+        error_out = "file not held";
+        wipeString(response.body);
+        return false;
+    }
+    if (response.status_code != 200) {
+        error_out = "control file piece read returned HTTP " +
+                    std::to_string(response.status_code);
+        wipeString(response.body);
+        return false;
+    }
+    bytes_out = std::move(response.body);
+    return true;
+}
+
+bool EngineSupervisor::submitFilePiece(const std::string& key, const std::string& sha256,
+                                       std::uint64_t total, std::uint64_t offset,
+                                       std::span<const std::uint8_t> body,
+                                       std::string& response_out, std::string& error_out) const {
+    response_out.clear();
+    error_out.clear();
+    std::string uds_path;
+    std::string token;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!isRunningLocked()) {
+            error_out = "engine is not running";
+            return false;
+        }
+        uds_path = resolvedUdsPathLocked();
+        token = control_token_;
+    }
+    const ScopedTokenWipe token_wipe(token);
+    UdsControlClient client(uds_path, token);
+    client.setTimeoutMs(UdsControlClient::kSyncTimeoutMs);
+    client.setMaxResponseBytes(UdsControlClient::kSyncMaxResponseBytes);
+    HttpResponse response = client.submitFilePiece(key, sha256, total, offset, body);
+    if (!response.error.empty()) {
+        error_out = "control file piece submit failed: " + response.error;
+        wipeString(response.body);
+        return false;
+    }
+    if (response.status_code != 200) {
+        error_out = "control file piece submit returned HTTP " +
+                    std::to_string(response.status_code);
+        wipeString(response.body);
+        return false;
+    }
+    response_out = std::move(response.body);
+    return true;
+}
+
+bool EngineSupervisor::submitFilePiece(const std::string& key, const std::string& sha256,
+                                       std::uint64_t total, std::uint64_t offset,
+                                       const std::string& body, std::string& response_out,
+                                       std::string& error_out) const {
+    return submitFilePiece(key, sha256, total, offset,
+                           std::span<const std::uint8_t>(
+                               reinterpret_cast<const std::uint8_t*>(body.data()), body.size()),
+                           response_out, error_out);
 }
 
 }  // namespace kindesk

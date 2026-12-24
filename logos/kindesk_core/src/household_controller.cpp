@@ -3015,6 +3015,172 @@ AutoSyncOutcome HouseholdController::autoSyncCatchup(std::string& error_out) {
     return AutoSyncOutcome::Ran;
 }
 
+AutoSyncOutcome HouseholdController::fileSyncReady(std::string& lan_topic_out,
+                                                   std::string& own_pub_hex_out,
+                                                   std::uint64_t& session_gen_out) {
+    lan_topic_out.clear();
+    own_pub_hex_out.clear();
+    session_gen_out = 0;
+    std::lock_guard<std::mutex> guard(mu_);
+    if (expireIfIdleLocked() || session_token_.empty()) {
+        return AutoSyncOutcome::Locked;
+    }
+    if (!joined_) {
+        return AutoSyncOutcome::NotJoined;
+    }
+    if (supervisor_ == nullptr || !supervisor_->isRunning()) {
+        return AutoSyncOutcome::EngineStopped;
+    }
+    const std::string topic = formatFileSyncLanTopic(topic_id_hex_);
+    if (topic.empty()) {
+        return AutoSyncOutcome::Unavailable;
+    }
+    lan_topic_out = topic;
+    own_pub_hex_out = toHex(std::span<const std::uint8_t>(
+        identity_.ed25519PublicKey().data(), identity_.ed25519PublicKey().size()));
+    {
+        std::lock_guard<std::mutex> token_guard(token_mu_);
+        session_gen_out = fast_session_gen_;
+    }
+    return AutoSyncOutcome::Ran;
+}
+
+bool HouseholdController::sealFileFrame(
+    std::uint64_t session_gen,
+    const std::array<std::uint8_t, kFileRequestIdBytes>& request_id,
+    std::span<const std::uint8_t> plaintext, std::vector<std::uint8_t>& wire_out,
+    std::string& error_out) {
+    wire_out.clear();
+    error_out.clear();
+    std::lock_guard<std::mutex> guard(mu_);
+    if (expireIfIdleLocked() || session_token_.empty()) {
+        return setError(error_out, "no unlocked session");
+    }
+    std::uint64_t current_gen = 0;
+    {
+        std::lock_guard<std::mutex> token_guard(token_mu_);
+        current_gen = fast_session_gen_;
+    }
+    if (session_gen == 0 || current_gen != session_gen) {
+        return setError(error_out, "session generation changed");
+    }
+    if (!joined_ || active_epoch_ == 0) {
+        return setError(error_out, "this device has not joined a household");
+    }
+    const EpochKey* epoch_key = keyring_.find(active_epoch_);
+    if (epoch_key == nullptr) {
+        return setError(error_out, "the active epoch key is not held");
+    }
+    if (plaintext.empty() || plaintext.size() > kMaxPaddedPlaintextBytes) {
+        return setError(error_out, "file frame plaintext size is out of range");
+    }
+    const std::uint8_t raw_type = plaintext[0];
+    if (raw_type < static_cast<std::uint8_t>(FileFrameType::Want) ||
+        raw_type > static_cast<std::uint8_t>(FileFrameType::Piece)) {
+        return setError(error_out, "file frame type is out of range");
+    }
+    const FileFrameType type = static_cast<FileFrameType>(raw_type);
+    std::size_t padded_size = 0;
+    if (!filePaddedPlaintextSize(plaintext.size(), type, padded_size)) {
+        return setError(error_out, "file frame exceeds the maximum wire size");
+    }
+    SubKey file_key;
+    std::string derive_error;
+    if (!deriveFileSubKey(*epoch_key, file_key, &derive_error)) {
+        return setError(error_out, derive_error);
+    }
+    const std::string aad = "kindesk:files:" + topic_id_hex_ + ":" +
+                            toHex(std::span<const std::uint8_t>(request_id.data(),
+                                                                request_id.size()));
+    std::vector<std::uint8_t> sealed;
+    std::string seal_error;
+    if (!sealEnvelope(file_key, EnvelopeKind::FilePiece, plaintext, padded_size, aad, sealed,
+                      &seal_error)) {
+        return setError(error_out, seal_error);
+    }
+    std::string wire_error;
+    if (!encodeFileWireFrame(identity_, topic_id_hex_, request_id, active_epoch_,
+                             std::span<const std::uint8_t>(sealed.data(), sealed.size()),
+                             wire_out, &wire_error)) {
+        wire_out.clear();
+        return setError(error_out, wire_error);
+    }
+    return true;
+}
+
+bool HouseholdController::openFileFrame(std::uint64_t session_gen,
+                                        std::span<const std::uint8_t> wire,
+                                        OpenedFileFrame& out, std::string& error_out) {
+    out = OpenedFileFrame{};
+    error_out.clear();
+    std::lock_guard<std::mutex> guard(mu_);
+    if (expireIfIdleLocked() || session_token_.empty()) {
+        return setError(error_out, "no unlocked session");
+    }
+    std::uint64_t current_gen = 0;
+    {
+        std::lock_guard<std::mutex> token_guard(token_mu_);
+        current_gen = fast_session_gen_;
+    }
+    if (session_gen == 0 || current_gen != session_gen) {
+        return setError(error_out, "session generation changed");
+    }
+    if (!joined_ || active_epoch_ == 0) {
+        return setError(error_out, "this device has not joined a household");
+    }
+    FileWireFrame wire_frame;
+    std::string error;
+    if (!parseFileWireFrame(wire, wire_frame, &error)) {
+        return setError(error_out, error);
+    }
+    if (!trusted_peers_.isCurrentlyActive(wire_frame.sender_ed25519)) {
+        return setError(error_out, "file frame signer is not a currently active trusted peer");
+    }
+    const std::uint32_t min_epoch = store_ ? store_->minAllowedEpoch() : 1;
+    if (wire_frame.epoch < min_epoch) {
+        return setError(error_out, "file frame epoch is below the minimum allowed epoch");
+    }
+    const EpochKey* epoch_key = keyring_.find(wire_frame.epoch);
+    if (epoch_key == nullptr) {
+        return setError(error_out, "this device does not hold the file frame's epoch key");
+    }
+    if (!verifyFileWireFrameSignature(topic_id_hex_, wire, wire_frame, &error)) {
+        return setError(error_out, error);
+    }
+    SubKey file_key;
+    if (!deriveFileSubKey(*epoch_key, file_key, &error)) {
+        return setError(error_out, error);
+    }
+    const std::string aad = "kindesk:files:" + topic_id_hex_ + ":" +
+                            toHex(std::span<const std::uint8_t>(wire_frame.request_id.data(),
+                                                                wire_frame.request_id.size()));
+    SecretBytes plaintext;
+    if (!unsealEnvelope(file_key, EnvelopeKind::FilePiece, wire_frame.sealed_envelope, aad,
+                        plaintext, &error)) {
+        return setError(error_out, error);
+    }
+    if (!decodeFilePlaintext(plaintext.view(), out, &error)) {
+        out = OpenedFileFrame{};
+        return setError(error_out, error);
+    }
+    // Use the injected clock when a caller supplied one (tests and
+    // deterministic hosts), otherwise the shared wall-clock used by RBSR/KDB1.
+    const std::uint64_t now = config_.now_ms_fn ? nowMsLocked() : wallClockMs();
+    const std::uint64_t skew = out.timestamp_ms > now ? out.timestamp_ms - now : now - out.timestamp_ms;
+    if (skew > kRbsrMaxClockSkewMs) {
+        out = OpenedFileFrame{};
+        return setError(error_out, "file frame timestamp is outside the allowed clock skew");
+    }
+    if (!out.addressedTo(identity_.ed25519PublicKey())) {
+        out = OpenedFileFrame{};
+        return setError(error_out, "file frame is addressed to another device");
+    }
+    out.request_id = wire_frame.request_id;
+    out.sender_ed25519 = wire_frame.sender_ed25519;
+    out.epoch = wire_frame.epoch;
+    return true;
+}
+
 SyncEngine* HouseholdController::syncEngineForTesting() {
     std::lock_guard<std::mutex> guard(mu_);
     expireIfIdleLocked();

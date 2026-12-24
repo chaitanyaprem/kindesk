@@ -25,6 +25,7 @@ import type {
   DicomStudyPayload,
   DoctorBrief,
   DocumentDetailResponse,
+  DocumentFiles,
   DocumentPatchBody,
   DocumentRecord,
   DocumentSearchResponse,
@@ -422,6 +423,12 @@ export const unlockDocument = (memberId: string, docId: string, password: string
 export const reextractDocument = (memberId: string, docId: string) =>
   request<{ document: DocumentRecord; status: string }>(
     `/api/members/${encodeURIComponent(memberId)}/documents/${encodeURIComponent(docId)}/reextract`,
+    { method: 'POST' },
+  )
+
+export const downloadDocumentFiles = (memberId: string, docId: string) =>
+  request<DocumentFiles>(
+    `/api/members/${encodeURIComponent(memberId)}/documents/${encodeURIComponent(docId)}/files/download`,
     { method: 'POST' },
   )
 

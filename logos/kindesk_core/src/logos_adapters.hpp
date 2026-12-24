@@ -278,6 +278,12 @@ std::string base64Encode(std::span<const std::uint8_t> bytes);
 bool decodeLoamPayload(const std::string& payload_b64, std::vector<std::uint8_t>& out,
                        std::string& error_out);
 
+/// Generic base64 decode used by the `lan_mesh` file-frame path. Unlike
+/// `decodeLoamPayload`, it accepts any opaque payload (KDF1 is up to 1 MiB) and
+/// only enforces `max_bytes`; it does not inspect wire magic or double-peel.
+bool decodeLanMeshPayload(const std::string& payload_b64, std::vector<std::uint8_t>& out,
+                          std::size_t max_bytes, std::string& error_out);
+
 /// The same `frameId` `loam_core` dedups by: lowercase hex of the first 16
 /// bytes of `sha256(content_topic ‖ 0x00 ‖ bytes)`. Used as the Delivery
 /// bridge's dedup key so a frame seen on two loam bearers folds once.

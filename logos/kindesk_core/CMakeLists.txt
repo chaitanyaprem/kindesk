@@ -41,6 +41,8 @@ add_library(kindesk_core_lib STATIC
   src/household_controller.cpp
   src/auto_sync.cpp
   src/pairing_rendezvous.cpp
+  src/file_frames.cpp
+  src/file_sync_worker.cpp
   src/kindesk_core_module.cpp)
 target_include_directories(kindesk_core_lib PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(kindesk_core_lib PUBLIC Threads::Threads OpenSSL::Crypto)
@@ -257,6 +259,41 @@ foreach(test_name IN LISTS KINDESK_PAIRING_TESTS)
   add_test(NAME ${test_name} COMMAND test_pairing_rendezvous ${test_name})
   set_tests_properties(${test_name} PROPERTIES TIMEOUT 180)
 endforeach()
+
+add_executable(test_file_sync tests/test_file_sync.cpp)
+target_link_libraries(test_file_sync PRIVATE kindesk_core_lib kindesk_strict_warnings)
+target_compile_definitions(test_file_sync PRIVATE
+  KINDESK_PYTHON_BIN="${KINDESK_PYTHON_BIN}"
+  KINDESK_REPO_ROOT="${KINDESK_REPO_ROOT}")
+
+set(KINDESK_FILE_SYNC_TESTS
+  test_codec_round_trip_and_rejections
+  test_file_sizes_and_three_hundred_files
+  test_loss_duplication_and_reordering
+  test_resume_from_partial_after_worker_recreated
+  test_two_sources_with_different_sha_no_thrash
+  test_source_vanishes_mid_file
+  test_lock_mid_transfer_and_idle_expiry
+  test_hostile_frames_ignored_and_counted
+  test_no_space_rejected_not_wanted
+  test_inbox_bounds_and_third_device_ignores_others
+  test_no_plaintext_or_key_on_wire
+  test_threaded_start_stop_during_transfer
+  test_engine_client_binary_404_416_oversize_bad_key
+  test_reports_before_scans_and_requests_are_bounded
+  test_failing_engine_backs_off_then_recovers
+  test_waiting_count_without_peer_and_clock_set_back)
+
+foreach(test_name IN LISTS KINDESK_FILE_SYNC_TESTS)
+  add_test(NAME ${test_name} COMMAND test_file_sync ${test_name})
+  set_tests_properties(${test_name} PROPERTIES TIMEOUT 300)
+endforeach()
+
+if(KINDESK_ENABLE_E2E_TESTS)
+  add_test(NAME test_real_engine_file_transfer_e2e
+           COMMAND test_file_sync test_real_engine_file_transfer_e2e)
+  set_tests_properties(test_real_engine_file_transfer_e2e PROPERTIES TIMEOUT 300)
+endif()
 
 add_executable(test_phase4_gate tests/test_phase4_gate.cpp)
 target_link_libraries(test_phase4_gate PRIVATE kindesk_core_lib kindesk_strict_warnings)

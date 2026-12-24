@@ -30,6 +30,8 @@ logos_module(
         vendor/kindesk_core/household_controller.cpp
         vendor/kindesk_core/auto_sync.cpp
         vendor/kindesk_core/pairing_rendezvous.cpp
+        vendor/kindesk_core/file_frames.cpp
+        vendor/kindesk_core/file_sync_worker.cpp
         vendor/kindesk_core/kindesk_core_module.cpp
     FIND_PACKAGES
         OpenSSL

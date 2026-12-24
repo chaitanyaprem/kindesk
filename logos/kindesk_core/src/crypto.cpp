@@ -237,7 +237,8 @@ bool isKnownKind(std::uint8_t raw) {
            raw == static_cast<std::uint8_t>(EnvelopeKind::BackupManifest) ||
            raw == static_cast<std::uint8_t>(EnvelopeKind::SyncEvent) ||
            raw == static_cast<std::uint8_t>(EnvelopeKind::EpochKeyRecovery) ||
-           raw == static_cast<std::uint8_t>(EnvelopeKind::LocalKeyringState);
+           raw == static_cast<std::uint8_t>(EnvelopeKind::LocalKeyringState) ||
+           raw == static_cast<std::uint8_t>(EnvelopeKind::FilePiece);
 }
 
 }  // namespace
@@ -790,6 +791,16 @@ bool deriveSyncSubKey(const EpochKey& epoch_key, SubKey& out, std::string* error
     std::string info = "kindesk:v1:sync:epoch:";
     appendBe32(info, epoch_key.epoch);
     return deriveSubKeyFromIkm(epoch_key.secret.view(), info, "kindesk:v1:key-id:sync:",
+                               epoch_key.epoch, out, error_out);
+}
+
+bool deriveFileSubKey(const EpochKey& epoch_key, SubKey& out, std::string* error_out) {
+    if (epoch_key.epoch == 0) {
+        return fail(error_out, "epoch must be at least 1");
+    }
+    std::string info = "kindesk:v1:files:epoch:";
+    appendBe32(info, epoch_key.epoch);
+    return deriveSubKeyFromIkm(epoch_key.secret.view(), info, "kindesk:v1:key-id:files:",
                                epoch_key.epoch, out, error_out);
 }
 

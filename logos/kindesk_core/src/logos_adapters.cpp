@@ -31,6 +31,7 @@
 #include <unistd.h>
 
 #include "crypto.hpp"
+#include "file_frames.hpp"
 #include "storage_adapter.hpp"
 #include "sync_engine.hpp"
 
@@ -988,6 +989,36 @@ bool decodeLoamPayload(const std::string& payload_b64, std::vector<std::uint8_t>
     }
     error_out = "loam payload has no KinDesk wire magic";
     return false;
+}
+
+bool decodeLanMeshPayload(const std::string& payload_b64, std::vector<std::uint8_t>& out,
+                          std::size_t max_bytes, std::string& error_out) {
+    out.clear();
+    error_out.clear();
+    if (payload_b64.empty()) {
+        error_out = "empty LAN payload";
+        return false;
+    }
+    if (max_bytes == 0 || max_bytes > kMaxFileFrameBytes) {
+        error_out = "LAN payload cap is out of range";
+        return false;
+    }
+    const std::size_t max_b64 = ((max_bytes + 2) / 3) * 4 + 4;
+    if (payload_b64.size() > max_b64) {
+        error_out = "LAN payload exceeds the size cap";
+        return false;
+    }
+    if (!decodeBase64(payload_b64, out)) {
+        out.clear();
+        error_out = "LAN payload is not valid base64";
+        return false;
+    }
+    if (out.size() > max_bytes) {
+        out.clear();
+        error_out = "LAN payload exceeds the size cap";
+        return false;
+    }
+    return true;
 }
 
 std::string loamFrameHash(const std::string& content_topic,
