@@ -1198,6 +1198,10 @@ struct KinDeskCoreImpl::Host {
             lan_mesh_frame_sub = self->modules().lan_mesh.onFrameReceived(
                 [weak, probe_due](const std::string& topic, const std::string& /*sender_id*/,
                                   const std::string& payload_b64, int64_t /*ts*/) {
+                    // lan_mesh reports every app's frames; most are not files.
+                    if (topic.rfind("/kindesk-files/", 0) != 0) {
+                        return;
+                    }
                     if (probe_due) {
                         probe_due->store(true, std::memory_order_release);
                     }
@@ -2125,8 +2129,9 @@ bool KinDeskCoreImpl::ensureConfiguredLocked(std::string& error) {
                    std::string& hook_error) {
                 const kindesk::AutoSyncOutcome outcome =
                     host_->controller->autoSyncTick(stats, transport_online, hook_error);
-                if (outcome == kindesk::AutoSyncOutcome::Ran && stats.applied > 0 &&
-                    host_->file_sync) {
+                // Records applied while polling count only as `received`.
+                if (outcome == kindesk::AutoSyncOutcome::Ran &&
+                    (stats.applied > 0 || stats.received > 0) && host_->file_sync) {
                     host_->file_sync->wake();
                 }
                 return outcome;

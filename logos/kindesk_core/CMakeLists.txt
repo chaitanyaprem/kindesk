@@ -282,6 +282,7 @@ set(KINDESK_FILE_SYNC_TESTS
   test_engine_client_binary_404_416_oversize_bad_key
   test_reports_before_scans_and_requests_are_bounded
   test_failing_engine_backs_off_then_recovers
+  test_approved_scan_starts_within_seconds
   test_waiting_count_without_peer_and_clock_set_back)
 
 foreach(test_name IN LISTS KINDESK_FILE_SYNC_TESTS)
