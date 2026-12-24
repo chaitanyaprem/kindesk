@@ -2631,3 +2631,73 @@ def test_reextract_from_not_analyzed_completes(app, settings, passphrase):
         detail = client.get(f"/api/members/{member_id}/documents/{doc_id}").json()
         assert detail["document"]["status"] == "completed"
         assert detail["biomarkers"]
+
+
+def test_not_analyzed_status_syncs_to_second_vault(app, settings, passphrase, tmp_path):
+    from backend.db import get_connection, init_db
+    from backend.sync_fold import apply_sync_events, list_sync_events
+    from backend.vault import init_vault
+
+    router, _ = make_failover_router(
+        settings,
+        [
+            httpx.ConnectError("primary down"),
+            httpx.ConnectError("secondary down"),
+            httpx.ConnectError("fallback down"),
+        ],
+    )
+    app.state.llm_router = router
+    app.state.ingestion_worker.llm_router = router
+    with TestClient(app) as client:
+        assert client.post("/api/auth/login", json={"passphrase": passphrase}).status_code == 200
+        member_id = create_member(client)
+        resp = upload(
+            client, member_id, "sync_status.pdf",
+            synthetic_pdf(["Hemoglobin 13.5 g/dL", "FBS 102 mg/dL"]),
+        )
+        doc_id = resp.json()["document"]["id"]
+        assert wait_terminal(client, member_id, doc_id)["document"]["status"] == "not_analyzed"
+
+    conn_a = get_connection(settings.db_path)
+    try:
+        doc_uid = conn_a.execute(
+            "SELECT sync_uid FROM documents WHERE id = ?", (doc_id,)
+        ).fetchone()["sync_uid"]
+        events: list[dict] = []
+        after = 0
+        while True:
+            page = list_sync_events(conn_a, after_seq=after, limit=1000)
+            events.extend(page["events"])
+            after = page["last_seq"]
+            if not page["has_more"]:
+                break
+    finally:
+        conn_a.close()
+
+    patches = [
+        json.loads(event["payload"])
+        for event in events
+        if event["kind"] == "entity.patch"
+        and json.loads(event["payload"]).get("table") == "documents"
+        and json.loads(event["payload"]).get("fields", {}).get("status") == "not_analyzed"
+    ]
+    assert patches, "no entity.patch carrying not_analyzed was emitted"
+    assert patches[-1]["fields"]["error_message"] is None
+
+    second_dir = tmp_path / "second-vault"
+    init_vault(second_dir)
+    init_db(second_dir / "kindesk.db")
+    conn_b = get_connection(second_dir / "kindesk.db")
+    try:
+        result = apply_sync_events(conn_b, events, data_dir=second_dir)
+        assert result["rejected"] == 0, result
+        row = conn_b.execute(
+            "SELECT status, error_message FROM documents WHERE sync_uid = ?",
+            (doc_uid,),
+        ).fetchone()
+        assert row is not None
+        assert row["status"] == "not_analyzed"
+        assert row["error_message"] is None
+    finally:
+        conn_b.close()
+

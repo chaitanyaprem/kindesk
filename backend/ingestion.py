@@ -1765,6 +1765,10 @@ class IngestionWorker:
                     " updated_at = ? WHERE id = ?",
                     (now, doc_id),
                 )
+                # The saved-not-analysed state is part of the synced document state.
+                emit_local_patch(
+                    conn, "documents", doc_id, ("status", "error_message")
+                )
                 conn.commit()
             finally:
                 conn.close()

@@ -48,7 +48,7 @@ ENCRYPTED_PASSWORD = "SyntheticPw-2026"
 WRONG_PASSWORD = "SyntheticWrong-2026"
 SYNTHETIC_MEMBER_NAME = "Phase4 Synthetic Patient"
 BROWSER_BASE_URL = "http://127.0.0.1:8770"
-TERMINAL_DOC_STATES = ("completed", "failed", "password_required")
+TERMINAL_DOC_STATES = ("completed", "failed", "not_analyzed", "password_required")
 
 
 # ---------------------------------------------------------------------------

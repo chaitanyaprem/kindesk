@@ -77,7 +77,7 @@ from backend.sync_fold import emit_local_upsert, format_hlc  # noqa: E402
 SYNTHETIC_MEMBER_NAME = "Gate Synthetic Patient"
 ENCRYPTED_PASSWORD = "SyntheticGatePw-2026"
 WRONG_PASSWORD = "SyntheticGateWrong-2026"
-TERMINAL_DOC_STATES = ("completed", "failed", "password_required")
+TERMINAL_DOC_STATES = ("completed", "failed", "not_analyzed", "password_required")
 BENCH_ITERATIONS = 20
 EMERGENCY_BUDGET_MS = 200.0
 POLL_TIMEOUT_SECONDS = 120.0
