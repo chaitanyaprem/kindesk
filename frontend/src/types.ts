@@ -139,6 +139,7 @@ export type DocumentStatus =
   | 'password_required'
   | 'completed'
   | 'failed'
+  | 'not_analyzed'
   | string
 
 export interface DocumentRecord {
@@ -359,7 +360,7 @@ export interface DocumentSearchResponse {
 }
 
 export interface SseIngestEvent {
-  type: 'status' | 'password_required' | 'completed' | 'failed' | string
+  type: 'status' | 'password_required' | 'completed' | 'failed' | 'not_analyzed' | string
   state?: string
   stage?: string | null
   progress?: number | null

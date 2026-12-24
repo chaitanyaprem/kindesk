@@ -238,6 +238,7 @@ const STAGE_LABEL: Record<string, string> = {
   normalizing: 'Normalizing biomarkers (LOINC · UCUM)',
   done: 'Done',
   failed: 'Extraction failed',
+  not_analyzed: 'Saved, not analysed',
   awaiting_password: 'Waiting for the PDF password',
 }
 
@@ -315,6 +316,9 @@ function DocStatusPill({ status }: { status: string }) {
         <AlertTriangle size={10} /> Failed
       </span>
     )
+  }
+  if (status === 'not_analyzed') {
+    return <span className="kd-badge kd-badge-neutral">Saved</span>
   }
   return <span className="kd-badge kd-badge-neutral">{status}</span>
 }
@@ -1974,7 +1978,7 @@ export function ReportsStudioView(props: Props) {
             const data = ev.data as SseIngestEvent
             if (data.stage) setLiveStage(STAGE_LABEL[data.stage] ?? data.stage)
             if (typeof data.progress === 'number') setLiveProgress(data.progress)
-            if (['completed', 'failed', 'password_required'].includes(ev.event)) void finish()
+            if (['completed', 'failed', 'not_analyzed', 'password_required'].includes(ev.event)) void finish()
           },
           controller.signal,
         )
@@ -2681,7 +2685,10 @@ export function ReportsStudioView(props: Props) {
                   >
                     <Pencil size={12} /> {editing ? 'Close editor' : 'Edit details'}
                   </button>
-                  {!dicomMode && (doc.status === 'completed' || doc.status === 'failed') && (
+                  {!dicomMode &&
+                    (doc.status === 'completed' ||
+                      doc.status === 'failed' ||
+                      doc.status === 'not_analyzed') && (
                     <button
                       className="kd-btn kd-btn-ghost px-3 py-1 text-xs"
                       disabled={reextracting}
@@ -2954,10 +2961,22 @@ export function ReportsStudioView(props: Props) {
               </div>
             )}
 
+            {/* Saved but not analysed (no LLM server reachable) */}
+            {doc.status === 'not_analyzed' && (
+              <div className="kd-card p-4 text-sm" role="status">
+                <p className="font-semibold">Saved, not analysed</p>
+                <p className="mt-1 text-ink2">
+                  You can read this report, but no AI server was reachable, so its values were not
+                  extracted. Start one and choose Re-extract, or add details by hand.
+                </p>
+              </div>
+            )}
+
             {/* =================================================== LAB / REPORT MODE */}
-            {reportMode && doc.status === 'completed' && (
+            {reportMode && (doc.status === 'completed' || doc.status === 'not_analyzed') && (
               <>
                 {/* Plain-English summary */}
+                {doc.status === 'completed' && (
                 <div
                   className="rounded-2xl border p-5"
                   style={{
@@ -2972,6 +2991,7 @@ export function ReportsStudioView(props: Props) {
                     {doc.summary ?? 'Summary pending — finish processing to see the plain-English walkthrough.'}
                   </p>
                 </div>
+                )}
 
                 {/* Source document pages */}
                 {pageCount > 0 && (
@@ -3089,6 +3109,8 @@ export function ReportsStudioView(props: Props) {
                 )}
 
                 {/* Extracted biomarkers table */}
+                {doc.status === 'completed' && (
+                <>
                 <div className="kd-card p-5">
                   <h2 className="text-[11px] font-semibold uppercase tracking-[0.18em] text-ink3">
                     Extracted biomarkers · click any value to verify or edit
@@ -3219,6 +3241,8 @@ export function ReportsStudioView(props: Props) {
                       ))}
                     </div>
                   </div>
+                )}
+                </>
                 )}
               </>
             )}

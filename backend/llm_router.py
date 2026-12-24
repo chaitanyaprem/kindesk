@@ -290,6 +290,10 @@ def _split_inline_thinking(content: str | None) -> tuple[str, str]:
 # Router
 # ---------------------------------------------------------------------------
 
+class LLMUnavailableError(RuntimeError):
+    """No configured LLM tier was reachable at the connection level."""
+
+
 _FAILOVER_EXCEPTIONS = (
     httpx.ConnectTimeout,
     httpx.ConnectError,
@@ -299,6 +303,11 @@ _FAILOVER_EXCEPTIONS = (
     httpx.WriteTimeout,
     httpx.PoolTimeout,
     httpx.RemoteProtocolError,
+)
+
+_UNAVAILABLE_EXCEPTIONS = (
+    httpx.ConnectTimeout,
+    httpx.ConnectError,
 )
 
 
@@ -441,6 +450,7 @@ class LLMRouter:
         temperature: float = 0.2,
     ) -> dict:
         last_reason = "no tiers configured"
+        unavailable = True
         candidates = self._candidates(require_vision, for_chat=False)
         for position, tier in enumerate(candidates):
             tier_messages = self._prepare_messages_for_tier(messages, tier)
@@ -456,9 +466,12 @@ class LLMRouter:
             try:
                 resp = await self._post_chat(tier, payload)
             except _FAILOVER_EXCEPTIONS as exc:
+                if not isinstance(exc, _UNAVAILABLE_EXCEPTIONS):
+                    unavailable = False
                 self._record_failover(tier, f"{type(exc).__name__}: {exc}")
                 last_reason = f"{tier.name}: {type(exc).__name__}"
                 continue
+            unavailable = False
             reason = self._failover_reason_for_status(
                 tier, resp, is_final=position == len(candidates) - 1
             )
@@ -487,6 +500,8 @@ class LLMRouter:
                 "tool_calls": msg.get("tool_calls"),
                 "raw": data,
             }
+        if unavailable:
+            raise LLMUnavailableError(f"all LLM tiers failed (last: {last_reason})")
         raise RuntimeError(f"all LLM tiers failed (last: {last_reason})")
 
     # -- streaming -----------------------------------------------------------
