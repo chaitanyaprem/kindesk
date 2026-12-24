@@ -32,6 +32,24 @@ import tarfile
 from pathlib import Path, PurePosixPath
 
 
+# Modules other Basecamp apps use too. A newer copy already installed is kept.
+SHARED_MODULES = frozenset({"loam_core", "lan_mesh"})
+
+
+def version_key(text: str) -> tuple[int, ...]:
+    """Numeric part of a dotted version ("0.10.0-rc1" -> (0, 10, 0))."""
+    return tuple(int(part) for part in re.match(r"[0-9.]*", text)[0].split(".") if part)
+
+
+def newer_installed_version(target: Path, version: str) -> str | None:
+    """The installed version when it is newer than `version`, otherwise None."""
+    try:
+        installed = json.loads((target / "manifest.json").read_text(encoding="utf-8"))["version"]
+        return installed if version_key(installed) > version_key(version) else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
 def host_variants() -> list[str]:
     """Variant names this machine can load, most specific first."""
     system = platform.system()
@@ -93,6 +111,11 @@ def install_package(path: Path, modules_dir: Path, plugins_dir: Path) -> Path:
 
     kind = manifest.get("type", "core")
     target = (plugins_dir if kind == "ui_qml" else modules_dir) / name
+    if name in SHARED_MODULES:
+        newer = newer_installed_version(target, str(manifest.get("version", "")))
+        if newer is not None:
+            print(f"kept {name} {newer}, newer than this release's {manifest.get('version')}")
+            return target
     staging = target.with_name(f".{name}.installing")
     if staging.exists():
         shutil.rmtree(staging)
