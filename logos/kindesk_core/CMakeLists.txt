@@ -37,6 +37,7 @@ add_library(kindesk_core_lib STATIC
   src/sync_engine.cpp
   src/storage_adapter.cpp
   src/backup_manager.cpp
+  src/backup_file.cpp
   src/logos_adapters.cpp
   src/household_controller.cpp
   src/auto_sync.cpp
@@ -116,6 +117,24 @@ set(KINDESK_BACKUP_TESTS
 
 foreach(test_name IN LISTS KINDESK_BACKUP_TESTS)
   add_test(NAME ${test_name} COMMAND test_backup_restore ${test_name})
+  set_tests_properties(${test_name} PROPERTIES TIMEOUT 180)
+endforeach()
+
+add_executable(test_backup_file tests/test_backup_file.cpp)
+target_link_libraries(test_backup_file PRIVATE kindesk_core_lib kindesk_strict_warnings)
+
+set(KINDESK_BACKUP_FILE_TESTS
+  test_round_trip_database_and_file_sizes
+  test_wrong_phrase_other_household_and_min_epoch
+  test_rejects_damaged_and_hostile_files
+  test_write_failures_leave_no_partial
+  test_file_confidentiality_and_permissions
+  test_shared_file_chunk_stored_once
+  test_save_asks_for_phrase_when_the_wrap_is_not_here
+  test_backups_before_and_after_rotation_both_restore)
+
+foreach(test_name IN LISTS KINDESK_BACKUP_FILE_TESTS)
+  add_test(NAME ${test_name} COMMAND test_backup_file ${test_name})
   set_tests_properties(${test_name} PROPERTIES TIMEOUT 180)
 endforeach()
 

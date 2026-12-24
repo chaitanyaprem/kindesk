@@ -8,6 +8,7 @@
 #include <cstring>
 #include <filesystem>
 #include <functional>
+#include <set>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -682,6 +683,63 @@ bool BackupManager::loadDedupFromManifest(const std::string& manifest_cid,
     }
     for (const ManifestFile& file : manifest.files) {
         dedup_[dedupKey(manifest.epoch, file.sha256, file.size)] = file.chunks;
+    }
+    return true;
+}
+
+bool BackupManager::listBackupBlobs(const std::string& manifest_cid,
+                                    std::vector<std::string>& chunk_cids_out,
+                                    std::string& error_out) {
+    error_out.clear();
+    chunk_cids_out.clear();
+    if (!isValidStorageLocator(manifest_cid)) {
+        return fail(error_out, "malformed manifest CID");
+    }
+    std::vector<std::uint8_t> blob;
+    if (!storage_.getBlob(manifest_cid, blob, error_out)) {
+        return false;
+    }
+    EnvelopeHeader header;
+    if (!inspectEnvelopeHeader(blob, header, &error_out)) {
+        return false;
+    }
+    if (header.kind != EnvelopeKind::BackupManifest) {
+        return fail(error_out, "the supplied CID is not a backup manifest");
+    }
+    SubKey kek;
+    if (!backupSubKey(header.epoch, kek, &error_out)) {
+        return false;
+    }
+    SecretBytes plaintext;
+    if (!unsealEnvelope(kek, EnvelopeKind::BackupManifest, blob, kManifestAad, plaintext,
+                        &error_out)) {
+        return false;
+    }
+    std::string manifest_json(reinterpret_cast<const char*>(plaintext.data()),
+                              plaintext.size());
+    const WipeGuard manifest_guard(manifest_json);
+    Manifest manifest;
+    if (!parseManifest(manifest_json, manifest, error_out)) {
+        return false;
+    }
+    std::set<std::string> seen;
+    const auto add = [&](const std::string& locator) {
+        std::string local;
+        std::string remote;
+        if (!splitStorageLocator(locator, local, remote)) {
+            return;
+        }
+        if (seen.insert(local).second) {
+            chunk_cids_out.push_back(locator);
+        }
+    };
+    for (const std::string& cid : manifest.db_chunks) {
+        add(cid);
+    }
+    for (const ManifestFile& file : manifest.files) {
+        for (const std::string& cid : file.chunks) {
+            add(cid);
+        }
     }
     return true;
 }

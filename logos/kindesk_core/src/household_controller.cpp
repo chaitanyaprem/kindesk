@@ -35,6 +35,7 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#include "backup_file.hpp"
 #include "crypto.hpp"
 #include "device_identity.hpp"
 #include "json_min.hpp"
@@ -2371,18 +2372,11 @@ bool HouseholdController::createBackup(const std::string& session_token, BackupR
     return true;
 }
 
-bool HouseholdController::restoreFromRecoveryPhrase(
-    const std::string& session_token, const std::string& manifest_cid,
+bool HouseholdController::restoreFromStorageLocked(
+    StorageAdapter& source, const std::string& manifest_cid,
     const std::vector<std::string>& recovery_wrap_cids, const std::string& recovery_phrase,
     std::uint32_t min_allowed_epoch, const std::string& target_dir, RestoreResult& result_out,
     std::string& error_out) {
-    std::lock_guard<std::mutex> guard(mu_);
-    if (!validateSessionLocked(session_token, error_out)) {
-        return false;
-    }
-    if (storage_ == nullptr) {
-        return setError(error_out, "no storage adapter is configured");
-    }
     if (recovery_wrap_cids.empty()) {
         return setError(error_out, "no recovery wraps were supplied");
     }
@@ -2411,7 +2405,7 @@ bool HouseholdController::restoreFromRecoveryPhrase(
     EpochKeyring temp_keyring;
     for (const std::string& cid : recovery_wrap_cids) {
         std::vector<std::uint8_t> blob;
-        if (!storage_->getBlob(cid, blob, error_out)) {
+        if (!source.getBlob(cid, blob, error_out)) {
             temp_keyring.clear();
             return false;
         }
@@ -2420,7 +2414,7 @@ bool HouseholdController::restoreFromRecoveryPhrase(
                                                                            blob.size()),
                                        epoch_key, &error)) {
             temp_keyring.clear();
-            return setError(error_out, "failed to open a recovery wrap: " + error);
+            return setError(error_out, "This recovery phrase doesn't match this backup.");
         }
         if (!temp_keyring.addEpochKey(std::move(epoch_key))) {
             temp_keyring.clear();
@@ -2436,12 +2430,134 @@ bool HouseholdController::restoreFromRecoveryPhrase(
 
     // Device mode: a manifest sealed under an epoch this temporary keyring does
     // not hold fails closed — there is deliberately no root-derived fallback.
-    BackupManager manager(*storage_, temp_keyring, restore_epoch);
+    BackupManager manager(source, temp_keyring, restore_epoch);
     const bool restored =
         manager.restoreBackupToDir(manifest_cid, target_dir, min_allowed_epoch, result_out,
                                    error_out);
     temp_keyring.clear();
     return restored;
+}
+
+bool HouseholdController::restoreFromRecoveryPhrase(
+    const std::string& session_token, const std::string& manifest_cid,
+    const std::vector<std::string>& recovery_wrap_cids, const std::string& recovery_phrase,
+    std::uint32_t min_allowed_epoch, const std::string& target_dir, RestoreResult& result_out,
+    std::string& error_out) {
+    std::lock_guard<std::mutex> guard(mu_);
+    if (!validateSessionLocked(session_token, error_out)) {
+        return false;
+    }
+    if (storage_ == nullptr) {
+        return setError(error_out, "no storage adapter is configured");
+    }
+    return restoreFromStorageLocked(*storage_, manifest_cid, recovery_wrap_cids, recovery_phrase,
+                                    min_allowed_epoch, target_dir, result_out, error_out);
+}
+
+bool HouseholdController::saveBackupFile(const std::string& session_token,
+                                         const std::string& dest_path,
+                                         const std::string& staging_dir,
+                                         const std::string& recovery_phrase,
+                                         bool& needs_phrase_out, BackupResult& result_out,
+                                         std::uint64_t& bytes_out, std::string& error_out) {
+    std::lock_guard<std::mutex> guard(mu_);
+    needs_phrase_out = false;
+    bytes_out = 0;
+    if (!validateSessionLocked(session_token, error_out)) {
+        return false;
+    }
+    if (!requireJoinedLocked(error_out)) {
+        return false;
+    }
+
+    // The recovery wrap comes first: without it the file could never be opened.
+    // A paired device may know the wrap's CID but not hold it, and must not wait
+    // on Storage for it, so the phrase re-creates it here instead.
+    std::vector<std::uint8_t> wrap;
+    std::string error;
+    if (!recovery_phrase.empty()) {
+        const EpochKey* epoch_key = keyring_.find(active_epoch_);
+        if (epoch_key == nullptr) {
+            return setError(error_out, "this device does not hold the active epoch key");
+        }
+        HouseholdRootKey root;
+        std::string derived_topic;
+        if (!HouseholdRootKey::fromRecoveryPhrase(recovery_phrase, root, &error)) {
+            return setError(error_out, "recovery phrase is not valid: " + error);
+        }
+        if (!deriveTopicIdHex(root, derived_topic, &error)) {
+            return setError(error_out, "failed to derive the topic id: " + error);
+        }
+        const bool topic_matches = constantTimeEquals(derived_topic, topic_id_hex_);
+        wipeString(derived_topic);
+        if (!topic_matches) {
+            return setError(error_out, "recovery phrase belongs to a different household");
+        }
+        if (!sealEpochKeyForRecovery(root, *epoch_key, wrap, &error)) {
+            return setError(error_out, "failed to seal the recovery wrap: " + error);
+        }
+    } else {
+        const auto known = recovery_wrap_cids_.find(active_epoch_);
+        if (known == recovery_wrap_cids_.end() || storage_ == nullptr ||
+            !storage_->hasBlob(known->second) ||
+            !storage_->getBlob(known->second, wrap, error)) {
+            needs_phrase_out = true;
+            return setError(error_out,
+                            "This device needs your recovery phrase to save a backup file.");
+        }
+    }
+    if (supervisor_ == nullptr) {
+        return setError(error_out, "no engine supervisor is attached");
+    }
+
+    // Sealed into its own folder: no Storage upload, and no second copy of the
+    // vault left in the blob cache.
+    LocalDirStorageAdapter staging(staging_dir);
+    BackupManager manager(staging, keyring_, active_epoch_);
+    BackupResult result;
+    if (!manager.createBackupFromEngine(*supervisor_, result, error_out)) {
+        return false;
+    }
+    BackupFileHeader header;
+    header.created_at_ms = wallClockMs();
+    header.epoch = active_epoch_;
+    header.manifest_cid = result.manifest_cid;
+    std::string wrap_cid;
+    std::vector<std::string> chunks;
+    if (!staging.putBlob(wrap, wrap_cid, error_out) ||
+        !manager.listBackupBlobs(result.manifest_cid, chunks, error_out)) {
+        return false;
+    }
+    header.recovery_wrap_cids.push_back(wrap_cid);
+    std::vector<std::string> ordered = {wrap_cid, result.manifest_cid};
+    ordered.insert(ordered.end(), chunks.begin(), chunks.end());
+    if (!writeBackupFile(staging, header, ordered, dest_path, error_out)) {
+        return false;
+    }
+    struct stat st {};
+    if (::lstat(dest_path.c_str(), &st) != 0) {
+        return setError(error_out, "the backup file could not be inspected after writing");
+    }
+    bytes_out = static_cast<std::uint64_t>(st.st_size);
+    result_out = result;
+    return true;
+}
+
+bool HouseholdController::restoreFromBackupFile(
+    const std::string& session_token, const std::string& file_path,
+    const std::string& recovery_phrase, std::uint32_t min_allowed_epoch,
+    const std::string& target_dir, RestoreResult& result_out, std::string& error_out) {
+    std::lock_guard<std::mutex> guard(mu_);
+    if (!validateSessionLocked(session_token, error_out)) {
+        return false;
+    }
+    BackupFileAdapter adapter;
+    if (!adapter.open(file_path, error_out)) {
+        return false;
+    }
+    return restoreFromStorageLocked(adapter, adapter.manifestCid(), adapter.recoveryWrapCids(),
+                                    recovery_phrase, min_allowed_epoch, target_dir, result_out,
+                                    error_out);
 }
 
 bool HouseholdController::syncPullAndBroadcast(const std::string& session_token,

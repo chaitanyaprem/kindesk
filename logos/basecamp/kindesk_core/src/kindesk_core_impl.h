@@ -1,9 +1,14 @@
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <string>
 
 #include "logos_module_context.h"
+
+namespace kindesk {
+struct RestoreResult;
+}
 
 // Basecamp host for the KinDesk engine and the Phase-4 household controller.
 //
@@ -42,9 +47,11 @@ public:
     std::string stopEngine(const std::string& session_token);
     std::string openKinDeskInBrowser(const std::string& session_token);
     std::string createBackup(const std::string& session_token);
+    std::string saveBackupFile(const std::string& session_token, const std::string& folder, const std::string& recovery_phrase);
     std::string restoreBackup(const std::string& session_token, const std::string& manifest_cid, const std::string& recovery_wrap_cids_csv, const std::string& recovery_phrase, const std::string& target_dir);
     std::string latestBackupJson(const std::string& session_token);
     std::string wipeAndRestoreTest(const std::string& session_token, const std::string& manifest_cid, const std::string& recovery_wrap_cids_csv, const std::string& recovery_phrase);
+    std::string restoreFromFile(const std::string& session_token, const std::string& path, const std::string& recovery_phrase);
     std::string devicePublicIdentity(const std::string& session_token);
     std::string addTrustedPeer(const std::string& session_token, const std::string& ed25519_pub_hex, const std::string& x25519_pub_hex);
     std::string createPairingInvite(const std::string& session_token, const std::string& invitee_x25519_pub_hex);
@@ -81,4 +88,13 @@ private:
     /// created.
     bool validateEngineInputsLocked(const std::string& passphrase, std::string& error) const;
     bool targetAllowedLocked(const std::string& target, std::string& error) const;
+    /// Shared destructive restore path: stages beside the live vault, stops
+    /// the engine only after verification, atomically exchanges the vault, and
+    /// removes the previous vault only after success.
+    std::string restoreLiveVaultLocked(
+        const std::string& session_token, const std::string& recovery_phrase,
+        bool allow_retry,
+        const std::function<bool(const std::string& staged_dir,
+                                 kindesk::RestoreResult& result, bool& retryable,
+                                 std::string& error)>& restore_staged);
 };

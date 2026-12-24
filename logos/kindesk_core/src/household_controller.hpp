@@ -253,6 +253,24 @@ public:
                                    std::uint32_t min_allowed_epoch, const std::string& target_dir,
                                    RestoreResult& result_out, std::string& error_out);
 
+    /// Saves the running engine's vault as one encrypted file that opens with
+    /// the recovery phrase alone. `staging_dir` is a private scratch folder on
+    /// this device; the caller removes it afterwards, also on failure.
+    ///
+    /// Sets `needs_phrase_out` when this device does not hold the recovery wrap
+    /// (a paired device often doesn't); call again with the phrase.
+    bool saveBackupFile(const std::string& session_token, const std::string& dest_path,
+                        const std::string& staging_dir, const std::string& recovery_phrase,
+                        bool& needs_phrase_out, BackupResult& result_out,
+                        std::uint64_t& bytes_out, std::string& error_out);
+
+    /// Restores directly from a `.kindesk-backup` file using only the file and
+    /// the 24-word recovery phrase.
+    bool restoreFromBackupFile(const std::string& session_token, const std::string& file_path,
+                               const std::string& recovery_phrase, std::uint32_t min_allowed_epoch,
+                               const std::string& target_dir, RestoreResult& result_out,
+                               std::string& error_out);
+
     /// Pulls local changes from the engine and broadcasts them.
     bool syncPullAndBroadcast(const std::string& session_token, SyncStats& stats_out,
                               std::string& error_out);
@@ -435,6 +453,13 @@ private:
     /// Never relays another device's frame. A missing pointer or a pointer this
     /// device did not author is a quiet no-op.
     bool republishOwnBackupPointerLocked(std::string& error_out);
+    /// Shared restore body: unwraps the recovery wraps from `source`, opens
+    /// the manifest and materialises the vault into `target_dir`.
+    bool restoreFromStorageLocked(StorageAdapter& source, const std::string& manifest_cid,
+                                  const std::vector<std::string>& recovery_wrap_cids,
+                                  const std::string& recovery_phrase,
+                                  std::uint32_t min_allowed_epoch, const std::string& target_dir,
+                                  RestoreResult& result_out, std::string& error_out);
 
     mutable std::mutex mu_;
     /// Guards only the fast session token mirror; lock order is always

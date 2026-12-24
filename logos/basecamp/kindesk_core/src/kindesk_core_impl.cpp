@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <deque>
 #include <map>
 #include <memory>
@@ -586,6 +587,153 @@ bool parseCidList(const std::string& csv, std::vector<std::string>& cids, std::s
         return false;
     }
     return true;
+}
+
+int hexValue(char c) {
+    if (c >= '0' && c <= '9') {
+        return c - '0';
+    }
+    if (c >= 'a' && c <= 'f') {
+        return c - 'a' + 10;
+    }
+    if (c >= 'A' && c <= 'F') {
+        return c - 'A' + 10;
+    }
+    return -1;
+}
+
+bool percentDecode(const std::string& in, std::string& out) {
+    out.clear();
+    out.reserve(in.size());
+    for (std::size_t i = 0; i < in.size(); ++i) {
+        if (in[i] != '%') {
+            out.push_back(in[i]);
+            continue;
+        }
+        if (i + 2 >= in.size()) {
+            return false;
+        }
+        const int hi = hexValue(in[i + 1]);
+        const int lo = hexValue(in[i + 2]);
+        if (hi < 0 || lo < 0) {
+            return false;
+        }
+        out.push_back(static_cast<char>((hi << 4) | lo));
+        i += 2;
+    }
+    return true;
+}
+
+bool canonicalPath(const std::string& path, std::string& out) {
+    char* resolved = ::realpath(path.c_str(), nullptr);
+    if (resolved == nullptr) {
+        return false;
+    }
+    out.assign(resolved);
+    std::free(resolved);
+    return true;
+}
+
+bool resolveBackupFolder(const std::string& raw, const std::string& persistence,
+                         std::string& folder_out, std::string& error) {
+    std::string value = raw;
+    if (value.empty()) {
+        const char* home = std::getenv("HOME");
+        if (home == nullptr || home[0] == '\0') {
+            error = "HOME is not set";
+            return false;
+        }
+        std::string home_str(home);
+        if (!checkAbsoluteNoDotDot(home_str, "HOME", error)) {
+            return false;
+        }
+        home_str = trimTrailingSlash(home_str);
+        const std::string downloads = home_str + "/Downloads";
+        struct stat st {};
+        if (::stat(downloads.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+            value = downloads;
+        } else {
+            value = home_str;
+        }
+    } else if (startsWith(value, "file://")) {
+        std::string rest = value.substr(7);
+        if (startsWith(rest, "localhost/")) {
+            rest = rest.substr(9);
+        }
+        std::string decoded;
+        if (!percentDecode(rest, decoded)) {
+            error = "backup folder URL is malformed";
+            return false;
+        }
+        value = decoded;
+    }
+    if (!checkAbsoluteNoDotDot(value, "backup folder", error)) {
+        return false;
+    }
+    value = trimTrailingSlash(value);
+    if (value.empty() || value.find('\0') != std::string::npos) {
+        error = "backup folder path is invalid";
+        return false;
+    }
+    struct stat st {};
+    if (::stat(value.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) {
+        error = "backup folder must be an existing directory";
+        return false;
+    }
+    if (::access(value.c_str(), W_OK | X_OK) != 0) {
+        error = "backup folder is not writable";
+        return false;
+    }
+    std::string real_folder;
+    std::string real_persistence;
+    if (!canonicalPath(value, real_folder) ||
+        !canonicalPath(persistence, real_persistence)) {
+        error = "backup folder could not be resolved";
+        return false;
+    }
+    if (real_folder == real_persistence ||
+        startsWith(real_folder, real_persistence + "/")) {
+        error = "backup folder must not be inside this module's data directory";
+        return false;
+    }
+    folder_out = value;
+    return true;
+}
+
+bool chooseBackupFilePath(const std::string& folder, std::string& path_out,
+                          std::string& error) {
+    const std::time_t now = std::time(nullptr);
+    struct tm local {};
+    if (::localtime_r(&now, &local) == nullptr) {
+        error = "could not determine the local time";
+        return false;
+    }
+    char stamp[32] = {};
+    if (std::strftime(stamp, sizeof(stamp), "%Y-%m-%d-%H%M", &local) == 0) {
+        error = "could not format the backup file name";
+        return false;
+    }
+    const std::string prefix = folder == "/" ? std::string("/") : folder + "/";
+    for (int attempt = 1; attempt <= 1000; ++attempt) {
+        std::string name = std::string("kindesk-") + stamp;
+        if (attempt > 1) {
+            name += "-" + std::to_string(attempt);
+        }
+        name += ".kindesk-backup";
+        const std::string candidate = prefix + name;
+        struct stat st {};
+        if (::lstat(candidate.c_str(), &st) == 0) {
+            continue;
+        }
+        if (errno != ENOENT) {
+            error = "could not inspect the backup destination folder";
+            return false;
+        }
+        path_out = candidate;
+        return true;
+    }
+    error = "too many backup files already exist for this minute";
+    return false;
 }
 
 /// Closes every descriptor above stderr so the browser helper cannot inherit a
@@ -2693,6 +2841,55 @@ std::string KinDeskCoreImpl::createBackup(const std::string& session_token) {
            ",\"chunks_reused\":" + std::to_string(result.chunks_reused) + "}";
 }
 
+std::string KinDeskCoreImpl::saveBackupFile(const std::string& session_token,
+                                           const std::string& folder,
+                                           const std::string& recovery_phrase) {
+    host_->refreshAvailabilityUnlocked(this, false);
+    std::lock_guard<std::mutex> lock(host_->mu);
+    std::string error;
+    if (!ensureConfiguredLocked(error)) {
+        return failJson(error);
+    }
+    if (!authorizeLocked(session_token, error)) {
+        return failJson(host_->redactError(error));
+    }
+    if (!host_->module.isRunning()) {
+        return failJson("Start the engine before saving a backup file");
+    }
+    std::string resolved_folder;
+    if (!resolveBackupFolder(folder, host_->persistence, resolved_folder, error)) {
+        return failJson(host_->redactError(error));
+    }
+    std::string dest_path;
+    if (!chooseBackupFilePath(resolved_folder, dest_path, error)) {
+        return failJson(host_->redactError(error));
+    }
+    const std::string staging_dir = host_->persistence + "/backup-file-staging";
+    if (!removeTree(staging_dir, 0, true, error)) {
+        return failJson(host_->redactError(error));
+    }
+    std::string phrase = recovery_phrase;
+    WipeString wipe_phrase{phrase};
+    kindesk::BackupResult backup;
+    std::uint64_t bytes = 0;
+    bool needs_phrase = false;
+    const bool saved = host_->controller->saveBackupFile(session_token, dest_path, staging_dir,
+                                                         phrase, needs_phrase, backup, bytes,
+                                                         error);
+    std::string cleanup_error;
+    (void)removeTree(staging_dir, 0, true, cleanup_error);
+    if (!saved) {
+        if (needs_phrase) {
+            return std::string("{\"ok\":false,\"needs_phrase\":true,\"error\":\"") +
+                   jsonEscape(error) + "\"}";
+        }
+        return failJson(host_->redactError(error));
+    }
+    return std::string("{\"ok\":true,\"path\":\"") + jsonEscape(dest_path) +
+           "\",\"bytes\":" + std::to_string(bytes) +
+           ",\"files_count\":" + std::to_string(backup.files_count) + "}";
+}
+
 bool KinDeskCoreImpl::targetAllowedLocked(const std::string& target, std::string& error) const {
     if (!isAbsolute(target) || target.back() == '/' || target.find('\0') != std::string::npos ||
         hasDotDot(target)) {
@@ -2787,16 +2984,11 @@ std::string KinDeskCoreImpl::latestBackupJson(const std::string& session_token) 
     return document;
 }
 
-std::string KinDeskCoreImpl::wipeAndRestoreTest(const std::string& session_token,
-                                                const std::string& manifest_cid,
-                                                const std::string& recovery_wrap_cids_csv,
-                                                const std::string& recovery_phrase) {
-    host_->refreshAvailabilityUnlocked(this, false);
-    std::lock_guard<std::mutex> lock(host_->mu);
+std::string KinDeskCoreImpl::restoreLiveVaultLocked(
+    const std::string& session_token, const std::string& recovery_phrase, bool allow_retry,
+    const std::function<bool(const std::string& staged_dir, kindesk::RestoreResult& result,
+                             bool& retryable, std::string& error)>& restore_staged) {
     std::string error;
-    if (!ensureConfiguredLocked(error)) {
-        return failJson(error);
-    }
     // A destructive call must never run against a vault the host pointed
     // somewhere else: an override is refused outright, not merely checked
     // against the default path.
@@ -2810,13 +3002,6 @@ std::string KinDeskCoreImpl::wipeAndRestoreTest(const std::string& session_token
     // The token is validated before anything is stopped or destroyed.
     if (!authorizeLocked(session_token, error)) {
         return failJson(host_->redactError(error));
-    }
-    if (!kindesk::isValidStorageLocator(manifest_cid)) {
-        return failJson("malformed manifest CID");
-    }
-    std::vector<std::string> wrap_cids;
-    if (!parseCidList(recovery_wrap_cids_csv, wrap_cids, error)) {
-        return failJson(error);
     }
     if (recovery_phrase.empty()) {
         return failJson("recovery phrase is empty");
@@ -2834,9 +3019,11 @@ std::string KinDeskCoreImpl::wipeAndRestoreTest(const std::string& session_token
     WipeString wipe_phrase{phrase};
     kindesk::RestoreResult result;
     bool retryable = false;
-    if (!restoreWithRetry(*host_->controller, session_token, manifest_cid, wrap_cids, phrase,
-                          staged_dir, result, retryable, error)) {
-        return retryable ? failRetryable(error) : failJson(host_->redactError(error));
+    if (!restore_staged(staged_dir, result, retryable, error)) {
+        std::string cleanup_error;
+        (void)removeTree(staged_dir, 0, true, cleanup_error);
+        return (retryable && allow_retry) ? failRetryable(error)
+                                          : failJson(host_->redactError(error));
     }
     std::string cleanup_error;
     if ((host_->module.isRunning() && !host_->module.stopEngine()) ||
@@ -2853,9 +3040,65 @@ std::string KinDeskCoreImpl::wipeAndRestoreTest(const std::string& session_token
         return failWiped("the backup was restored, but the previous vault copy could not be "
                          "removed: " + error);
     }
-    return std::string("{\"ok\":true,\"wiped\":true,\"epoch\":") + std::to_string(result.epoch) +
+    return std::string("{\"ok\":true,\"wiped\":true,\"epoch\":") +
+           std::to_string(result.epoch) +
            ",\"db_size\":" + std::to_string(result.db_size) +
            ",\"files_restored\":" + std::to_string(result.files_restored) + "}";
+}
+
+std::string KinDeskCoreImpl::wipeAndRestoreTest(const std::string& session_token,
+                                                const std::string& manifest_cid,
+                                                const std::string& recovery_wrap_cids_csv,
+                                                const std::string& recovery_phrase) {
+    host_->refreshAvailabilityUnlocked(this, false);
+    std::lock_guard<std::mutex> lock(host_->mu);
+    std::string error;
+    if (!ensureConfiguredLocked(error)) {
+        return failJson(error);
+    }
+    std::string phrase = recovery_phrase;
+    WipeString wipe_phrase{phrase};
+    return restoreLiveVaultLocked(
+        session_token, phrase, true,
+        [&](const std::string& staged_dir, kindesk::RestoreResult& result, bool& retryable,
+            std::string& restore_error) -> bool {
+            if (!kindesk::isValidStorageLocator(manifest_cid)) {
+                restore_error = "malformed manifest CID";
+                return false;
+            }
+            std::vector<std::string> wrap_cids;
+            if (!parseCidList(recovery_wrap_cids_csv, wrap_cids, restore_error)) {
+                return false;
+            }
+            return restoreWithRetry(*host_->controller, session_token, manifest_cid, wrap_cids,
+                                    phrase, staged_dir, result, retryable, restore_error);
+        });
+}
+
+std::string KinDeskCoreImpl::restoreFromFile(const std::string& session_token,
+                                             const std::string& path,
+                                             const std::string& recovery_phrase) {
+    host_->refreshAvailabilityUnlocked(this, false);
+    std::lock_guard<std::mutex> lock(host_->mu);
+    std::string error;
+    if (!ensureConfiguredLocked(error)) {
+        return failJson(error);
+    }
+    std::string phrase = recovery_phrase;
+    WipeString wipe_phrase{phrase};
+    return restoreLiveVaultLocked(
+        session_token, phrase, false,
+        [&](const std::string& staged_dir, kindesk::RestoreResult& result, bool& retryable,
+            std::string& restore_error) -> bool {
+            retryable = false;
+            if (path.empty()) {
+                restore_error = "no backup file path was supplied";
+                return false;
+            }
+            return host_->controller->restoreFromBackupFile(
+                session_token, path, phrase, kMinRestoreEpoch, staged_dir, result,
+                restore_error);
+        });
 }
 
 std::string KinDeskCoreImpl::devicePublicIdentity(const std::string& session_token) {

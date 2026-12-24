@@ -24,6 +24,7 @@ logos_module(
         vendor/kindesk_core/device_identity.cpp
         vendor/kindesk_core/storage_adapter.cpp
         vendor/kindesk_core/backup_manager.cpp
+        vendor/kindesk_core/backup_file.cpp
         vendor/kindesk_core/sync_store.cpp
         vendor/kindesk_core/sync_engine.cpp
         vendor/kindesk_core/logos_adapters.cpp
