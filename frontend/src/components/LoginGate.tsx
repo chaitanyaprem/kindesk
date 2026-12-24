@@ -7,9 +7,11 @@ interface Props {
   /** Called once the passphrase is accepted; may be async — awaited inside the
    * submit try/finally so the form stays busy while the app session boots. */
   onSuccess: () => void | Promise<void>
+  /** Why the app closed, when it was not the user signing out here. */
+  notice?: string | null
 }
 
-export function LoginGate({ onSuccess }: Props) {
+export function LoginGate({ onSuccess, notice }: Props) {
   const [passphrase, setPassphrase] = useState('')
   const [show, setShow] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -48,6 +50,12 @@ export function LoginGate({ onSuccess }: Props) {
             own hardware.
           </p>
         </div>
+
+        {notice && (
+          <p role="status" className="mt-6 text-center text-sm text-ink2">
+            {notice}
+          </p>
+        )}
 
         <form onSubmit={submit} className="mt-8 space-y-4">
           <label htmlFor="passphrase" className="block text-sm font-medium text-ink2">
