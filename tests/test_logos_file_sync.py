@@ -1845,6 +1845,15 @@ def test_review_part_swept_on_listing_partial_zip_refused_and_bad_number_tolerat
                     headers=AUTH,
                 )
             )
+        # The listing says where an interrupted transfer stopped.
+        partials = {i["key"]: i["partial"] for i in _all_missing(ctl_b)}
+        assert partials[keys[1]] == {
+            "sha256": info["sha256"],
+            "total": info["size"],
+            "received": 10,
+        }
+        assert partials[keys[2]] is None
+
         conn = get_connection(settings_b.db_path)
         b_member, b_doc = conn.execute("SELECT member_id, id FROM documents").fetchone()
         url = f"/api/members/{b_member}/documents/{b_doc}"

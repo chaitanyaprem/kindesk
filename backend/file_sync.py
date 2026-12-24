@@ -507,6 +507,24 @@ def _held_back_keys(
 # ---------------------------------------------------------------------------
 
 
+def _partial_transfers(data_dir: Path) -> dict[str, dict]:
+    """Part files on disk by key hash, so a transfer can resume where it stopped."""
+    root = _incoming_dir(data_dir, create=False)
+    if root is None:
+        return {}
+    out: dict[str, dict] = {}
+    with os.scandir(root) as entries:
+        for entry in entries:
+            match = _PART_RE.fullmatch(entry.name)
+            if match and entry.is_file(follow_symlinks=False):
+                out[match.group(1)] = {
+                    "sha256": match.group(2),
+                    "total": int(match.group(3)),
+                    "received": entry.stat(follow_symlinks=False).st_size,
+                }
+    return out
+
+
 def list_missing_files(
     conn: sqlite3.Connection, data_dir: Path, after: str | None, limit: int
 ) -> dict:
@@ -522,6 +540,7 @@ def list_missing_files(
     missing_total = len(missing)
     held_back_total = len(held)
 
+    partials = _partial_transfers(data_dir)
     start = 0
     if after:
         for index, entry in enumerate(missing):
@@ -547,6 +566,7 @@ def list_missing_files(
                 "document_sync_uid": entry["document_sync_uid"],
                 "sha256": entry["sha256"],
                 "size": entry["size"],
+                "partial": partials.get(_key_hash(entry["key"])),
             }
         )
     return {
