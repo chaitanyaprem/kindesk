@@ -37,6 +37,8 @@ constexpr std::uint64_t kHaveWindowMs = 3000;
 constexpr std::uint64_t kGetTimeoutMs = 5000;
 constexpr std::uint64_t kNoSpacePauseMs = 300000;
 constexpr std::uint64_t kIdleListingMs = 30000;
+/// While a large scan waits for the user to choose Download.
+constexpr std::uint64_t kHeldBackListingMs = 5000;
 constexpr std::uint64_t kWakeListingGapMs = 2000;
 constexpr std::uint64_t kBusyWakeListingGapMs = 10000;
 constexpr int kMaxGetMisses = 3;
@@ -618,7 +620,7 @@ struct FileSyncWorker::Impl {
         wake_list = false;
         completed_since_listing = 0;
         last_list_ms = now;
-        next_list_due = now + kIdleListingMs;
+        next_list_due = now + (held_back_total > 0 ? kHeldBackListingMs : kIdleListingMs);
         return true;
     }
 

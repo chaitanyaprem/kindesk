@@ -338,6 +338,10 @@ public:
         std::lock_guard<std::mutex> lock(mu_);
         submit_fails_ = value;
     }
+    void setHeldBack(std::size_t value) {
+        std::lock_guard<std::mutex> lock(mu_);
+        held_back_ = value;
+    }
     std::size_t describedKeys() {
         std::lock_guard<std::mutex> lock(mu_);
         return described_keys_;
@@ -431,7 +435,7 @@ public:
         json += "],\"next\":";
         json += has_next ? "\"" + page.back() + "\"" : "null";
         json += ",\"missing_total\":" + std::to_string(missing.size());
-        json += ",\"held_back_total\":0}";
+        json += ",\"held_back_total\":" + std::to_string(held_back_) + "}";
         return json;
     }
 
@@ -553,6 +557,7 @@ private:
     std::set<std::string> not_wanted_keys_;
     bool no_space_ = false;
     bool submit_fails_ = false;
+    std::size_t held_back_ = 0;
     std::size_t described_keys_ = 0;
     std::map<std::string, std::vector<std::uint64_t>> read_log_;
     std::atomic<std::uint64_t> read_delay_ms_{0};
@@ -2684,6 +2689,24 @@ void test_failing_engine_backs_off_then_recovers() {
     REQUIRE(harness.runUntil([&]() { return receiver.heldEquals(key, bytes); }, 60000, 100));
 }
 
+void test_approved_scan_starts_within_seconds() {
+    PairFixture fx(2);
+    REQUIRE(fx.ok);
+    Harness harness(fx);
+    FakeEngine& source = harness.engine(0);
+    FakeEngine& receiver = harness.engine(1);
+    receiver.setHeldBack(1);
+    harness.runUntil([&]() { return false; }, 6000, 100);
+    CHECK(harness.workers[1]->snapshot().files_held_back == 1);
+    // The user chooses Download: the engine now lists the scan. Nothing wakes the worker.
+    const std::string key = synthKey("dicom", 6200);
+    const std::vector<std::uint8_t> bytes = synthBytes(64, 6200);
+    source.putHeld(key, bytes);
+    receiver.setHeldBack(0);
+    receiver.expectKey(key, true, keySha(bytes), true, bytes.size());
+    REQUIRE(harness.runUntil([&]() { return receiver.heldEquals(key, bytes); }, 6500, 100));
+}
+
 void test_waiting_count_without_peer_and_clock_set_back() {
     PairFixture fx(2);
     REQUIRE(fx.ok);
@@ -2738,6 +2761,7 @@ int main(int argc, char** argv) {
          &test_reports_before_scans_and_requests_are_bounded},
         {"test_failing_engine_backs_off_then_recovers",
          &test_failing_engine_backs_off_then_recovers},
+        {"test_approved_scan_starts_within_seconds", &test_approved_scan_starts_within_seconds},
         {"test_waiting_count_without_peer_and_clock_set_back",
          &test_waiting_count_without_peer_and_clock_set_back},
         {"test_real_engine_file_transfer_e2e", &test_real_engine_file_transfer_e2e},
