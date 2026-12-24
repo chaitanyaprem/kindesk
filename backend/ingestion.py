@@ -66,7 +66,6 @@ from .sync_fold import (
     ensure_device_id,
     ensure_row_sync_uid,
     hlc_tick,
-    resolve_vault_member_relpath,
 )
 from .vaccines import normalize_vaccine
 from .vault import ensure_member_files_dir, write_private_bytes
@@ -1451,7 +1450,9 @@ class IngestionWorker:
                 self.data_dir / "files" / member_id / f"{document['file_uuid']}{ext}"
             )
             if not original_path.is_file():
-                raise ValueError("original encrypted file is missing from the vault")
+                raise ValueError(
+                    "This report's files haven't arrived on this device yet."
+                )
             pdf_bytes = original_path.read_bytes()
         finally:
             conn.close()
@@ -1531,12 +1532,40 @@ class IngestionWorker:
                 "running",
             ):
                 raise ValueError("Extraction is already in progress")
-            pages = conn.execute(
-                "SELECT COUNT(*) AS n FROM document_pages WHERE document_id = ?",
+            page_rows = conn.execute(
+                "SELECT page_num, image_relpath, extracted_text FROM document_pages"
+                " WHERE document_id = ? ORDER BY page_num",
                 (doc_id,),
-            ).fetchone()["n"]
-            if not pages:
+            ).fetchall()
+            if not page_rows:
                 raise ValueError("Document pages not available for re-extraction")
+            doc_kind = (document["kind"] or "").strip().lower()
+            would_scan = (
+                (document["modality"] or "") == "image"
+                and len(page_rows) == 1
+                and doc_kind
+                not in ("lab_pdf", "lab", "prescription", "vaccination_card")
+            )
+            total_text_chars = sum(
+                len((page["extracted_text"] or "").strip()) for page in page_rows
+            )
+            if would_scan or total_text_chars < _MIN_USABLE_TEXT_CHARS:
+                from .file_sync import page_image_path
+
+                for page in page_rows:
+                    if (
+                        page_image_path(
+                            self.data_dir,
+                            member_id,
+                            doc_id,
+                            page["page_num"],
+                            page["image_relpath"],
+                        )
+                        is None
+                    ):
+                        raise ValueError(
+                            "This report's files haven't arrived on this device yet."
+                        )
             now = _utcnow()
             # B6: the unverified drafts this re-extraction drops are tombstoned
             # explicitly, so a peer converges even when it never sees the
@@ -1746,7 +1775,9 @@ class IngestionWorker:
             and len(pages) == 1
             and doc_kind not in ("lab_pdf", "lab", "prescription", "vaccination_card")
         ):
-            return await self._extract_scan_walkthrough(pages, doc["member_id"])
+            return await self._extract_scan_walkthrough(
+                pages, doc["member_id"], doc["id"]
+            )
 
         total_text_chars = sum(len((p["extracted_text"] or "").strip()) for p in pages)
         text_mode = total_text_chars >= _MIN_USABLE_TEXT_CHARS
@@ -1828,7 +1859,7 @@ class IngestionWorker:
                 )
             else:
                 parsed, tier, reasoning = await self._extract_vision_chunk(
-                    chunk, total_pages, doc["member_id"]
+                    chunk, total_pages, doc["member_id"], doc["id"]
                 )
             reasonings = [reasoning] if reasoning else []
             return [(page_nums, parsed)], [tier], reasonings, [], None
@@ -1894,33 +1925,24 @@ class IngestionWorker:
             {"type": "status", "state": "running", "stage": stage, "progress": progress},
         )
 
-    def _safe_page_image_path(self, member_id: str, relpath: object) -> Path | None:
-        """Resolve a stored page relpath strictly inside this member's vault dir.
-
-        B1: a crafted ``image_relpath`` must never turn a vision extraction into
-        an arbitrary file read — an unsafe path is skipped, not opened.
-        """
-        try:
-            return resolve_vault_member_relpath(self.data_dir, member_id, relpath)
-        except ValueError:
-            logger.warning(
-                "ingestion: refusing unsafe page relpath for member %s", member_id
-            )
-            return None
-
     async def _extract_scan_walkthrough(
-        self, pages, member_id: str
+        self, pages, member_id: str, doc_id: str
     ) -> tuple[dict, str | None, str]:
         """Single-image upload: one vision walkthrough call (unchanged path)."""
+        from .file_sync import page_image_path
+
         content_parts: list[dict] = [
             {"type": "text", "text": "Walk through this medical scan/image step by step."}
         ]
         for page in pages[:_MAX_VISION_PAGES]:
-            relpath = page["image_relpath"]
-            if not relpath:
-                continue
-            img_path = self._safe_page_image_path(member_id, relpath)
-            if img_path is None or not img_path.is_file():
+            img_path = page_image_path(
+                self.data_dir,
+                member_id,
+                doc_id,
+                int(page["page_num"]),
+                page["image_relpath"],
+            )
+            if img_path is None:
                 continue
             b64 = base64.b64encode(img_path.read_bytes()).decode("ascii")
             content_parts.append(
@@ -1978,8 +2000,10 @@ class IngestionWorker:
         return parsed, result.get("tier"), result.get("thinking") or ""
 
     async def _extract_vision_chunk(
-        self, chunk: list, total_pages: int, member_id: str
+        self, chunk: list, total_pages: int, member_id: str, doc_id: str
     ) -> tuple[dict, str | None, str]:
+        from .file_sync import page_image_path
+
         first_p = int(chunk[0]["page_num"])
         last_p = int(chunk[-1]["page_num"])
         content_parts: list[dict] = [
@@ -1990,11 +2014,14 @@ class IngestionWorker:
             }
         ]
         for page in chunk[:VISION_CHUNK_MAX_PAGES]:
-            relpath = page["image_relpath"]
-            if not relpath:
-                continue
-            img_path = self._safe_page_image_path(member_id, relpath)
-            if img_path is None or not img_path.is_file():
+            img_path = page_image_path(
+                self.data_dir,
+                member_id,
+                doc_id,
+                int(page["page_num"]),
+                page["image_relpath"],
+            )
+            if img_path is None:
                 continue
             b64 = base64.b64encode(img_path.read_bytes()).decode("ascii")
             content_parts.append(

@@ -156,7 +156,13 @@ def test_sync_endpoints_uds_auth_and_tcp_404(tmp_path: Path) -> None:
             "/sync/events",
             "/sync/apply",
             "/sync/genesis",
+            "/sync/files/missing",
+            "/sync/files/describe",
+            "/sync/files/piece",
             "/control/sync/events",
+            "/control/sync/files/missing",
+            "/control/sync/files/describe",
+            "/control/sync/files/piece",
         ):
             assert browser.get(path).status_code == 404, path
             assert browser.post(path, json={}).status_code == 404, path

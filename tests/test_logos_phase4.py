@@ -120,6 +120,61 @@ def _apply(ctl: TestClient, events: list[dict]) -> dict:
     return response.json()
 
 
+def _transfer_files(a_ctl: TestClient, b_ctl: TestClient) -> int:
+    """Act like the C++ core: move every missing file A holds to B."""
+    moved = 0
+    after = ""
+    items: list[dict] = []
+    while True:
+        params = {"limit": 500}
+        if after:
+            params["after"] = after
+        body = _ok(b_ctl.get("/sync/files/missing", params=params, headers=AUTH))
+        items.extend(body["items"])
+        if not body.get("next"):
+            break
+        after = body["next"]
+    for item in items:
+        key = item["key"]
+        described = _ok(
+            a_ctl.post("/sync/files/describe", json={"keys": [key]}, headers=AUTH)
+        )["files"]
+        if not described:
+            continue
+        info = described[0]
+        total = int(info["size"])
+        sha = info["sha256"]
+        offset = 0
+        while offset < total:
+            length = min(1024 * 1024, total - offset)
+            piece = a_ctl.get(
+                "/sync/files/piece",
+                params={"key": key, "offset": offset, "length": length},
+                headers=AUTH,
+            )
+            assert piece.status_code == 200, piece.text
+            result = _ok(
+                b_ctl.post(
+                    "/sync/files/piece",
+                    params={
+                        "key": key,
+                        "sha256": sha,
+                        "total": total,
+                        "offset": offset,
+                    },
+                    content=piece.content,
+                    headers=AUTH,
+                )
+            )
+            if result["state"] == "complete":
+                offset = total
+                break
+            assert result["state"] == "partial", result
+            offset = int(result["received"])
+        moved += 1
+    return moved
+
+
 def _state(settings: Settings) -> dict:
     conn = get_connection(settings.db_path)
     try:
@@ -712,6 +767,9 @@ def test_gate1_gate2_full_browser_features_and_two_vault_convergence(
         # -- every synced record converged on vault B -------------------------
         assert _state(settings_a) == _state(settings_b)
 
+        # -- move the report/scan files themselves (B1b engine surface) --------
+        assert _transfer_files(ctl_a, ctl_b) > 0
+
         a_members = _ok(browser_a.get("/api/members"))
         assert len(a_members) == 1, a_members
         b_members = _ok(browser_b.get("/api/members"))
@@ -736,6 +794,24 @@ def test_gate1_gate2_full_browser_features_and_two_vault_convergence(
         )["document"]["sync_uid"]
         b_lab_doc_id = b_docs[lab_uid]
         b_dicom_doc_id = b_docs[dicom_uid]
+
+        # After the file transfer, page 1 opens on B and matches A byte-for-byte.
+        page_a = browser_a.get(
+            f"/api/members/{member_id}/documents/{lab_doc_id}/pages/1"
+        )
+        page_b = browser_b.get(
+            f"/api/members/{b_member_id}/documents/{b_lab_doc_id}/pages/1"
+        )
+        assert page_a.status_code == 200, page_a.text
+        assert page_b.status_code == 200, page_b.text
+        assert page_b.content == page_a.content
+        b_lab_detail = _ok(
+            browser_b.get(
+                f"/api/members/{b_member_id}/documents/{b_lab_doc_id}"
+            )
+        )
+        assert b_lab_detail["files"]["state"] == "complete"
+        assert b_lab_detail["files"]["missing"] == 0
 
         routes = {
             "members": ("/api/members", "/api/members"),

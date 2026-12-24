@@ -438,6 +438,12 @@ CREATE TABLE IF NOT EXISTS blob_refs (
     created_at   TEXT NOT NULL,
     updated_at   TEXT NOT NULL
 );
+
+-- Local-only approval for downloading a held-back DICOM study. Never synced.
+CREATE TABLE IF NOT EXISTS file_fetch_approvals (
+    document_id TEXT PRIMARY KEY REFERENCES documents(id) ON DELETE CASCADE,
+    created_at  TEXT NOT NULL
+);
 """
 
 # The 13 entity tables that carry a sync_uid and take part in the event log.

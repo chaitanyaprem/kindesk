@@ -33,6 +33,11 @@ from ..db import (
 )
 from ..dicom import safe_zip_component
 from ..fhir import build_fhir_r4_bundle
+from ..file_sync import (
+    dicom_instance_path,
+    document_file_state,
+    page_image_path,
+)
 from ..ingestion import (
     MAX_UPLOAD_BYTES,
     DuplicateDocumentError,
@@ -49,7 +54,6 @@ from ..sync_fold import (
     is_demo_entity,
     is_safe_local_id,
     is_valid_file_uuid,
-    resolve_vault_member_relpath,
 )
 
 router = APIRouter(tags=["documents"], dependencies=[Depends(require_auth)])
@@ -98,19 +102,20 @@ def _job_for(conn, doc_id: str) -> dict | None:
     return dict(row) if row else None
 
 
-def _page_has_image(data_dir, member_id: str, relpath: object) -> bool:
-    """True only for a page image that resolves inside this member's directory.
-
-    The stored relpath is never trusted: an absolute path, a traversal, or a
-    symlink pointing outside the vault all answer ``False`` (B1 / B5).
-    """
-    if not relpath:
-        return False
-    try:
-        path = resolve_vault_member_relpath(Path(data_dir), member_id, relpath)
-    except ValueError:
-        return False
-    return path.is_file()
+def _page_has_image(
+    data_dir,
+    member_id: str,
+    document_id: str,
+    page_num: int,
+    relpath: object,
+) -> bool:
+    """True only when the locally built page path (or legacy safe path) exists."""
+    return (
+        page_image_path(
+            Path(data_dir), member_id, document_id, page_num, relpath
+        )
+        is not None
+    )
 
 
 # --- P5 clinical episodes / scenarios --------------------------------------
@@ -616,6 +621,7 @@ def search_member_documents(
 
 @router.get("/api/members/{member_id}/documents/{doc_id}")
 def document_detail(member_id: str, doc_id: str, request: Request):
+    settings = request.app.state.settings
     conn = _db(request)
     try:
         _require_member(conn, member_id)
@@ -634,7 +640,11 @@ def document_detail(member_id: str, doc_id: str, request: Request):
                 "page_num": p["page_num"],
                 "image_relpath": p["image_relpath"],
                 "has_image": _page_has_image(
-                    request.app.state.settings.data_dir, member_id, p["image_relpath"]
+                    settings.data_dir,
+                    member_id,
+                    doc_id,
+                    p["page_num"],
+                    p["image_relpath"],
                 ),
                 "text_length": len(p["extracted_text"] or ""),
             }
@@ -662,7 +672,41 @@ def document_detail(member_id: str, doc_id: str, request: Request):
             "biomarkers": biomarkers,
             "structured_notes": structured_notes,
             "job": _job_for(conn, doc_id),
+            "files": document_file_state(
+                conn,
+                Path(settings.data_dir),
+                document,
+                logos_mode=bool(settings.logos_mode),
+            ),
         }
+    finally:
+        conn.close()
+
+
+@router.post("/api/members/{member_id}/documents/{doc_id}/files/download")
+def approve_document_files_download(
+    member_id: str, doc_id: str, request: Request
+):
+    """Approve fetching a held-back study (over the automatic size limit)."""
+    settings = request.app.state.settings
+    conn = _db(request)
+    try:
+        _require_member(conn, member_id)
+        document = _require_document(conn, member_id, doc_id)
+        now = datetime.now(timezone.utc).isoformat()
+        conn.execute(
+            "INSERT INTO file_fetch_approvals(document_id, created_at)"
+            " VALUES (?, ?)"
+            " ON CONFLICT(document_id) DO UPDATE SET created_at = excluded.created_at",
+            (doc_id, now),
+        )
+        conn.commit()
+        return document_file_state(
+            conn,
+            Path(settings.data_dir),
+            document,
+            logos_mode=bool(settings.logos_mode),
+        )
     finally:
         conn.close()
 
@@ -767,7 +811,8 @@ def document_original_file(member_id: str, doc_id: str, request: Request):
             dicom_rows = [
                 dict(r)
                 for r in conn.execute(
-                    "SELECT i.relpath, i.instance_number, s.series_number,"
+                    "SELECT i.id AS id, i.series_id AS series_id, i.relpath,"
+                    " i.instance_number, s.series_number,"
                     " s.series_description, s.modality"
                     " FROM dicom_instances i"
                     " JOIN dicom_series s ON s.id = i.series_id"
@@ -784,7 +829,18 @@ def document_original_file(member_id: str, doc_id: str, request: Request):
         if not dicom_rows:
             raise HTTPException(status_code=404, detail="original DICOM files missing")
         data_dir = Path(settings.data_dir)
-        member_dir = (data_dir / "files" / member_id).resolve()
+        dicom_paths = [
+            dicom_instance_path(
+                data_dir, member_id, doc_id, row["series_id"], row["id"], row["relpath"]
+            )
+            for row in dicom_rows
+        ]
+        if settings.logos_mode and None in dicom_paths:
+            # Never hand out a scan with slices silently left out.
+            raise HTTPException(
+                status_code=409,
+                detail="This report's files haven't all arrived on this device yet.",
+            )
         tmp_dir = data_dir / ".tmp"
         tmp_dir.mkdir(parents=True, exist_ok=True)
         os.chmod(tmp_dir, 0o700)
@@ -796,13 +852,8 @@ def document_original_file(member_id: str, doc_id: str, request: Request):
         try:
             with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_STORED) as zf:
                 per_series_idx: dict[str, int] = {}
-                for row in dicom_rows:
-                    candidate = (data_dir / row["relpath"]).resolve()
-                    try:
-                        candidate.relative_to(member_dir)
-                    except (ValueError, OSError):
-                        continue
-                    if not candidate.is_file():
+                for row, candidate in zip(dicom_rows, dicom_paths):
+                    if candidate is None:
                         continue
                     s_num = f"{int(row['series_number']):03d}" if row["series_number"] is not None else "000"
                     s_label = safe_zip_component(row["series_description"] or row["modality"], "Series")
@@ -1013,17 +1064,18 @@ def document_page(member_id: str, doc_id: str, page_num: int, request: Request):
         ).fetchone()
     finally:
         conn.close()
-    if row is None or not row["image_relpath"]:
+    if row is None:
         raise HTTPException(status_code=404, detail="page not found")
-    # B1: the stored relpath is never trusted — resolve it strictly inside this
-    # member's vault directory (symlinks and traversal both 404).
-    try:
-        path = resolve_vault_member_relpath(
-            Path(settings.data_dir), member_id, row["image_relpath"]
-        )
-    except ValueError:
-        raise HTTPException(status_code=404, detail="page not found") from None
-    if not path.is_file():
+    # Locally built path (canonical) or a safe legacy stored path; never a
+    # path copied from another device.
+    path = page_image_path(
+        Path(settings.data_dir),
+        member_id,
+        doc_id,
+        page_num,
+        row["image_relpath"],
+    )
+    if path is None:
         raise HTTPException(status_code=404, detail="page image missing")
     return Response(content=path.read_bytes(), media_type="image/png")
 
