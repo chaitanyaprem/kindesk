@@ -17,6 +17,7 @@ from .auth import HandoffTokenStore, SameOriginMutationMiddleware, SecurityHeade
 from .backup import sweep_stale_snapshots
 from .config import DEFAULT_AUTH_PASSPHRASE, MIN_PASSPHRASE_LENGTH, Settings
 from .db import get_connection, init_db
+from .file_sync import sweep_incoming
 from .guidelines import seed_guidelines_fts
 from .ingestion import IngestionWorker
 from .llm_router import LLMRouter
@@ -115,6 +116,12 @@ async def engine_lifespan(settings: Settings, state_target: EngineRuntime) -> As
     # Curated offline guideline library (idempotent FTS5 seed).
     conn = get_connection(settings.db_path)
     try:
+        # Crash recovery for file transfers: drop parts whose row is no longer
+        # missing. A failure here must never stop startup.
+        try:
+            sweep_incoming(conn, Path(settings.data_dir))
+        except Exception:  # noqa: BLE001 — recovery hygiene is best-effort
+            _LOGGER.warning("startup file-incoming sweep failed", exc_info=True)
         seed_guidelines_fts(conn)
     finally:
         conn.close()

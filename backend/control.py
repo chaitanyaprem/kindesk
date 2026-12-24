@@ -17,9 +17,17 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.responses import Response
 
 from .backup import create_online_snapshot, delete_snapshot, validate_snapshot_id
 from .db import get_connection
+from .file_sync import (
+    describe_files,
+    list_missing_files,
+    read_piece,
+    receive_piece,
+    sweep_incoming,
+)
 from .sync_fold import (
     DEFAULT_SYNC_PAGE_MAX_BYTES,
     MAX_SYNC_EVENT_IDS_LIMIT,
@@ -42,6 +50,14 @@ MAX_SYNC_PAGE_MAX_BYTES = 16 * 1024 * 1024
 # Hard ceiling on one apply request body (Minor 2 / B2): the batch is parsed
 # before anything touches SQLite, so an oversize body is refused, not buffered.
 MAX_SYNC_APPLY_BODY_BYTES = 8 * 1024 * 1024
+# File transfer surface limits.
+MIN_FILE_MISSING_LIMIT = 1
+MAX_FILE_MISSING_LIMIT = 500
+DEFAULT_FILE_MISSING_LIMIT = 100
+MAX_FILE_DESCRIBE_KEYS = 16
+MAX_FILE_DESCRIBE_BODY_BYTES = 64 * 1024
+MIN_FILE_PIECE_LENGTH = 1
+MAX_FILE_PIECE_LENGTH = 1024 * 1024
 # Short on purpose: a URL handoff token is visible in /proc/<pid>/cmdline of the
 # browser process on a single-user desktop, so it must expire almost immediately.
 HANDOFF_TTL_SECONDS = 15.0
@@ -143,6 +159,45 @@ def create_control_app(
         finally:
             conn.close()
 
+    def _list_missing(db_path, data_dir: Path, after: str | None, limit: int) -> dict:
+        conn = get_connection(db_path)
+        try:
+            if after is None:
+                # A report deleted mid-transfer must not leave its part files behind.
+                sweep_incoming(conn, data_dir)
+            return list_missing_files(conn, data_dir, after, limit)
+        finally:
+            conn.close()
+
+    def _describe(db_path, data_dir: Path, keys: list) -> dict:
+        conn = get_connection(db_path)
+        try:
+            return {"files": describe_files(conn, data_dir, keys)}
+        finally:
+            conn.close()
+
+    def _read_piece(db_path, data_dir: Path, key: str, offset: int, length: int):
+        conn = get_connection(db_path)
+        try:
+            return read_piece(conn, data_dir, key, offset, length)
+        finally:
+            conn.close()
+
+    def _receive_piece(
+        db_path,
+        data_dir: Path,
+        key: str,
+        sha256: str,
+        total: int,
+        offset: int,
+        data: bytes,
+    ) -> dict:
+        conn = get_connection(db_path)
+        try:
+            return receive_piece(conn, data_dir, key, sha256, total, offset, data)
+        finally:
+            conn.close()
+
     @app.get("/sync/events", dependencies=[control_auth])
     @app.get("/control/sync/events", dependencies=[control_auth])
     async def sync_events(
@@ -241,6 +296,138 @@ def create_control_app(
                 return await asyncio.to_thread(_emit_genesis, runtime.settings.db_path)
             except (RuntimeError, OSError, sqlite3.Error):
                 raise HTTPException(status_code=500, detail="sync genesis failed") from None
+
+    @app.get("/sync/files/missing", dependencies=[control_auth])
+    @app.get("/control/sync/files/missing", dependencies=[control_auth])
+    async def sync_files_missing(
+        after: str = "",
+        limit: int = DEFAULT_FILE_MISSING_LIMIT,
+    ) -> dict:
+        """List missing files, paged by the last returned key."""
+        if not (MIN_FILE_MISSING_LIMIT <= limit <= MAX_FILE_MISSING_LIMIT):
+            raise HTTPException(status_code=400, detail="invalid file sync query parameters")
+        settings = runtime.settings
+        async with sync_lock:
+            try:
+                return await asyncio.to_thread(
+                    _list_missing,
+                    settings.db_path,
+                    Path(settings.data_dir),
+                    after or None,
+                    limit,
+                )
+            except (RuntimeError, OSError, sqlite3.Error):
+                raise HTTPException(status_code=500, detail="file sync read failed") from None
+
+    @app.post("/sync/files/describe", dependencies=[control_auth])
+    @app.post("/control/sync/files/describe", dependencies=[control_auth])
+    async def sync_files_describe(request: Request) -> dict:
+        """Return size + SHA-256 for held keys; unknown keys are omitted."""
+        declared = request.headers.get("content-length")
+        if declared is not None:
+            try:
+                if int(declared) > MAX_FILE_DESCRIBE_BODY_BYTES:
+                    raise HTTPException(status_code=413, detail="file sync body too large")
+            except ValueError:
+                raise HTTPException(status_code=400, detail="invalid file sync body") from None
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in request.stream():
+            total += len(chunk)
+            if total > MAX_FILE_DESCRIBE_BODY_BYTES:
+                raise HTTPException(status_code=413, detail="file sync body too large")
+            chunks.append(chunk)
+        try:
+            body = json.loads(b"".join(chunks) or b"null")
+        except ValueError:
+            raise HTTPException(status_code=400, detail="invalid file sync body") from None
+        keys = body.get("keys") if isinstance(body, dict) else None
+        if (
+            not isinstance(keys, list)
+            or not (1 <= len(keys) <= MAX_FILE_DESCRIBE_KEYS)
+        ):
+            raise HTTPException(status_code=400, detail="invalid file sync body")
+        settings = runtime.settings
+        try:
+            return await asyncio.to_thread(
+                _describe,
+                settings.db_path,
+                Path(settings.data_dir),
+                keys,
+            )
+        except (RuntimeError, OSError, sqlite3.Error):
+            raise HTTPException(status_code=500, detail="file sync read failed") from None
+
+    @app.get("/sync/files/piece", dependencies=[control_auth])
+    @app.get("/control/sync/files/piece", dependencies=[control_auth])
+    async def sync_files_piece_get(
+        key: str = "",
+        offset: int = 0,
+        length: int = 1,
+    ) -> Response:
+        """Serve one piece of a locally held file."""
+        if not (MIN_FILE_PIECE_LENGTH <= length <= MAX_FILE_PIECE_LENGTH):
+            raise HTTPException(status_code=400, detail="invalid file sync query parameters")
+        if offset < 0:
+            raise HTTPException(status_code=400, detail="invalid file sync query parameters")
+        settings = runtime.settings
+        try:
+            data = await asyncio.to_thread(
+                _read_piece,
+                settings.db_path,
+                Path(settings.data_dir),
+                key,
+                offset,
+                length,
+            )
+        except (RuntimeError, OSError, sqlite3.Error, ValueError):
+            raise HTTPException(status_code=500, detail="file sync read failed") from None
+        if data is None:
+            raise HTTPException(status_code=404, detail="file not held")
+        if data == b"":
+            raise HTTPException(status_code=416, detail="offset out of range")
+        return Response(content=data, media_type="application/octet-stream")
+
+    @app.post("/sync/files/piece", dependencies=[control_auth])
+    @app.post("/control/sync/files/piece", dependencies=[control_auth])
+    async def sync_files_piece_post(
+        request: Request,
+        key: str = "",
+        sha256: str = "",
+        total: int = 0,
+        offset: int = 0,
+    ) -> dict:
+        """Receive one piece of a file under the sync lock."""
+        declared = request.headers.get("content-length")
+        if declared is not None:
+            try:
+                if int(declared) > MAX_FILE_PIECE_LENGTH:
+                    raise HTTPException(status_code=413, detail="file sync piece too large")
+            except ValueError:
+                raise HTTPException(status_code=400, detail="invalid file sync piece") from None
+        chunks: list[bytes] = []
+        body_total = 0
+        async for chunk in request.stream():
+            body_total += len(chunk)
+            if body_total > MAX_FILE_PIECE_LENGTH:
+                raise HTTPException(status_code=413, detail="file sync piece too large")
+            chunks.append(chunk)
+        body = b"".join(chunks)
+        settings = runtime.settings
+        async with sync_lock:
+            try:
+                return await asyncio.to_thread(
+                    _receive_piece,
+                    settings.db_path,
+                    Path(settings.data_dir),
+                    key,
+                    sha256,
+                    total,
+                    offset,
+                    body,
+                )
+            except (RuntimeError, OSError, sqlite3.Error):
+                raise HTTPException(status_code=500, detail="file sync receive failed") from None
 
     @app.get("/control/health", dependencies=[control_auth])
     async def control_health() -> dict:

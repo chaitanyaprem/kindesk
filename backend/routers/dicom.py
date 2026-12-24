@@ -30,6 +30,7 @@ from ..dicom import (
     parse_dicom_metadata,
     render_dicom_thumbnail_png,
 )
+from ..file_sync import dicom_instance_path
 from ..normalizer import detect_patient_mismatch, parse_indian_date
 from ..sync_fold import (
     TABLE_META,
@@ -163,18 +164,6 @@ def _member_dicom_dir(data_dir: Path, member_id: str, doc_id: str) -> Path:
     study_dir.relative_to(member_dir)
     study_dir.mkdir(parents=True, exist_ok=True)
     return study_dir
-
-
-def _resolve_member_relpath(data_dir: Path, member_id: str, relpath: str) -> Path:
-    member_dir = (Path(data_dir) / "files" / member_id).resolve()
-    candidate = (Path(data_dir) / relpath).resolve()
-    try:
-        candidate.relative_to(member_dir)
-    except (ValueError, OSError):
-        raise HTTPException(status_code=404, detail="DICOM file not found")
-    if not candidate.is_file():
-        raise HTTPException(status_code=404, detail="DICOM file missing")
-    return candidate
 
 
 def _is_zip_upload(filename: str | None, data: bytes) -> bool:
@@ -968,7 +957,7 @@ async def get_dicom_instance_pixels(
         _require_member(conn, member_id)
         _require_dicom_doc(conn, member_id, doc_id)
         row = conn.execute(
-            "SELECT relpath, num_frames FROM dicom_instances"
+            "SELECT series_id, relpath, num_frames FROM dicom_instances"
             " WHERE id = ? AND document_id = ? AND member_id = ?",
             (instance_id, doc_id, member_id),
         ).fetchone()
@@ -981,7 +970,16 @@ async def get_dicom_instance_pixels(
     if frame < 0 or frame >= num_frames:
         raise HTTPException(status_code=400, detail="frame index out of range")
 
-    path = _resolve_member_relpath(Path(settings.data_dir), member_id, row["relpath"])
+    path = dicom_instance_path(
+        Path(settings.data_dir),
+        member_id,
+        doc_id,
+        row["series_id"],
+        instance_id,
+        row["relpath"],
+    )
+    if path is None:
+        raise HTTPException(status_code=404, detail="DICOM file missing")
     try:
         decoded = await asyncio.to_thread(decode_dicom_frame, path, frame)
     except Exception as exc:
@@ -1023,7 +1021,7 @@ async def get_dicom_series_thumbnail(
         if series_row is None:
             raise HTTPException(status_code=404, detail="DICOM series not found")
         instances = conn.execute(
-            "SELECT relpath FROM dicom_instances"
+            "SELECT id, series_id, relpath FROM dicom_instances"
             " WHERE series_id = ? AND document_id = ? AND member_id = ?"
             " ORDER BY"
             "  CASE WHEN slice_location IS NULL THEN 1 ELSE 0 END,"
@@ -1050,7 +1048,16 @@ async def get_dicom_series_thumbnail(
         )
 
     mid = instances[len(instances) // 2]
-    src_path = _resolve_member_relpath(data_dir, member_id, mid["relpath"])
+    src_path = dicom_instance_path(
+        data_dir,
+        member_id,
+        doc_id,
+        mid["series_id"],
+        mid["id"],
+        mid["relpath"],
+    )
+    if src_path is None:
+        raise HTTPException(status_code=404, detail="DICOM file missing")
     try:
         png_bytes = await asyncio.to_thread(render_dicom_thumbnail_png, src_path)
         await asyncio.to_thread(write_private_bytes, thumb_path, png_bytes)
