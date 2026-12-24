@@ -130,6 +130,10 @@ public:
     /// (`POST /sync/genesis`) — one event per pre-existing row.
     bool triggerSyncGenesis(std::string& response_out, std::string& error_out) const;
 
+    /// Milliseconds since someone last clicked or typed in the browser app.
+    /// False when nobody has, or the engine can't be asked.
+    bool browserIdleMs(std::uint64_t& idle_ms_out) const;
+
     /// Host/internal helpers for the file-sync control endpoints. Lock-free of
     /// `mu_` during the round trip, like `pullSyncEventsJson()`.
     bool listMissingFiles(const std::string& after, int limit, std::string& json_out,

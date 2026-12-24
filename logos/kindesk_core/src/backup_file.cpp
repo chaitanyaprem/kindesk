@@ -396,6 +396,12 @@ bool BackupFileAdapter::open(const std::string& path, std::string& error_out) {
         if (errno == ELOOP) {
             return fail(error_out, "refusing to open a symlink backup file");
         }
+        if (errno == ENOENT || errno == ENOTDIR) {
+            return fail(error_out, "The backup file was not found.");
+        }
+        if (errno == EACCES) {
+            return fail(error_out, "KinDesk is not allowed to read this backup file.");
+        }
         return fail(error_out, errnoText("open " + path));
     }
     FdGuard fd_guard(fd);

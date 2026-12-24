@@ -8,6 +8,7 @@ import {
   listMembers,
   logout as apiLogout,
   registerUnauthorizedHandler,
+  reportActivity,
 } from './lib/api'
 import { LoginGate } from './components/LoginGate'
 import { Header } from './components/Header'
@@ -246,6 +247,14 @@ export default function App() {
       }
       checking = false
     }
+    let reportedAt = 0
+    const onInput = () => {
+      if (Date.now() - reportedAt < 60_000) return
+      reportedAt = Date.now()
+      reportActivity().catch(() => undefined)
+    }
+    const inputs = ['pointerdown', 'keydown', 'wheel', 'touchstart'] as const
+    for (const name of inputs) window.addEventListener(name, onInput, { passive: true })
     const timer = window.setInterval(() => void check(), 2000)
     const onVisible = () => {
       if (document.visibilityState === 'visible') void check()
@@ -253,6 +262,7 @@ export default function App() {
     document.addEventListener('visibilitychange', onVisible)
     return () => {
       stopped = true
+      for (const name of inputs) window.removeEventListener(name, onInput)
       window.clearInterval(timer)
       document.removeEventListener('visibilitychange', onVisible)
     }

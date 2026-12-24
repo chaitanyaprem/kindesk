@@ -115,6 +115,11 @@ std::array<std::uint8_t, 32> fileSignatureDigest(const std::string& topic_id_hex
 bool isValidFileKey(std::string_view key) {
     static constexpr std::size_t kPrefixAndColon = 9;  // "original:"
     static constexpr std::size_t kUuidChars = 36;
+    // Spec B3: offloaded sync blobs ride the file worker as
+    // `blob:<64 lowercase hex sha256>`; their local CID is `kdc1_<hex>`.
+    if (key.size() == 5 + 64 && key.substr(0, 5) == "blob:") {
+        return isLowerHexN(key.substr(5), 64);
+    }
     if (key.size() < kPrefixAndColon + 1) {
         return false;
     }

@@ -793,8 +793,12 @@ bool SyncEngine::verifyAndOpenWireFrame(std::span<const std::uint8_t> wire,
 }
 
 bool SyncEngine::openVerifiedFrame(const SignedSealedEvent& signed_out,
-                                   SecretBytes& event_json_out, std::string& error_out) const {
+                                   SecretBytes& event_json_out, std::string& error_out,
+                                   bool* transient_out) const {
     event_json_out.clear();
+    if (transient_out != nullptr) {
+        *transient_out = false;
+    }
     if (signed_out.epoch < store_.minAllowedEpoch()) {
         return failWith(error_out, "frame epoch is below this device's minimum allowed epoch");
     }
@@ -864,34 +868,75 @@ bool SyncEngine::openVerifiedFrame(const SignedSealedEvent& signed_out,
         return failWith(error_out, "blob pointer chunk count does not match its size");
     }
 
-    std::vector<std::uint8_t> assembled;
-    assembled.reserve(pointer_size);
+    // Fetch EVERY chunk before failing: when the first chunk misses, the
+    // exchange records its CID as wanted so the LAN worker can ask for it; if
+    // we stopped at chunk 0 an N-chunk event would need N retries, one chunk
+    // each. Every getBlob attempt happens outside any lock the engine holds.
+    std::vector<std::vector<std::uint8_t>> chunks(chunk_cids->items.size());
+    const auto wipe_chunks = [&chunks]() {
+        for (std::vector<std::uint8_t>& chunk : chunks) {
+            if (!chunk.empty()) {
+                wipeBytes(chunk.data(), chunk.size());
+                chunk.clear();
+            }
+        }
+    };
+    bool any_failed = false;
+    bool any_transient = false;
+    bool any_permanent = false;
+    std::string first_chunk_error;
     for (std::size_t index = 0; index < chunk_cids->items.size(); ++index) {
         const JsonValue& item = chunk_cids->items[index];
         if (item.type != JsonValue::Type::String || !isValidStorageLocator(item.text)) {
-            wipeBytes(assembled.data(), assembled.size());
+            wipe_chunks();
             return failWith(error_out, "blob pointer names an invalid chunk CID");
         }
-        std::vector<std::uint8_t> blob;
-        if (!storage_.getBlob(item.text, blob, error_out)) {
-            wipeBytes(assembled.data(), assembled.size());
-            return false;
+        std::string chunk_error;
+        if (!storage_.getBlob(item.text, chunks[index], chunk_error)) {
+            any_failed = true;
+            if (isBlobPendingError(chunk_error)) {
+                any_transient = true;
+            } else {
+                any_permanent = true;
+            }
+            if (first_chunk_error.empty()) {
+                first_chunk_error = chunk_error;
+            }
+            chunks[index].clear();
         }
+    }
+    if (any_failed) {
+        wipe_chunks();
+        error_out = first_chunk_error.empty() ? std::string("offloaded chunk fetch failed")
+                                              : first_chunk_error;
+        if (transient_out != nullptr) {
+            *transient_out = any_transient && !any_permanent;
+        }
+        return false;
+    }
+
+    std::vector<std::uint8_t> assembled;
+    assembled.reserve(pointer_size);
+    for (std::size_t index = 0; index < chunk_cids->items.size(); ++index) {
+        const std::vector<std::uint8_t>& blob = chunks[index];
         const std::string chunk_aad = "kindesk:sync:blob:" + topic_id_hex_ + ":" +
                                       signed_out.event_id + ":" + std::to_string(index);
         SecretBytes chunk_plaintext;
         if (!unsealEnvelope(sync_subkey, EnvelopeKind::BackupChunk, blob, chunk_aad,
                             chunk_plaintext, &error_out)) {
+            wipe_chunks();
             wipeBytes(assembled.data(), assembled.size());
             return false;
         }
         if (assembled.size() + chunk_plaintext.size() > pointer_size) {
+            wipe_chunks();
             wipeBytes(assembled.data(), assembled.size());
             return failWith(error_out, "offloaded chunks exceed the declared payload size");
         }
         assembled.insert(assembled.end(), chunk_plaintext.data(),
                          chunk_plaintext.data() + chunk_plaintext.size());
     }
+    wipe_chunks();
     if (assembled.size() != pointer_size) {
         wipeBytes(assembled.data(), assembled.size());
         return failWith(error_out, "offloaded chunks are shorter than the declared payload size");
@@ -1116,9 +1161,13 @@ bool SyncEngine::handleIncomingWireFrame(std::span<const std::uint8_t> wire, Syn
     }
 
     SecretBytes opened;
-    if (!openVerifiedFrame(signed_ev, opened, error_out)) {
+    bool open_transient = false;
+    if (!openVerifiedFrame(signed_ev, opened, error_out, &open_transient)) {
         if (stats_out != nullptr) {
             ++stats_out->rejected;
+        }
+        if (open_transient && transient_out != nullptr) {
+            *transient_out = true;
         }
         return false;
     }
@@ -1350,7 +1399,14 @@ std::size_t SyncEngine::retryPendingApplies(SyncStats& stats_out, std::string& e
         return 0;
     }
     const std::uint64_t now = currentSteadyMs();
-    if (!pending_apply_ready_ &&
+    bool any_blob_waiting = false;
+    for (const PendingApply& entry : pending_apply_) {
+        if (entry.waiting_for_blobs) {
+            any_blob_waiting = true;
+            break;
+        }
+    }
+    if (!pending_apply_ready_ && !any_blob_waiting &&
         now < last_pending_apply_ms_ + kPendingApplyRetryIntervalMs) {
         return 0;
     }
@@ -1358,26 +1414,58 @@ std::size_t SyncEngine::retryPendingApplies(SyncStats& stats_out, std::string& e
     last_pending_apply_ms_ = now;
 
     std::size_t applied = 0;
+    std::deque<PendingApply> kept;
+    bool stop_pass = false;
     while (!pending_apply_.empty()) {
+        PendingApply entry = std::move(pending_apply_.front());
+        pending_apply_.pop_front();
+        if (stop_pass) {
+            kept.push_back(std::move(entry));
+            continue;
+        }
         bool transient = false;
         std::string frame_error;
-        const bool handled = handleIncomingWireFrame(pending_apply_.front().wire, &stats_out,
-                                                     frame_error, &transient);
+        const bool handled =
+            handleIncomingWireFrame(entry.wire, &stats_out, frame_error, &transient);
         if (handled) {
             ++applied;
-            removeOldestPendingApply();
+            pending_apply_ids_.erase(entry.event_id);
+            pending_apply_bytes_ = entry.wire.size() <= pending_apply_bytes_
+                                       ? pending_apply_bytes_ - entry.wire.size()
+                                       : 0;
+            if (!entry.wire.empty()) {
+                wipeBytes(entry.wire.data(), entry.wire.size());
+            }
             continue;
         }
         if (transient) {
+            if (isBlobPendingError(frame_error)) {
+                // Blobs are still arriving over the LAN. Keep this event and
+                // keep walking so a large record waiting for chunks never
+                // holds up a later event behind it.
+                entry.waiting_for_blobs = true;
+                kept.push_back(std::move(entry));
+                continue;
+            }
             // The engine is still down: keep this frame and stop the pass so a
             // whole queue is not hammered against a failing engine.
+            entry.waiting_for_blobs = false;
             error_out = frame_error;
-            break;
+            kept.push_back(std::move(entry));
+            stop_pass = true;
+            continue;
         }
         // Permanent failure (revoked sender, tampered frame): the frame can
         // never apply, so drop it and keep walking.
-        removeOldestPendingApply();
+        pending_apply_ids_.erase(entry.event_id);
+        pending_apply_bytes_ = entry.wire.size() <= pending_apply_bytes_
+                                   ? pending_apply_bytes_ - entry.wire.size()
+                                   : 0;
+        if (!entry.wire.empty()) {
+            wipeBytes(entry.wire.data(), entry.wire.size());
+        }
     }
+    pending_apply_ = std::move(kept);
     return applied;
 }
 

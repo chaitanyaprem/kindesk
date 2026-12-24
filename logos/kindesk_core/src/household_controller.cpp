@@ -439,7 +439,8 @@ std::string boolJson(bool value) { return value ? "true" : "false"; }
 HouseholdController::HouseholdController(HouseholdControllerConfig config,
                                          const EngineSupervisor* supervisor,
                                          StorageAdapter* external_storage,
-                                         MessagingTransport* external_transport)
+                                         MessagingTransport* external_transport,
+                                         StorageAdapter* external_sync_storage)
     : config_(std::move(config)), supervisor_(supervisor),
       pairing_alive_(std::make_shared<bool>(true)) {
     std::lock_guard<std::mutex> guard(mu_);
@@ -458,6 +459,7 @@ HouseholdController::HouseholdController(HouseholdControllerConfig config,
         local_storage_ = std::make_unique<LocalDirStorageAdapter>(config_.storage_dir);
         storage_ = local_storage_.get();
     }
+    sync_storage_ = external_sync_storage != nullptr ? external_sync_storage : storage_;
 
     if (external_transport != nullptr) {
         transport_ = external_transport;
@@ -1147,9 +1149,10 @@ bool HouseholdController::openStoreAndEngineLocked(std::string& error_out) {
         return true;
     }
 
+    StorageAdapter& engine_storage = sync_storage_ != nullptr ? *sync_storage_ : *storage_;
     sync_engine_ = std::make_unique<SyncEngine>(supervisor_, identity_, trusted_peers_, keyring_,
-                                                active_epoch_, topic_id_hex_, *store_, *storage_,
-                                                *transport_);
+                                                active_epoch_, topic_id_hex_, *store_,
+                                                engine_storage, *transport_);
     sync_engine_->setHouseholdAuthorityPublicKey(authority_pub_);
     sync_engine_->restorePendingApplyFrames(std::move(held_pending_apply_));
     held_pending_apply_.clear();
@@ -3129,6 +3132,20 @@ AutoSyncOutcome HouseholdController::autoSyncCatchup(std::string& error_out) {
         return AutoSyncOutcome::Error;
     }
     return AutoSyncOutcome::Ran;
+}
+
+void HouseholdController::noteBrowserUse(std::uint64_t idle_ms) {
+    std::lock_guard<std::mutex> guard(mu_);
+    if (expireIfIdleLocked() || session_token_.empty()) {
+        return;
+    }
+    const std::uint64_t now = nowMsLocked();
+    if (idle_ms > now || now - idle_ms <= last_activity_ms_) {
+        return;
+    }
+    last_activity_ms_ = now - idle_ms;
+    std::lock_guard<std::mutex> token_guard(token_mu_);
+    fast_last_activity_ms_ = last_activity_ms_;
 }
 
 AutoSyncOutcome HouseholdController::fileSyncReady(std::string& lan_topic_out,

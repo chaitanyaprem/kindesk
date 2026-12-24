@@ -1,5 +1,7 @@
 #include "engine_supervisor.hpp"
 
+#include "json_min.hpp"
+
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
@@ -1175,6 +1177,35 @@ bool EngineSupervisor::requestLoginHandoffUrl(std::string& url_out,
         return false;
     }
     url_out = std::move(url);
+    return true;
+}
+
+bool EngineSupervisor::browserIdleMs(std::uint64_t& idle_ms_out) const {
+    std::string uds_path;
+    std::string token;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!isRunningLocked()) {
+            return false;
+        }
+        uds_path = resolvedUdsPathLocked();
+        token = control_token_;
+    }
+    const ScopedTokenWipe token_wipe(token);
+    UdsControlClient client(uds_path, token);
+    client.setTimeoutMs(2000);
+    const HttpResponse response = client.health();
+    if (!response.error.empty() || response.status_code != 200) {
+        return false;
+    }
+    JsonValue root;
+    std::string error;
+    JsonParser parser(response.body);
+    std::size_t idle = 0;
+    if (!parser.parse(root, error) || !jsonSize(root, "user_idle_ms", &idle)) {
+        return false;
+    }
+    idle_ms_out = static_cast<std::uint64_t>(idle);
     return true;
 }
 

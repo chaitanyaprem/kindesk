@@ -102,7 +102,8 @@ struct OpenedFileFrame {
 };
 
 /// File keys look like `original:<uuid>`, `page:<uuid>`, `dicom:<uuid>`, where
-/// the suffix is exactly 36 characters from `[0-9a-fA-F-]`.
+/// the suffix is exactly 36 characters from `[0-9a-fA-F-]`, or `blob:<64 hex>`
+/// for an offloaded sync blob (`kdc1_<64 hex>` local CID).
 bool isValidFileKey(std::string_view key);
 
 /// True for exactly 64 lowercase hex characters.

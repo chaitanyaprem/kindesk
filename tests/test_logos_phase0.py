@@ -416,6 +416,7 @@ def test_control_app_requires_a_bearer_token(tmp_path: Path) -> None:
             "port",
             "uptime_seconds",
             "worker_running",
+            "user_idle_ms",
         }
         assert body["status"] == "ok"
         assert body["logos_mode"] is True
@@ -1111,3 +1112,41 @@ def test_sigterm_with_an_open_sse_stream_exits_within_10s(
         if proc.poll() is None:
             proc.kill()
         proc.wait(timeout=30)
+
+
+def test_only_reported_browser_activity_counts_as_use(tmp_path: Path) -> None:
+    """Polling never looks like use; a reported click does, and needs a login."""
+    from backend.config import Settings
+    from backend.control import create_control_app
+    from backend.db import init_db
+    from backend.main import build_runtime, create_app
+    from backend.vault import init_vault
+
+    settings = Settings(
+        data_dir=str(tmp_path / "v"),
+        auth_passphrase="synthetic-test-passphrase",
+        disable_dotenv=True,
+        logos_mode=True,
+        primary_llm_url="http://127.0.0.1:1/v1",
+        secondary_llm_url="http://127.0.0.1:1/v1",
+        fallback_llm_url="http://127.0.0.1:1/v1",
+    )
+    init_vault(Path(settings.data_dir))
+    init_db(settings.db_path)
+    runtime = build_runtime(settings)
+    ctl = TestClient(create_control_app(runtime, CONTROL_TOKEN))
+    auth = {"Authorization": f"Bearer {CONTROL_TOKEN}"}
+
+    def idle_ms():
+        return ctl.get("/control/health", headers=auth).json()["user_idle_ms"]
+
+    app = create_app(settings, runtime=runtime)
+    with TestClient(app, base_url="http://127.0.0.1:8770") as browser:
+        assert browser.post("/api/system/activity").status_code == 401
+        login = {"passphrase": "synthetic-test-passphrase"}
+        assert browser.post("/api/auth/login", json=login).status_code == 200
+        browser.get("/api/auth/status")
+        browser.get("/api/system/status")
+        assert idle_ms() is None
+        assert browser.post("/api/system/activity").status_code == 204
+        assert 0 <= idle_ms() < 5000
