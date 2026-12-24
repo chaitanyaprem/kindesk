@@ -2535,7 +2535,9 @@ bool HouseholdController::latestBackupJson(const std::string& session_token,
                                            std::string& json_out, std::string& error_out) {
     std::lock_guard<std::mutex> guard(mu_);
     json_out.clear();
-    if (!validateSessionLocked(session_token, error_out)) {
+    // The view also calls this when a peer's newer backup arrives, which is not
+    // user activity: it must never refresh the idle timer.
+    if (!validateSessionLocked(session_token, error_out, false)) {
         return false;
     }
     const bool available = !latest_backup_.manifest_cid.empty() &&

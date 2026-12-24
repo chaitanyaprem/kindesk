@@ -79,10 +79,11 @@ Item {
     // Spec A3: the latest-backup pointer advertised by every paired device.
     property bool latestBackupAvailable: false
     property int latestBackupEpoch: 0
-    property int latestBackupAgeMs: -1
+    // Not an int: milliseconds overflow 32 bits after about 25 days.
+    property double latestBackupAgeMs: -1
     property bool latestBackupFromThisDevice: false
-    // One authenticated fetch per unavailable -> available transition, so the
-    // 2 s unauthenticated status poll never turns into an authenticated poll.
+    // One authenticated fetch per new latest backup, so the 2 s
+    // unauthenticated status poll never turns into an authenticated poll.
     property bool latestBackupFetched: false
     property bool restoreInFlight: false
     property bool restoreRetryable: false
@@ -221,12 +222,16 @@ Item {
         root.lastSyncAgeMs = obj.last_sync_age_ms === undefined ? -1 : Number(obj.last_sync_age_ms)
         root.lastCatchupAgeMs = obj.last_catchup_age_ms === undefined ? -1 : Number(obj.last_catchup_age_ms)
         var wasLatestBackupAvailable = root.latestBackupAvailable
+        var previousBackupAgeMs = root.latestBackupAgeMs
         root.latestBackupAvailable = obj.latest_backup_available === true
         root.latestBackupEpoch = obj.latest_backup_epoch === undefined ? 0 : (Number(obj.latest_backup_epoch) || 0)
         root.latestBackupAgeMs = obj.latest_backup_age_ms === undefined ? -1 : Number(obj.latest_backup_age_ms)
         if (!root.latestBackupAvailable) {
             root.latestBackupFetched = false
-        } else if (!wasLatestBackupAvailable || !root.latestBackupFetched) {
+        } else if (!wasLatestBackupAvailable || !root.latestBackupFetched
+                   || root.latestBackupAgeMs < previousBackupAgeMs - 1000) {
+            // A backup only gets older, so a smaller age means a newer backup.
+            // The second of slack covers replies that arrive out of order.
             root.latestBackupFetched = true
             root.refreshLatestBackup()
         }
@@ -306,6 +311,8 @@ Item {
             }, 30000)
         }
         root.pairingSas = obj.sas ? String(obj.sas) : ""
+        // The code is spent as soon as a device answers it.
+        if (root.pairingState !== "waiting_for_joiner") root.pairingCode = ""
         if (obj.code !== undefined && String(obj.code).length > 0) root.pairingCode = String(obj.code)
         if (obj.expires_in_s !== undefined) root.pairingExpiresS = Number(obj.expires_in_s) || 0
         if (obj.peer_device_id !== undefined) root.pairingPeerId = String(obj.peer_device_id)
@@ -383,10 +390,12 @@ Item {
         if (root.lockBusy || root.busy) return
         if (root.sessionToken.length === 0) { root.resetPairingState(); return }
         var gen = root.sessionGen
+        var note = root.pairingState === "done" ? "Device paired"
+                : (root.pairingState === "failed" ? "Ready to pair again" : "Pairing cancelled")
         root.actAuthed("cancelPairing", [], 20000, function () {
             if (root.lockBusy || root.sessionGen !== gen) return
             root.resetPairingState()
-            root.lastNote = "Pairing cancelled"
+            root.lastNote = note
         })
     }
 
@@ -474,10 +483,10 @@ Item {
         root.act(method, full, timeoutMs, onOk)
     }
 
-    // Fetches the authenticated latest-backup pointer once per availability
-    // transition. It never runs on a timer, so the 2 s unauthenticated status
-    // poll stays unauthenticated. Carries no secret; the phrase is still typed
-    // by the user at restore time.
+    // Fetches the authenticated latest-backup pointer when a backup becomes
+    // available and when a newer one replaces it. It never runs on a timer, so
+    // the 2 s unauthenticated status poll stays unauthenticated. Carries no
+    // secret; the phrase is still typed by the user at restore time.
     function refreshLatestBackup() {
         if (root.sessionToken.length === 0) return
         var token = root.sessionToken
