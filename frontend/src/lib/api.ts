@@ -26,6 +26,7 @@ import type {
   DicomStudyPayload,
   DoctorBrief,
   DocumentDetailResponse,
+  DocumentFiles,
   DocumentPatchBody,
   DocumentRecord,
   DocumentSearchResponse,
@@ -136,6 +137,9 @@ function jsonInit(method: string, body: unknown): RequestInit {
 // ---------------------------------------------------------------------------
 // Auth
 // ---------------------------------------------------------------------------
+
+/** Someone is using the page, so a Basecamp vault should not lock itself. */
+export const reportActivity = () => request<void>('/api/system/activity', { method: 'POST' })
 
 export const getAuthStatus = () => request<AuthStatus>('/api/auth/status')
 
@@ -423,6 +427,12 @@ export const unlockDocument = (memberId: string, docId: string, password: string
 export const reextractDocument = (memberId: string, docId: string) =>
   request<{ document: DocumentRecord; status: string }>(
     `/api/members/${encodeURIComponent(memberId)}/documents/${encodeURIComponent(docId)}/reextract`,
+    { method: 'POST' },
+  )
+
+export const downloadDocumentFiles = (memberId: string, docId: string) =>
+  request<DocumentFiles>(
+    `/api/members/${encodeURIComponent(memberId)}/documents/${encodeURIComponent(docId)}/files/download`,
     { method: 'POST' },
   )
 

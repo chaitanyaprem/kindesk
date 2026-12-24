@@ -61,6 +61,10 @@ Item {
     property bool autoSync: false
     property string autoSyncOutcome: "locked"
     property int lastSyncAgeMs: -1
+    property int filesWaiting: 0
+    property int filesHeldBack: 0
+    property bool filesNoSpace: false
+    property int lanPeers: 0
     property int lastCatchupAgeMs: -1
 
     property string rotationNotice: ""
@@ -220,6 +224,12 @@ Item {
         root.autoSync = obj.auto_sync === true
         root.autoSyncOutcome = obj.auto_sync_last_outcome ? String(obj.auto_sync_last_outcome) : "locked"
         root.lastSyncAgeMs = obj.last_sync_age_ms === undefined ? -1 : Number(obj.last_sync_age_ms)
+        // Report and scan files: the host leaves this out on older cores.
+        var files = obj.files || ({})
+        root.filesHeldBack = Number(files.files_held_back) || 0
+        root.filesWaiting = Math.max(0, (Number(files.files_missing) || 0) - root.filesHeldBack)
+        root.filesNoSpace = files.no_space === true
+        root.lanPeers = Number(files.lan_peers) || 0
         root.lastCatchupAgeMs = obj.last_catchup_age_ms === undefined ? -1 : Number(obj.last_catchup_age_ms)
         var wasLatestBackupAvailable = root.latestBackupAvailable
         var previousBackupAgeMs = root.latestBackupAgeMs
@@ -1096,6 +1106,25 @@ Item {
                                        : " · waiting for first pass"))
                                  : "Auto-sync unavailable")
                         color: "#93a89c"
+                        font.pixelSize: 12
+                        wrapMode: Text.WordWrap
+                        textFormat: Text.PlainText
+                    }
+                    Text {
+                        objectName: "filesStatus"
+                        width: parent.width
+                        visible: root.filesWaiting > 0 || root.filesHeldBack > 0 || root.filesNoSpace
+                        text: root.filesNoSpace
+                              ? "Files: not enough free disk space to fetch report files"
+                              : (root.filesWaiting > 0
+                                 ? "Files: " + root.filesWaiting + " waiting"
+                                   + (root.lanPeers === 0 ? " for another device on this network" : "")
+                                 : "")
+                                + (root.filesHeldBack > 0
+                                   ? (root.filesWaiting > 0 ? " · " : "Files: ")
+                                     + root.filesHeldBack + " in large scans (open the scan to download)"
+                                   : "")
+                        color: root.filesNoSpace ? "#e0b15a" : "#93a89c"
                         font.pixelSize: 12
                         wrapMode: Text.WordWrap
                         textFormat: Text.PlainText

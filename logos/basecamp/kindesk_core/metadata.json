@@ -8,7 +8,7 @@
   "author": "KinDesk",
   "main": "kindesk_core_plugin",
   "dependencies": [],
-  "optional_dependencies": ["loam_core", "delivery_module", "storage_module"],
+  "optional_dependencies": ["loam_core", "delivery_module", "storage_module", "lan_mesh"],
   "dependency_overrides": {
     "loam_core": {
       "input": "loam_core_src",
@@ -24,6 +24,11 @@
       "input": "storage_module_src",
       "file": "src/storage_module_plugin.h",
       "impl_class": "StorageModuleImpl"
+    },
+    "lan_mesh": {
+      "input": "loam_core_src",
+      "file": "lan_mesh/src/lan_mesh_impl.h",
+      "impl_class": "LanMeshImpl"
     }
   },
   "concurrency": "multi",

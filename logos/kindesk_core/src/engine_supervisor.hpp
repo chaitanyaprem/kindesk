@@ -22,8 +22,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <span>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include <sys/types.h>
 
@@ -128,6 +130,27 @@ public:
     /// (`POST /sync/genesis`) — one event per pre-existing row.
     bool triggerSyncGenesis(std::string& response_out, std::string& error_out) const;
 
+    /// Host/internal helpers for the file-sync control endpoints. Lock-free of
+    /// `mu_` during the round trip, like `pullSyncEventsJson()`.
+    bool listMissingFiles(const std::string& after, int limit, std::string& json_out,
+                          std::string& error_out) const;
+    bool describeFiles(const std::vector<std::string>& keys, std::string& json_out,
+                       std::string& error_out) const;
+    bool readFilePiece(const std::string& key, std::uint64_t offset, std::uint32_t length,
+                       std::string& bytes_out, std::string& error_out,
+                       bool* not_found_out = nullptr) const;
+    bool submitFilePiece(const std::string& key, const std::string& sha256,
+                         std::uint64_t total, std::uint64_t offset,
+                         std::span<const std::uint8_t> body, std::string& response_out,
+                         std::string& error_out) const;
+    bool submitFilePiece(const std::string& key, const std::string& sha256,
+                         std::uint64_t total, std::uint64_t offset, const std::string& body,
+                         std::string& response_out, std::string& error_out) const;
+
+    /// Test-only seam: overrides `isRunning()` so controller tests can run
+    /// without spawning the Python engine. Default leaves the real pid check.
+    void setRunningForTesting(bool running);
+
     /// `uds_path`, or `<data_dir>/run/control.sock` when unset.
     std::string resolvedUdsPath() const;
 
@@ -167,6 +190,7 @@ private:
     mutable dev_t socket_dev_ = 0;
     mutable ino_t socket_ino_ = 0;
     mutable int lock_fd_ = -1;
+    mutable int test_running_ = -1;  // -1 = use pid check; 0/1 = test override
     mutable bool last_exit_known_ = false;
     mutable int last_exit_code_ = 0;
     mutable int last_exit_signal_ = 0;

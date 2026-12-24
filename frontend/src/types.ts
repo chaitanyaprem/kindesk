@@ -254,9 +254,18 @@ export interface IngestionJob {
   updated_at: string
 }
 
+/** Which of a report's files are on this device (file sync between devices). */
+export interface DocumentFiles {
+  state: 'complete' | 'waiting' | 'held_back' | 'missing'
+  missing: number
+  total: number
+  missing_bytes: number | null
+}
+
 export interface DocumentDetailResponse {
   document: DocumentRecord
   pages: PageMeta[]
+  files: DocumentFiles
   biomarkers: BiomarkerRow[]
   structured_notes: StructuredNote[] | null
   job: IngestionJob | null

@@ -43,6 +43,7 @@
 #include "crypto.hpp"
 #include "device_identity.hpp"
 #include "engine_supervisor.hpp"
+#include "file_frames.hpp"
 #include "logos_adapters.hpp"
 #include "pairing_rendezvous.hpp"
 #include "storage_adapter.hpp"
@@ -325,6 +326,22 @@ public:
     /// for frames missed while a peer slept. Same lock and idle gating as
     /// `autoSyncTick`.
     AutoSyncOutcome autoSyncCatchup(std::string& error_out);
+
+    /// Spec B1c: token-free file-sync readiness. `Ran` only while the session
+    /// is live (never refreshed), the device is joined, and the engine runs.
+    AutoSyncOutcome fileSyncReady(std::string& lan_topic_out, std::string& own_pub_hex_out,
+                                  std::uint64_t& session_gen_out);
+
+    /// Seal one KDF1 plaintext under the current session's file subkey. Fails
+    /// when locked or when `session_gen` is not the current generation.
+    bool sealFileFrame(std::uint64_t session_gen,
+                       const std::array<std::uint8_t, kFileRequestIdBytes>& request_id,
+                       std::span<const std::uint8_t> plaintext,
+                       std::vector<std::uint8_t>& wire_out, std::string& error_out);
+
+    /// Verify, unseal and decode one KDF1 frame under the current session.
+    bool openFileFrame(std::uint64_t session_gen, std::span<const std::uint8_t> wire,
+                       OpenedFileFrame& out, std::string& error_out);
 
     /// Fast, lock-free-of-`mu_` session checks for the host's cancellation path.
     /// All touch ONLY `token_mu_` and never do I/O or KDF work.
