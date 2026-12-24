@@ -92,6 +92,9 @@ Item {
     property bool restoreInFlight: false
     property bool restoreRetryable: false
     property string restoreRetryMessage: ""
+    property bool restoreFromFileMode: true
+    property string backupSavedPath: ""
+    property bool saveNeedsPhrase: false
 
     property string publicKeysText: ""
     property string inviteOutText: ""
@@ -280,9 +283,13 @@ Item {
         root.restoreInFlight = false
         root.restoreRetryable = false
         root.restoreRetryMessage = ""
+        root.backupSavedPath = ""
+        root.saveNeedsPhrase = false
+        savePhraseInput.text = ""
         root.resetPairingState()
         passphraseInput.text = ""
         phraseInput.text = ""
+        filePathInput.text = ""
         inviteInput.text = ""
         rotatePhraseInput.text = ""
     }
@@ -522,6 +529,39 @@ Item {
             root.lastNote = "Unlock the session first"
             return
         }
+        if (root.restoreFromFileMode) {
+            var filePath = filePathInput.text.trim()
+            if (filePath.length === 0) {
+                root.lastNote = "Choose a backup file first"
+                return
+            }
+            var filePhrase = phraseInput.text
+            phraseInput.text = ""
+            var fileToken = root.sessionToken
+            var fileGen = root.sessionGen
+            root.restoreInFlight = true
+            root.restoreRetryable = false
+            root.restoreRetryMessage = ""
+            root.busy = true
+            root.lastNote = "Restoring from backup file\u2026"
+            root.callVia("restoreFromFile", [fileToken, filePath, filePhrase], function (raw) {
+                root.restoreInFlight = false
+                root.busy = false
+                if (root.lockBusy || root.sessionGen !== fileGen) return
+                var obj = root.asObject(raw)
+                if (obj && obj.ok === true) {
+                    root.restoreRetryable = false
+                    root.lastNote = "Restore finished. epoch " + obj.epoch
+                            + ", database bytes " + obj.db_size
+                            + ", files " + obj.files_restored
+                    root.refresh()
+                    return
+                }
+                root.lastNote = obj && obj.error ? String(obj.error) : "Restore failed"
+                root.refresh()
+            }, 1800000)
+            return
+        }
         var phrase = phraseInput.text
         phraseInput.text = ""
         var token = root.sessionToken
@@ -556,6 +596,45 @@ Item {
             root.lastNote = obj && obj.error ? String(obj.error) : "Restore failed"
             root.refresh()
         }, 180000)
+    }
+
+    // Saves one encrypted file. A paired device may not hold the recovery key, and
+    // then asks for the phrase once.
+    function saveBackupFile() {
+        if (root.busy || root.lockBusy) return
+        if (!root.sessionToken) {
+            root.lastNote = "Unlock the session first"
+            return
+        }
+        var phrase = root.saveNeedsPhrase ? savePhraseInput.text : ""
+        savePhraseInput.text = ""
+        var gen = root.sessionGen
+        root.busy = true
+        root.lastNote = "Saving backup file\u2026"
+        root.callVia("saveBackupFile", [root.sessionToken, "", phrase], function (raw) {
+            root.busy = false
+            if (root.lockBusy || root.sessionGen !== gen) return
+            var obj = root.asObject(raw)
+            if (obj && obj.ok === true) {
+                root.saveNeedsPhrase = false
+                root.backupSavedPath = String(obj.path || "")
+                root.lastNote = "Backup file saved"
+            } else {
+                if (obj && obj.needs_phrase === true) root.saveNeedsPhrase = true
+                root.lastNote = obj && obj.error ? String(obj.error) : "Saving the backup file failed"
+            }
+            root.refresh()
+        }, 1800000)
+    }
+
+    function fileUrlToPath(url) {
+        var text = String(url || "")
+        if (text.indexOf("file://") === 0) {
+            text = text.substring(7)
+            if (text.indexOf("localhost/") === 0) text = text.substring(9)
+            try { text = decodeURIComponent(text) } catch (e) { }
+        }
+        return text
     }
 
     // Pulls "<label> <hex>" out of a pasted "Copy Public Keys" or "Copy Invite"
@@ -664,6 +743,8 @@ Item {
         root.confirmWipeArmed = false
         passphraseInput.text = ""
         phraseInput.text = ""
+        savePhraseInput.text = ""
+        filePathInput.text = ""
         inviteInput.text = ""
         rotatePhraseInput.text = ""
         root.lastNote = "Locking session"
@@ -1812,15 +1893,35 @@ Item {
                     Row {
                         spacing: 8
                         Rectangle {
+                            width: labelSaveBackupFile.implicitWidth + 22
+                            height: 34
+                            radius: 6
+                            color: saveBackupFileArea.pressed ? "#1f6f4a" : "#2f9e6b"
+                            opacity: root.busy || root.lockBusy || !root.unlocked ? 0.45 : 1
+                            Text {
+                                id: labelSaveBackupFile
+                                anchors.centerIn: parent
+                                text: "Save Backup File"
+                                color: "#f4f7f5"
+                                textFormat: Text.PlainText
+                            }
+                            MouseArea {
+                                id: saveBackupFileArea
+                                anchors.fill: parent
+                                enabled: !root.busy && !root.lockBusy && root.unlocked
+                                onClicked: root.saveBackupFile()
+                            }
+                        }
+                        Rectangle {
                             width: labelBackup.implicitWidth + 22
                             height: 34
                             radius: 6
-                            color: backupArea.pressed ? "#1f6f4a" : "#2f9e6b"
+                            color: backupArea.pressed ? "#1f6f4a" : "#244235"
                             opacity: root.busy || root.lockBusy || !root.unlocked ? 0.45 : 1
                             Text {
                                 id: labelBackup
                                 anchors.centerIn: parent
-                                text: "Create Encrypted Backup"
+                                text: "Back up to Logos Storage"
                                 color: "#f4f7f5"
                                 textFormat: Text.PlainText
                             }
@@ -1863,6 +1964,41 @@ Item {
                                 }
                             }
                         }
+                    }
+                    Text {
+                        width: parent.width
+                        visible: root.saveNeedsPhrase
+                        text: "Enter your 24-word recovery phrase, then choose Save Backup File again."
+                        color: "#e0b15a"
+                        wrapMode: Text.WordWrap
+                        textFormat: Text.PlainText
+                    }
+                    Rectangle {
+                        width: parent.width
+                        height: 32
+                        radius: 4
+                        visible: root.saveNeedsPhrase
+                        color: "#0e1411"
+                        border.color: "#3d4a44"
+                        TextInput {
+                            id: savePhraseInput
+                            anchors.fill: parent
+                            anchors.margins: 6
+                            color: "#f4f7f5"
+                            clip: true
+                            selectByMouse: true
+                            echoMode: TextInput.Password
+                            font.pixelSize: 13
+                        }
+                    }
+                    Text {
+                        width: parent.width
+                        visible: root.backupSavedPath.length > 0
+                        text: "Backup saved to " + root.backupSavedPath
+                                + ". Keep a copy on another computer or a USB drive. You need your recovery phrase to open it."
+                        color: "#d5e2da"
+                        wrapMode: Text.WrapAnywhere
+                        textFormat: Text.PlainText
                     }
                     Text {
                         width: parent.width
@@ -1960,8 +2096,103 @@ Item {
                             wrapMode: Text.WordWrap
                             textFormat: Text.PlainText
                         }
+                        Row {
+                            spacing: 8
+                            Rectangle {
+                                width: fromFileLabel.implicitWidth + 22
+                                height: 30
+                                radius: 6
+                                color: root.restoreFromFileMode ? "#2f9e6b" : "#244235"
+                                Text {
+                                    id: fromFileLabel
+                                    anchors.centerIn: parent
+                                    text: "From a file"
+                                    color: "#f4f7f5"
+                                    textFormat: Text.PlainText
+                                }
+                                MouseArea {
+                                    anchors.fill: parent
+                                    enabled: !root.busy && !root.lockBusy
+                                    onClicked: {
+                                        root.restoreFromFileMode = true
+                                        root.restoreRetryable = false
+                                        root.restoreRetryMessage = ""
+                                        root.confirmWipeArmed = false
+                                    }
+                                }
+                            }
+                            Rectangle {
+                                width: fromStorageLabel.implicitWidth + 22
+                                height: 30
+                                radius: 6
+                                color: root.restoreFromFileMode ? "#244235" : "#2f9e6b"
+                                Text {
+                                    id: fromStorageLabel
+                                    anchors.centerIn: parent
+                                    text: "From Logos Storage"
+                                    color: "#f4f7f5"
+                                    textFormat: Text.PlainText
+                                }
+                                MouseArea {
+                                    anchors.fill: parent
+                                    enabled: !root.busy && !root.lockBusy
+                                    onClicked: {
+                                        root.restoreFromFileMode = false
+                                        root.restoreRetryable = false
+                                        root.restoreRetryMessage = ""
+                                        root.confirmWipeArmed = false
+                                    }
+                                }
+                            }
+                        }
+                        Row {
+                            visible: root.restoreFromFileMode
+                            width: parent.width
+                            spacing: 8
+                            Rectangle {
+                                width: parent.width - chooseFileButton.width - 8
+                                height: 32
+                                radius: 4
+                                color: "#0e1411"
+                                border.color: "#3d4a44"
+                                TextInput {
+                                    id: filePathInput
+                                    anchors.fill: parent
+                                    anchors.margins: 6
+                                    color: "#f4f7f5"
+                                    clip: true
+                                    selectByMouse: true
+                                    font.pixelSize: 13
+                                }
+                            }
+                            Rectangle {
+                                id: chooseFileButton
+                                width: chooseFileLabel.implicitWidth + 22
+                                height: 32
+                                radius: 6
+                                color: chooseFileArea.pressed ? "#1f6f4a" : "#244235"
+                                Text {
+                                    id: chooseFileLabel
+                                    anchors.centerIn: parent
+                                    text: "Choose\u2026"
+                                    color: "#f4f7f5"
+                                    textFormat: Text.PlainText
+                                }
+                                MouseArea {
+                                    id: chooseFileArea
+                                    anchors.fill: parent
+                                    enabled: !root.busy && !root.lockBusy
+                                    onClicked: {
+                                        if (fileDialogLoader.item) {
+                                            fileDialogLoader.item.openDialog()
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         Text {
                             width: parent.width
+                            visible: !root.restoreFromFileMode
                             text: "Manifest CID"
                             color: "#b7c4bc"
                             textFormat: Text.PlainText
@@ -1970,6 +2201,7 @@ Item {
                             width: parent.width
                             height: 32
                             radius: 4
+                            visible: !root.restoreFromFileMode
                             color: "#0e1411"
                             border.color: "#3d4a44"
                             TextInput {
@@ -1984,6 +2216,7 @@ Item {
                         }
                         Text {
                             width: parent.width
+                            visible: !root.restoreFromFileMode
                             text: "Recovery Wrap CIDs (comma separated)"
                             color: "#b7c4bc"
                             wrapMode: Text.WordWrap
@@ -1993,6 +2226,7 @@ Item {
                             width: parent.width
                             height: 32
                             radius: 4
+                            visible: !root.restoreFromFileMode
                             color: "#0e1411"
                             border.color: "#3d4a44"
                             TextInput {
@@ -2004,6 +2238,14 @@ Item {
                                 selectByMouse: true
                                 font.pixelSize: 13
                             }
+                        }
+                        Text {
+                            width: parent.width
+                            visible: !root.restoreFromFileMode
+                            text: "Slow on another device. For reports and scans, use a backup file."
+                            color: "#b7c4bc"
+                            wrapMode: Text.WordWrap
+                            textFormat: Text.PlainText
                         }
                         Text {
                             width: parent.width
@@ -2049,7 +2291,7 @@ Item {
                                 Text {
                                     id: labelRestore
                                     anchors.centerIn: parent
-                                    text: root.restoreInFlight ? "Downloading encrypted backup from Logos Storage\u2026"
+                                    text: root.restoreInFlight ? "Restoring encrypted backup\u2026"
                                             : (root.confirmWipeArmed ? "Click again to replace local vault" : "Restore from Backup")
                                     color: "#f4f7f5"
                                     textFormat: Text.PlainText
@@ -2093,6 +2335,19 @@ Item {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    Loader {
+        id: fileDialogLoader
+        source: "BackupFileDialog.qml"
+        active: true
+        onLoaded: {
+            if (item) {
+                item.fileChosen.connect(function (path) {
+                    filePathInput.text = fileUrlToPath(path)
+                })
             }
         }
     }

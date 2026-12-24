@@ -83,6 +83,12 @@ public:
     /// unchanged vault reuses the chunks already on Storage.
     bool loadDedupFromManifest(const std::string& manifest_cid, std::string& error_out);
 
+    /// Opens the manifest and returns every distinct chunk locator it needs
+    /// (database first, then each vault file in manifest order), stable and
+    /// de-duplicated.
+    bool listBackupBlobs(const std::string& manifest_cid,
+                         std::vector<std::string>& chunk_cids_out, std::string& error_out);
+
     std::uint32_t epoch() const { return epoch_; }
     std::size_t chunkSize() const { return chunk_size_; }
 

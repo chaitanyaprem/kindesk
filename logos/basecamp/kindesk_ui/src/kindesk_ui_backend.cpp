@@ -14,7 +14,7 @@ int clampTimeoutMs(int timeout_ms) {
     if (timeout_ms <= 0) {
         return 30000;
     }
-    return std::clamp(timeout_ms, 1000, 180000);
+    return std::clamp(timeout_ms, 1000, 1800000);
 }
 
 QString relayFailed() {
@@ -221,6 +221,15 @@ void KindeskUiBackend::createBackup(QString request_id, QString session_token, i
     });
 }
 
+void KindeskUiBackend::saveBackupFile(QString request_id, QString session_token, QString folder,
+                                      QString recovery_phrase, int timeout_ms) {
+    dispatchAsync(request_id, timeout_ms,
+                  [this, session_token, folder, recovery_phrase](auto&& callback, Timeout timeout) {
+                      modules().kindesk_core.saveBackupFileAsyncResult(
+                          session_token, folder, recovery_phrase, callback, timeout);
+                  });
+}
+
 void KindeskUiBackend::restoreBackup(QString request_id, QString session_token,
                                      QString manifest_cid, QString recovery_wrap_cids_csv,
                                      QString recovery_phrase, QString target_dir, int timeout_ms) {
@@ -242,6 +251,16 @@ void KindeskUiBackend::wipeAndRestoreTest(QString request_id, QString session_to
                       modules().kindesk_core.wipeAndRestoreTestAsyncResult(
                           session_token, manifest_cid, recovery_wrap_cids_csv, recovery_phrase,
                           callback, timeout);
+                  });
+}
+
+void KindeskUiBackend::restoreFromFile(QString request_id, QString session_token, QString path,
+                                       QString recovery_phrase, int timeout_ms) {
+    dispatchAsync(request_id, timeout_ms,
+                  [this, session_token, path, recovery_phrase](auto&& callback,
+                                                               Timeout timeout) {
+                      modules().kindesk_core.restoreFromFileAsyncResult(
+                          session_token, path, recovery_phrase, callback, timeout);
                   });
 }
 
