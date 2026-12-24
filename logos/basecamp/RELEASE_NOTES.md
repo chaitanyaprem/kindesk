@@ -13,7 +13,7 @@ KinDesk keeps a household's medical records on your own computers, inside Logos 
 Follow the [install guide](https://github.com/chaitanyaprem/kindesk/blob/kindesk-basecamp-v0.4.0/logos/basecamp/README.md). You need Logos Basecamp 0.4 on an Apple Silicon Mac or on Linux (x86_64 or ARM64).
 
 ## Known limits
-- Both devices must be on the same network to sync, unless both also have the Logos Delivery module.
+- Devices sync when they are on the same network. Syncing across different networks needs the Logos Delivery module on both devices, and we have not tested it for this release.
 - Pairing codes are typed. There is no QR code yet.
 - If you lose every paired device, the recovery phrase alone is not enough: you also need the backup IDs from **Copy Latest Backup CIDs**, and the backup must still be available on Logos Storage.
 - Restoring downloads the backup from the device that made it, so keep that device open.
