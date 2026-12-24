@@ -2028,8 +2028,14 @@ void test_idle_expiry_clears_keys_on_status_and_allows_reunlock() {
                                                x25519_pub_hex, error));
     CHECK(controller.isUnlocked());
 
+    // Reading the latest backup is background work (the view does it when a
+    // peer's backup arrives), so it must not postpone the idle lock.
+    g_now_ms += config.session_idle_timeout_ms - 1;
+    std::string backup_json;
+    REQUIRE(controller.latestBackupJson(session_token, backup_json, error));
+
     // The clock passes the idle window. Nothing but a status call happens next.
-    g_now_ms += config.session_idle_timeout_ms + 1;
+    g_now_ms += 2;
 
     CHECK(!controller.isUnlocked());
     CHECK(controller.syncEngineForTesting() == nullptr);
