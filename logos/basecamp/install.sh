@@ -1,7 +1,8 @@
 #!/bin/bash
-# Install the two KinDesk packages (kindesk_core and kindesk_ui, which bundles
-# kindesk_ui_backend) into Logos Basecamp on macOS (Apple Silicon) or Linux
-# (x86_64, arm64).
+# Install the KinDesk packages into Logos Basecamp on macOS (Apple Silicon) or
+# Linux (x86_64, arm64): kindesk_core, kindesk_ui (which bundles
+# kindesk_ui_backend), and the two Loam modules that sync devices over the
+# local network, loam_core and lan_mesh.
 #
 # Where the packages come from, in order:
 #   KINDESK_LGX_DIR=<dir>    .lgx files already on disk (a CI artifact, say)
@@ -56,29 +57,35 @@ mkdir -p "$MODULES" "$PLUGINS"
 OUT="$(mktemp -d /tmp/kd-basecamp-lgx-XXXXXX)"
 trap 'rm -rf "$OUT"' EXIT
 PACKAGES=()
+MODULE_NAMES=(kindesk_core kindesk_ui loam_core lan_mesh)
 
-if [[ -n "${KINDESK_LGX_DIR:-}" ]]; then
-  for module in kindesk_core kindesk_ui; do
-    found="$(find "$KINDESK_LGX_DIR" -maxdepth 1 -name "$module-*-$SYSTEM.lgx" -print -quit)"
+# Adds the four packages for this machine from a directory to PACKAGES.
+collect_packages() {
+  local module found
+  for module in "${MODULE_NAMES[@]}"; do
+    found="$(find "$1" -maxdepth 1 -name "$module-*-$SYSTEM.lgx" -print -quit)"
     if [[ -z "$found" ]]; then
-      echo "no $module-*-$SYSTEM.lgx in $KINDESK_LGX_DIR" >&2
+      echo "no $module-*-$SYSTEM.lgx in $1" >&2
       exit 1
     fi
     PACKAGES+=("$found")
   done
+}
+
+if [[ -n "${KINDESK_LGX_DIR:-}" ]]; then
+  collect_packages "$KINDESK_LGX_DIR"
 elif [[ -n "${KINDESK_RELEASE:-}" ]]; then
   REPO="${KINDESK_GITHUB_REPO:-chaitanyaprem/kindesk}"
   BASE="https://github.com/$REPO/releases/download/$KINDESK_RELEASE"
   echo "downloading $SYSTEM packages from $REPO release $KINDESK_RELEASE"
   curl -fsSL -o "$OUT/SHA256SUMS" "$BASE/SHA256SUMS"
-  grep -E "  kindesk_[a-z_]+-[^ ]+-$SYSTEM\.lgx$" "$OUT/SHA256SUMS" > "$OUT/wanted" || true
-  if [[ "$(wc -l < "$OUT/wanted")" -ne 2 ]]; then
-    echo "release $KINDESK_RELEASE does not have the two $SYSTEM packages" >&2
+  grep -E "  (kindesk_core|kindesk_ui|loam_core|lan_mesh)-[^ ]+-$SYSTEM\.lgx$" "$OUT/SHA256SUMS" > "$OUT/wanted" || true
+  if [[ "$(wc -l < "$OUT/wanted")" -ne "${#MODULE_NAMES[@]}" ]]; then
+    echo "release $KINDESK_RELEASE does not have the ${#MODULE_NAMES[@]} $SYSTEM packages" >&2
     exit 1
   fi
   while read -r _ file; do
     curl -fsSL -o "$OUT/$file" "$BASE/$file"
-    PACKAGES+=("$OUT/$file")
   done < "$OUT/wanted"
   (cd "$OUT" && "$PY" - wanted <<'PY'
 import hashlib, sys
@@ -89,6 +96,7 @@ for line in open(sys.argv[1]):
 print("checksums match SHA256SUMS")
 PY
   )
+  collect_packages "$OUT"
 else
   NIX="${NIX:-nix}"
   if ! command -v "$NIX" >/dev/null 2>&1; then
@@ -98,17 +106,8 @@ else
     echo "Nix not found. Install Nix, or use KINDESK_RELEASE=<tag> to install prebuilt packages." >&2
     exit 1
   fi
-  for module in kindesk_core kindesk_ui; do
-    echo "building $module ($SYSTEM)"
-    "$NIX" build --out-link "$OUT/$module" ".#packages.$SYSTEM.$module"
-    # nix --out-link is a symlink, and BSD find does not descend into it.
-    found="$(find "$(cd "$OUT/$module" && pwd -P)" -name '*.lgx' -print -quit)"
-    if [[ -z "$found" ]]; then
-      echo "no .lgx under the $module build" >&2
-      exit 1
-    fi
-    PACKAGES+=("$found")
-  done
+  NIX="$NIX" ./build-packages.sh "$SYSTEM" "$OUT"
+  collect_packages "$OUT"
 fi
 
 "$PY" lgx_install.py \

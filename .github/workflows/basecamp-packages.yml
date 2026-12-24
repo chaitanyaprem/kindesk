@@ -1,6 +1,6 @@
-# Build the KinDesk Logos Basecamp packages (kindesk_core and kindesk_ui, which
-# bundles kindesk_ui_backend) for every platform Basecamp ships for, so nobody
-# has to install Nix to try KinDesk.
+# Build the KinDesk Logos Basecamp packages (kindesk_core, kindesk_ui, and the
+# Loam modules loam_core and lan_mesh) for every platform Basecamp ships for, so
+# nobody has to install Nix to try KinDesk.
 #
 # - A push to a logos/** branch that touches the modules builds all three
 #   platforms and uploads them as workflow artifacts.
@@ -46,15 +46,7 @@ jobs:
         working-directory: logos/basecamp
         run: |
           set -euo pipefail
-          mkdir -p "$GITHUB_WORKSPACE/dist"
-          for module in kindesk_core kindesk_ui; do
-            echo "::group::$module"
-            nix build --print-build-logs --out-link "res-$module" ".#packages.${{ matrix.system }}.$module"
-            version="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$module/metadata.json")"
-            lgx="$(find -L "res-$module" -name '*.lgx' -print -quit)"
-            cp "$lgx" "$GITHUB_WORKSPACE/dist/$module-$version-${{ matrix.system }}.lgx"
-            echo "::endgroup::"
-          done
+          ./build-packages.sh "${{ matrix.system }}" "$GITHUB_WORKSPACE/dist"
           ls -la "$GITHUB_WORKSPACE/dist"
       - uses: actions/upload-artifact@v4
         with:
@@ -69,6 +61,7 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           pattern: kindesk-basecamp-*
@@ -81,10 +74,12 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
+          cp logos/basecamp/third_party/loam/LICENSE-MIT dist/loam-LICENSE-MIT
+          cp logos/basecamp/third_party/loam/LICENSE-APACHE dist/loam-LICENSE-APACHE
           cd dist
           sha256sum *.lgx > SHA256SUMS
           cat SHA256SUMS
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --prerelease \
-            --title "KinDesk Basecamp packages $TAG" \
-            --notes "KinDesk modules for Logos Basecamp (macOS Apple Silicon, Linux x86_64, Linux arm64). Install with: KINDESK_RELEASE=$TAG logos/basecamp/install.sh" \
-            *.lgx SHA256SUMS
+            --title "KinDesk for Logos Basecamp ${TAG#kindesk-basecamp-}" \
+            --notes-file ../logos/basecamp/RELEASE_NOTES.md \
+            *.lgx SHA256SUMS loam-LICENSE-*

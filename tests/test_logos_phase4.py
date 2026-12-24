@@ -7,6 +7,7 @@ and every LLM tier points at a closed port so the suite stays offline.
 """
 from __future__ import annotations
 
+import importlib.util
 import io
 import json
 import os
@@ -914,6 +915,41 @@ def test_lgx_install_writes_external_host_paths_without_mutating_manifest(tmp_pa
     assert stat.S_IMODE(os.stat(host_paths).st_mode) == 0o600
     assert stat.S_IMODE(os.stat(host_paths.parent).st_mode) == 0o700
     assert host_paths.read_text() == f"python={python_path}\nrepo_root={repo_root}\n"
+
+
+def test_lgx_install_keeps_a_newer_shared_loam_module(tmp_path: Path) -> None:
+    """Other Basecamp apps use loam_core too, so an upgrade must not downgrade it."""
+    basecamp = Path(__file__).resolve().parents[1] / "logos" / "basecamp"
+    spec = importlib.util.spec_from_file_location("lgx_install", basecamp / "lgx_install.py")
+    assert spec is not None and spec.loader is not None
+    lgx_install = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(lgx_install)
+    variant = lgx_install.host_variants()[0]
+
+    def package(name: str, version: str) -> Path:
+        path = tmp_path / f"{name}-{version}.lgx"
+        manifest = json.dumps({"name": name, "version": version, "type": "core"}).encode()
+        with tarfile.open(path, "w:gz") as tar:
+            for entry, data in (
+                ("manifest.json", manifest),
+                (f"variants/{variant}/{name}_plugin.so", version.encode()),
+            ):
+                info = tarfile.TarInfo(name=entry)
+                info.size = len(data)
+                tar.addfile(info, io.BytesIO(data))
+        return path
+
+    modules = tmp_path / "modules"
+
+    def installed_after(name: str, *versions: str) -> str:
+        for version in versions:
+            lgx_install.install_package(package(name, version), modules, tmp_path / "plugins")
+        return (modules / name / f"{name}_plugin.so").read_text()
+
+    assert installed_after("loam_core", "0.9.0", "0.10.0") == "0.10.0"
+    assert installed_after("loam_core", "0.11.0", "0.10.0") == "0.11.0"
+    # KinDesk's own modules always match the release being installed.
+    assert installed_after("kindesk_core", "0.5.0", "0.4.0") == "0.4.0"
 
 
 def test_lgx_install_refuses_home_as_host_paths_parent(tmp_path: Path) -> None:
