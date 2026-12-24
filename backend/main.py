@@ -90,6 +90,8 @@ class EngineRuntime:
     ingestion_worker: IngestionWorker
     handoff_store: HandoffTokenStore
     started_at: float
+    # When someone last clicked or typed in the browser app (monotonic clock).
+    last_user_activity: float | None = None
 
 
 def build_runtime(settings: Settings) -> EngineRuntime:

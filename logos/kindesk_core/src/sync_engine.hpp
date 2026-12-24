@@ -453,7 +453,7 @@ public:
 
 private:
     bool openVerifiedFrame(const SignedSealedEvent& signed_ev, SecretBytes& event_json_out,
-                           std::string& error_out) const;
+                           std::string& error_out, bool* transient_out = nullptr) const;
     bool publishStoredEvent(const std::string& event_id, std::string& error_out);
     bool publishRbsr(const RbsrMessage& message, std::string& error_out);
     bool onRbsrRangeReq(const RbsrMessage& message, std::string& error_out);
@@ -469,6 +469,10 @@ private:
     struct PendingApply {
         std::string event_id;
         std::vector<std::uint8_t> wire;
+        /// True after a retry found one or more chunks still missing: this
+        /// entry must not hold up others and is retried as soon as a blob
+        /// completes rather than waiting out the generic pacing interval.
+        bool waiting_for_blobs = false;
     };
     /// Adds (or refreshes) one pending retry, dropping the oldest entries when
     /// the frame or byte cap would be exceeded. Never logs frame contents.

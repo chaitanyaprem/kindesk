@@ -1083,6 +1083,13 @@ void test_codec_round_trip_and_rejections() {
     CHECK(!kindesk::isValidFileKey("other:01234567-89ab-cdef-0123-456789abcdef"));
     CHECK(!kindesk::isValidFileKey("original:01234567-89ab-cdef-0123-456789abcde!"));
     CHECK(!kindesk::isValidFileKey(""));
+    // Spec B3: `blob:<64 lowercase hex>` is a valid file key.
+    CHECK(kindesk::isValidFileKey("blob:" + std::string(64, 'a')));
+    CHECK(!kindesk::isValidFileKey("blob:" + std::string(63, 'a')));
+    CHECK(!kindesk::isValidFileKey("blob:" + std::string(63, 'a') + "A"));
+    CHECK(!kindesk::isValidFileKey("blob:" + std::string(65, 'a')));
+    CHECK(!kindesk::isValidFileKey("blob:"));
+    CHECK(!kindesk::isValidFileKey("blobx:" + std::string(64, 'a')));
     CHECK(kindesk::formatFileSyncLanTopic("not-hex").empty());
 }
 
@@ -2250,6 +2257,14 @@ void test_engine_client_binary_404_416_oversize_bad_key() {
         CHECK(!c4.submitFilePiece("bad-key", sha, 1, 0, binary_body).error.empty());
         CHECK(!c4.submitFilePiece(key, "not-a-sha", 1, 0, binary_body).error.empty());
         CHECK(!c4.submitFilePiece(key, sha, 0, 0, binary_body).error.empty());
+        // Spec B3: the engine client must keep refusing blob: keys, which
+        // belong only to the SDK-free LAN blob exchange.
+        const std::string blob_key = "blob:" + std::string(64, 'b');
+        const std::string blob_sha(64, 'b');
+        CHECK(!c4.describeFiles({blob_key}).error.empty());
+        CHECK(!c4.readFilePiece(blob_key, 0, 4).error.empty());
+        CHECK(!c4.submitFilePiece(blob_key, blob_sha, 1, 0, binary_body).error.empty());
+        CHECK(!c4.listMissingFiles(blob_key, 100).error.empty());
         idle_server.stop();
         CHECK(idle_server.requestsHandled() == 0);
     }
@@ -2707,6 +2722,24 @@ void test_approved_scan_starts_within_seconds() {
     REQUIRE(harness.runUntil([&]() { return receiver.heldEquals(key, bytes); }, 6500, 100));
 }
 
+void test_browser_use_keeps_the_session_open() {
+    PairFixture fx(2);
+    REQUIRE(fx.ok);
+    kindesk::HouseholdController& controller = *fx.controllers[0];
+    const std::uint64_t timeout = controller.remainingSessionIdleMsFast();
+    REQUIRE(timeout > 20000);
+    fx.now += timeout - 5000;
+    controller.noteBrowserUse(2000);
+    CHECK(controller.remainingSessionIdleMsFast() == timeout - 2000);
+    controller.noteBrowserUse(60000);  // older news changes nothing
+    CHECK(controller.remainingSessionIdleMsFast() == timeout - 2000);
+    fx.now += timeout - 5000;
+    CHECK(controller.isUnlocked());
+    fx.now += 5000;
+    controller.noteBrowserUse(0);  // too late: already expired
+    CHECK(!controller.isUnlocked());
+}
+
 void test_waiting_count_without_peer_and_clock_set_back() {
     PairFixture fx(2);
     REQUIRE(fx.ok);
@@ -2761,6 +2794,7 @@ int main(int argc, char** argv) {
          &test_reports_before_scans_and_requests_are_bounded},
         {"test_failing_engine_backs_off_then_recovers",
          &test_failing_engine_backs_off_then_recovers},
+        {"test_browser_use_keeps_the_session_open", &test_browser_use_keeps_the_session_open},
         {"test_approved_scan_starts_within_seconds", &test_approved_scan_starts_within_seconds},
         {"test_waiting_count_without_peer_and_clock_set_back",
          &test_waiting_count_without_peer_and_clock_set_back},

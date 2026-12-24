@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import time
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, Request
@@ -112,6 +113,16 @@ async def system_status(request: Request) -> dict:
             "blob_refs_count": blob_refs_count,
         },
     }
+
+
+@router.post("/api/system/activity", dependencies=[Depends(require_auth)], status_code=204)
+def user_activity(request: Request) -> None:
+    """The browser app reports a click or key press, at most once a minute.
+
+    Under Logos the vault locks itself when nobody is using it. Page polling must
+    not look like use, so only this call counts.
+    """
+    request.app.state.runtime.last_user_activity = time.monotonic()
 
 
 @router.post("/api/system/demo/reset", dependencies=[Depends(require_auth)])

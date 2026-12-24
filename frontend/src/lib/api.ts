@@ -137,6 +137,9 @@ function jsonInit(method: string, body: unknown): RequestInit {
 // Auth
 // ---------------------------------------------------------------------------
 
+/** Someone is using the page, so a Basecamp vault should not lock itself. */
+export const reportActivity = () => request<void>('/api/system/activity', { method: 'POST' })
+
 export const getAuthStatus = () => request<AuthStatus>('/api/auth/status')
 
 export const login = (passphrase: string) =>

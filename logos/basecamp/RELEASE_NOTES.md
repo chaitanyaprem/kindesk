@@ -2,21 +2,22 @@ KinDesk keeps a household's medical records on your own computers, inside Logos 
 
 > **Made-up data only.** Do not add real people or real medical records. KinDesk has not had an independent security review, and it is not a medical device.
 
-## New in v0.4.0
-- **Pair a device with a short code**, then check that both screens show the same 6 digits.
-- **Automatic sync** between your devices. A device that was locked or away catches up when it returns.
-- **Sync over your home network**, with no server in between.
-- **Backups are easy to find:** every paired device knows where the latest encrypted backup is, so restoring needs only your recovery phrase.
-- **Safer restore:** a failed restore no longer touches the vault you already have.
+## New in v0.4.1
+- **Reports and scans sync between your devices.** In v0.4.0 only their details did. Files go directly over your home network, encrypted.
+- **Save a backup file.** One encrypted file that, with your recovery phrase, restores everything on a new computer.
+- **Works without an AI server.** Reports are saved and readable, and can be analysed later.
+- **Locking the vault clears an open browser tab.**
+- The Basecamp panel shows a newer backup from another device straight away, and hides a pairing code once it has been used.
 
-## Install
-Follow the [install guide](https://github.com/chaitanyaprem/kindesk/blob/kindesk-basecamp-v0.4.0/logos/basecamp/README.md). You need Logos Basecamp 0.4 on an Apple Silicon Mac or on Linux (x86_64 or ARM64).
+## Upgrade or install
+Follow the [install guide](https://github.com/chaitanyaprem/kindesk/blob/kindesk-basecamp-v0.4.1/logos/basecamp/README.md). To upgrade, update your checkout, rebuild the app, and run the installer again. Upgrade all your devices: files only sync between devices on v0.4.1. You need Logos Basecamp 0.4 on an Apple Silicon Mac or on Linux (x86_64 or ARM64).
 
 ## Known limits
-- Devices sync when they are on the same network. Syncing across different networks needs the Logos Delivery module on both devices, and we have not tested it for this release.
+- Devices sync when they are on the same network and unlocked. Syncing across different networks needs the Logos Delivery module on both devices. We have not tested that, and files don't travel that way.
+- Every paired device keeps a full copy of all files.
+- Restoring a Logos Storage backup on a different device is slow, and can fail when it contains reports or scans. Use a backup file instead.
 - Pairing codes are typed. There is no QR code yet.
-- If you lose every paired device, the recovery phrase alone is not enough: you also need the backup IDs from **Copy Latest Backup CIDs**, and the backup must still be available on Logos Storage.
-- Restoring downloads the backup from the device that made it, so keep that device open.
+- There is no way to recover a lost recovery phrase.
 
 ## Included Loam modules
 `loam_core` and `lan_mesh` come from [Loam](https://github.com/vpavlin/loam-basecamp) by Václav Pavlín, licensed under MIT or Apache-2.0 (license files attached). They are built from [this fork](https://github.com/chaitanyaprem/loam-basecamp) while [the local-network change](https://github.com/vpavlin/loam-basecamp/pull/11) is under review, so these are not official Loam builds.

@@ -4,14 +4,13 @@ KinDesk is a local app for keeping a household's medical records on your own com
 
 > **Synthetic data only:** use the built-in fictional demo family (**Aarav & Priya**) and made-up names. Do not add real people or upload real reports, photos, or scans. Use a throwaway passphrase, not one you use anywhere else.
 
-This build (v0.4.0) runs KinDesk inside **Logos Basecamp**: a household passphrase and a 24-word recovery phrase, the local engine, encrypted backup and restore, and two or more devices that stay in sync.
+This build (v0.4.1) runs KinDesk inside **Logos Basecamp**: a household passphrase and a 24-word recovery phrase, the app itself in your browser, encrypted backups, and two or more devices that stay in sync.
 
-New in v0.4.0:
-- **Pair a device with a short code.** Type the code on the second device and check that both show the same 6 digits.
-- **Automatic sync.** Changes reach your other devices by themselves, usually within seconds. A device that was locked or away catches up when it returns.
-- **Sync over your home network.** Two devices on the same Wi-Fi or wired network sync directly, with no server in between. If you have also installed the Logos Delivery module, KinDesk uses it as well.
-- **Find the latest backup.** Every paired device knows where the household's latest encrypted backup is, so restoring needs only the recovery phrase.
-- **Safer restore.** The backup is downloaded and checked before it replaces anything. If a restore fails, the vault on that device stays as it was.
+New in v0.4.1:
+- **Reports and scans sync too.** Before, only their details reached your other devices. The files now follow within seconds on the same network, and an interrupted transfer picks up where it stopped.
+- **Save a backup file.** One encrypted file you can keep on another computer or a USB drive. With your recovery phrase, it restores everything on a new computer.
+- **Works without an AI server.** A report is saved and readable even when no AI is running to read its values.
+- **Locking hides your records.** An open browser tab returns to the sign-in screen when you lock the vault.
 
 The installer adds four packages: `kindesk_core`, `kindesk_ui`, and two modules from [Loam](https://github.com/vpavlin/loam-basecamp), `loam_core` and `lan_mesh`, which carry the sync traffic. The Loam packages are built from [a fork](https://github.com/chaitanyaprem/loam-basecamp) while [the local-network change](https://github.com/vpavlin/loam-basecamp/pull/11) is under review. They are MIT/Apache-2.0 licensed; see [`third_party/loam`](third_party/loam).
 
@@ -35,7 +34,7 @@ The installer adds four packages: `kindesk_core`, `kindesk_ui`, and two modules 
 1. **Clone the release and build the app.** The engine runs from this checkout, so keep it where it is after installing.
 
    ```bash
-   git clone -b kindesk-basecamp-v0.4.0 https://github.com/chaitanyaprem/kindesk.git
+   git clone -b kindesk-basecamp-v0.4.1 https://github.com/chaitanyaprem/kindesk.git
    cd kindesk
    python3 -m venv .venv
    .venv/bin/pip install -e .
@@ -49,10 +48,10 @@ The installer adds four packages: `kindesk_core`, `kindesk_ui`, and two modules 
 3. **Install the packages:**
 
    ```bash
-   KINDESK_RELEASE=kindesk-basecamp-v0.4.0 logos/basecamp/install.sh
+   KINDESK_RELEASE=kindesk-basecamp-v0.4.1 logos/basecamp/install.sh
    ```
 
-   The script downloads the packages for your platform from the [GitHub release](https://github.com/chaitanyaprem/kindesk/releases/tag/kindesk-basecamp-v0.4.0), checks them against `SHA256SUMS`, and unpacks them into Basecamp. Nix and `lgpm` are not needed. It also writes a private local-only `host-paths.txt` outside the hashed module directory — under the user config dir (`~/Library/Application Support/KinDesk/host-paths.txt` on macOS, `${XDG_CONFIG_HOME:-~/.config}/kindesk/host-paths.txt` on Linux) — pointing at this checkout and its `.venv`. Installed `.lgx` files and their `manifest.json` stay byte-for-byte unmodified.
+   The script downloads the packages for your platform from the [GitHub release](https://github.com/chaitanyaprem/kindesk/releases/tag/kindesk-basecamp-v0.4.1), checks them against `SHA256SUMS`, and unpacks them into Basecamp. Nix and `lgpm` are not needed. It also writes a private local-only `host-paths.txt` outside the hashed module directory — under the user config dir (`~/Library/Application Support/KinDesk/host-paths.txt` on macOS, `${XDG_CONFIG_HOME:-~/.config}/kindesk/host-paths.txt` on Linux) — pointing at this checkout and its `.venv`. Installed `.lgx` files and their `manifest.json` stay byte-for-byte unmodified.
 
    If you already have a newer `loam_core` or `lan_mesh`, for example from another app, the installer keeps it. An older one is replaced.
 
@@ -76,32 +75,56 @@ The installer adds four packages: `kindesk_core`, `kindesk_ui`, and two modules 
 
 ---
 
-## Test walkthrough: one device
+## Using KinDesk
 
-Open the **KinDesk** tile (green shield with a leaf). The result of each action appears in the pinned status bar at the very bottom of the screen.
+Sample files are in [`samples/`](samples): a lab report, a picture, and a DICOM scan. They are invented; please use them instead of anything real.
 
-1. **Locked state:** the **Household Vault** card shows status `Not set up yet — create a new household or join an existing one`. Local App, backup, and sync buttons are dimmed.
-2. Type a throwaway passphrase (8+ characters) into **Passphrase** and click **Create Household**. The **Household Vault** card shows `Unlocked · Household active`, and a 24-word recovery phrase appears once.
-3. Click **Copy & Clear Recovery Phrase**. The phrase disappears from the screen and is on your clipboard. Keep it somewhere for the backup and key rotation steps, and do not share it in feedback.
-4. In the **Local App** card, click **Start Engine**. The status dot turns green and reads `Running · http://… · Ready (PID …)`.
-5. Click **Open KinDesk in Browser**. The browser opens already signed in. Click the gear icon: Settings shows **Logos mode** and **UDS control** badges.
-6. In Settings, click **Reset Demo Family**. The note reads `Seeded synthetic demo family: 2 members · 5 documents · 28 biomarkers`. *(Chat and automatic lab parsing need a local LLM server this test does not set up. Skip them if they say no model is reachable.)*
-7. Back in Basecamp, in the **Encrypted Backup & Restore** card, click **Create Encrypted Backup** and wait for `Backup stored`. Click **Use latest backup**, paste the 24 words into **24-word recovery phrase**, then click **Restore from Backup** and click it again to confirm. The note reads `Restore finished. epoch 1, …`.
-8. In **Local App**, click **Start Engine** and open the browser again. The demo family is back.
-9. Look at the **Sync & Devices** card. It shows `Transport: Loam (lan)`, or `Loam (delivery, lan)` if you have the Logos Delivery module, and `Storage: Logos Storage (online, …)`. Storage can take a minute to come online after Basecamp starts.
-10. Click **Lock Vault**, then unlock with your passphrase — press Enter or click **Unlock & Open** (or **Unlock Only**) to unlock, start the engine if needed, and open the browser in one step. Lock again and enter a wrong passphrase five times: the **Household Vault** card shows `Locked out (5 failed attempts) — wait 5 minutes before retrying` and even the right passphrase is refused. After 5 minutes the right passphrase unlocks it again.
+### Set up
 
-## Test walkthrough: two devices
+1. Open the **KinDesk** tile (green shield with a leaf). The bar at the bottom of the screen shows the result of each action.
+2. Type a throwaway passphrase (8 or more characters) and click **Create Household**. A 24-word recovery phrase appears **once**.
+3. Click **Copy & Clear Recovery Phrase** and paste it somewhere safe. You need it to open a backup. Nobody can recover it for you, and please never share it in feedback.
+4. In **Local App**, click **Start Engine**, then **Open KinDesk in Browser**. You are already signed in.
 
-You need two computers with KinDesk installed, on the same network. Call them **A** (the household) and **B** (the new device).
+To look around first, open Settings (the gear) and click **Reset Demo Family**. It adds two fictional people with reports and lab trends. They stay on this device and never sync.
 
-11. On **A**, unlock KinDesk and start the engine. In **Sync & Devices**, expand **Add Device** and click the **Add Device** button. A code starting with `KDP-` appears. It works once and expires after 5 minutes.
-12. On **B**, type a passphrase for that device and click **Join Existing Household** (not Create Household). Type A's code into the **Add Device** section and click **Join**.
-13. Both screens show a 6-digit number. If they are the same, click **Yes, they match** on both. B says `Paired. Syncing your household…`, and both show two active devices. If the numbers differ, click **No** and start again.
-14. Click **Open KinDesk in Browser** on both. Add a member with a made-up name on A: it appears on B by itself, without **Sync Now**. Refresh the page if you don't see it. Do the same the other way round. The demo family never syncs: it stays on the device that seeded it.
-15. Click **Lock Vault** on **B**, add another member on A, then unlock B with **Unlock & Open**. The new member arrives shortly after.
-16. On **A**, click **Create Encrypted Backup**. On **B**, the card soon shows `Latest backup: … from another device`. Click **Use latest backup**, paste A's 24 words, and restore as in step 7. Keep A open: B downloads the backup from it, which can take a minute or two. Then click **Start Engine** on B and check that the members are there.
-17. Optional: on **A**, expand **Rotate Encryption Key (Advanced)** in **Sync & Devices**, paste the 24 words, and click **Rotate Encryption Key**. A shows `Epoch 2`, and B follows by itself. Then click **Create Encrypted Backup** on A: the note ends in `epoch 2`.
+### Keep a family member's records
+
+5. Click **Add** at the top and create a member with a made-up name.
+6. Open **Reports & Scans**, click **Add Lab PDF** and choose `sample-lab-report.pdf`. The report opens page by page.
+   - **With an AI server:** KinDesk reads the values. Check each one against the page and mark it verified; until then it says *Needs review*. See [LLM setup](../../docs/llm-setup.md). On a computer without a fast graphics card this can take ten minutes or more.
+   - **Without one:** the report says **Saved, not analysed**. You can still read and download it.
+7. Add `sample-scan.png` with **Add Medical Scan**, and `sample-dicom-study.zip` with **Add DICOM Study**. Scroll through the slices.
+8. In **Clinical Profile**, add a medication and a vital sign.
+9. Look at **Timeline** and **Overview**. Everything you added is there.
+
+### Add your second device
+
+Both computers need KinDesk installed and must be on the same network. **A** has your household; **B** is the new one.
+
+10. On **A**, expand **Add Device** in **Sync & Devices** and click the **Add Device** button. A code starting with `KDP-` appears. It works once and expires after 5 minutes.
+11. On **B**, type a passphrase for that device and click **Join Existing Household** (not Create Household). Enter A's code under **Add Device** and click **Join**.
+12. Both screens show a 6-digit number. If they are the same, click **Yes, they match** on both. If they differ, click **No** and start again.
+13. Open KinDesk in the browser on **B**. The member, medication and vital sign are there. Open each report and scan: they may say **Waiting for files** for a few seconds, then appear.
+14. Change something on **B** and look for it on **A**. Refresh the page if you don't see it.
+15. Click **Lock Vault** on **B** and add another report on **A**. Then unlock **B**: it catches up by itself.
+16. Delete a report on **A**. It disappears from **B** as well, including its files.
+
+Scan studies over 200 MB are not copied until you open them on the other device and click **Download**.
+
+### Back up and restore
+
+17. In **Encrypted Backup & Restore**, click **Save Backup File**. It goes to your Downloads folder. Copy it to another computer or a USB drive. A paired device may ask for your recovery phrase first.
+18. To try a restore, delete a report in the browser. Then expand **Restore from Backup**, choose **From a file**, pick the file, paste the 24 words, and click **Restore from Backup** twice. **This replaces everything in KinDesk on that device with the backup.**
+19. Click **Start Engine** and open the browser again. The report is back.
+
+On a new computer, install KinDesk, create a household there, and restore the file in the same way with the **old** recovery phrase.
+
+**Back up to Logos Storage** is still there as a second option. Restoring it on a different device is slow and can fail when it contains reports or scans, so use a backup file for those.
+
+### Lock it
+
+20. Click **Lock Vault** with the browser still open. The page returns to the sign-in screen. KinDesk also locks itself after 15 minutes without use. **Unlock & Open** brings you back in one step.
 
 ---
 
@@ -112,7 +135,9 @@ You need two computers with KinDesk installed, on the same network. Call them **
 - **Linux, Open KinDesk in Browser fails:** install `xdg-utils` and click the button again.
 - **B says "No device answered":** check the code and that both devices are on the same network. Check the firewall ports in install step 5, then start again with a new code.
 - **The Transport line does not say Loam:** wait half a minute after unlocking. If it stays that way, quit Basecamp, run `install.sh` again, and reopen it.
-- **A restore says the backup is not available yet:** keep the device that made the backup open and unlocked, wait a moment, and click **Retry**. Your vault has not been changed.
+- **A report stays on "Waiting for files":** unlock the device where you added it, and check that both are on the same network. **Sync & Devices** shows how many files are waiting.
+- **"This recovery phrase doesn't match this backup":** use the phrase of the household that made the backup, not the one on this computer.
+- **A restore from Logos Storage says the backup is not available yet:** keep the device that made it open and unlocked, and click **Retry**. Your vault has not been changed. A backup file is more reliable.
 - **The session locks itself:** it times out when idle. Unlock again with your passphrase.
 
 ---
@@ -121,7 +146,7 @@ You need two computers with KinDesk installed, on the same network. Call them **
 
 - Your OS and architecture (macOS Apple Silicon, Linux x86_64 or ARM, Windows + WSL)
 - Basecamp version
-- Which numbered steps (1–17) worked and where anything failed
+- Which numbered steps (1–20) worked and where anything failed
 - Exact error text from the note at the bottom of the KinDesk screen or from the terminal
 - A screenshot of the KinDesk screen (and the browser if anything looked wrong). **Crop out the 24-word phrase if it is visible.**
 - Anything confusing, including labels that assumed you already knew KinDesk

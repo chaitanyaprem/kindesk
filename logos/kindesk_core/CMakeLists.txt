@@ -44,6 +44,7 @@ add_library(kindesk_core_lib STATIC
   src/pairing_rendezvous.cpp
   src/file_frames.cpp
   src/file_sync_worker.cpp
+  src/sync_blob_exchange.cpp
   src/kindesk_core_module.cpp)
 target_include_directories(kindesk_core_lib PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(kindesk_core_lib PUBLIC Threads::Threads OpenSSL::Crypto)
@@ -302,6 +303,7 @@ set(KINDESK_FILE_SYNC_TESTS
   test_reports_before_scans_and_requests_are_bounded
   test_failing_engine_backs_off_then_recovers
   test_approved_scan_starts_within_seconds
+  test_browser_use_keeps_the_session_open
   test_waiting_count_without_peer_and_clock_set_back)
 
 foreach(test_name IN LISTS KINDESK_FILE_SYNC_TESTS)
@@ -314,6 +316,25 @@ if(KINDESK_ENABLE_E2E_TESTS)
            COMMAND test_file_sync test_real_engine_file_transfer_e2e)
   set_tests_properties(test_real_engine_file_transfer_e2e PROPERTIES TIMEOUT 300)
 endif()
+
+add_executable(test_sync_blob_exchange tests/test_sync_blob_exchange.cpp)
+target_link_libraries(test_sync_blob_exchange PRIVATE kindesk_core_lib kindesk_strict_warnings)
+
+set(KINDESK_SYNC_BLOB_TESTS
+  test_large_event_transfers_over_lan
+  test_small_event_not_blocked_by_large
+  test_lan_down_storage_fallback_pacing
+  test_tampered_wrong_hash_oversize_refused
+  test_backup_chunk_not_served_and_index_persists
+  test_engine_isolation_mixed_and_counts
+  test_caps_and_expiry
+  test_lock_during_fetch_then_unlock_applies
+  test_concurrency_get_list_submit)
+
+foreach(test_name IN LISTS KINDESK_SYNC_BLOB_TESTS)
+  add_test(NAME ${test_name} COMMAND test_sync_blob_exchange ${test_name})
+  set_tests_properties(${test_name} PROPERTIES TIMEOUT 300)
+endforeach()
 
 add_executable(test_phase4_gate tests/test_phase4_gate.cpp)
 target_link_libraries(test_phase4_gate PRIVATE kindesk_core_lib kindesk_strict_warnings)

@@ -42,6 +42,7 @@
 #include "logos_sdk.h"
 #include "secret_wipe.hpp"
 #include "storage_adapter.hpp"
+#include "sync_blob_exchange.hpp"
 
 namespace {
 
@@ -1090,7 +1091,11 @@ struct KinDeskCoreImpl::Host {
         }
         if (controller) {
             controller->forceLock();
+            controller.reset();
         }
+        // The exchange outlives the controller's SyncEngine but is gone before
+        // the storage/delivery bridges it points at.
+        sync_blob_exchange.reset();
         module.stopEngine();
     }
 
@@ -1654,10 +1659,12 @@ struct KinDeskCoreImpl::Host {
     std::shared_ptr<StorageWaiterTable> storage_waiters;
     std::shared_ptr<kindesk::LogosStorageBridge> storage_bridge;
     std::shared_ptr<kindesk::LogosDeliveryTransportBridge> delivery_bridge;
+    std::unique_ptr<kindesk::SyncBlobExchange> sync_blob_exchange;
     std::unique_ptr<kindesk::HouseholdController> controller;
     /// Background auto-sync worker. Stopped (joined) before `controller` and
     /// `delivery_bridge` are destroyed.
     std::shared_ptr<kindesk::AutoSyncWorker> auto_sync;
+    std::uint64_t last_browser_check_ms = 0;  // auto-sync thread only
     /// Background file-transfer worker. Stopped before the controller and the
     /// LAN subscription callback targets are destroyed.
     std::shared_ptr<kindesk::FileSyncWorker> file_sync;
@@ -2134,46 +2141,29 @@ bool KinDeskCoreImpl::ensureConfiguredLocked(std::string& error) {
         std::make_unique<kindesk::SharedDirMessagingTransport>(host_->spool_dir, peer_id),
         transport_mode);
 
-    kindesk::HouseholdControllerConfig config;
-    config.state_dir = host_->state_dir;
-    config.storage_dir = host_->storage_dir;
-    config.transport_dir = host_->spool_dir;
-    host_->controller = std::make_unique<kindesk::HouseholdController>(
-        std::move(config), &host_->module.hostEngine(), &host_->storage_bridge->adapter(),
-        host_->delivery_bridge.get());
-    host_->controller_ready.store(true, std::memory_order_release);
+    auto lan_peer_count = [this]() -> std::uint64_t {
+        if (!isContextReady()) {
+            return 0;
+        }
+        logos::CallError call_err;
+        const std::string text = modules().lan_mesh.reachablePeers(&call_err, 1500);
+        if (!call_err.ok()) {
+            return 0;
+        }
+        std::uint64_t count = 0;
+        if (!parseDecimalU64(text, count)) {
+            throw std::runtime_error("lan_mesh returned an invalid peer count");
+        }
+        return count;
+    };
 
-    // Background file transfer worker: one thread, one event loop, every
-    // dependency injected. Controller hooks gate on the live session, so a lock
-    // stops transfers by itself and the idle timer is never refreshed.
-    host_->file_sync = std::make_shared<kindesk::FileSyncWorker>(
-        kindesk::FileSyncHooks{
-            [this](std::string& lan_topic, std::string& own_pub_hex,
-                   std::uint64_t& session_gen) {
-                if (!host_ || !host_->controller) {
-                    return kindesk::AutoSyncOutcome::Unavailable;
-                }
-                return host_->controller->fileSyncReady(lan_topic, own_pub_hex, session_gen);
-            },
-            [this](std::uint64_t session_gen,
-                   const std::array<std::uint8_t, kindesk::kFileRequestIdBytes>& request_id,
-                   std::span<const std::uint8_t> plaintext, std::vector<std::uint8_t>& wire,
-                   std::string& error) {
-                if (!host_ || !host_->controller) {
-                    error = "controller is not available";
-                    return false;
-                }
-                return host_->controller->sealFileFrame(session_gen, request_id, plaintext, wire,
-                                                        error);
-            },
-            [this](std::uint64_t session_gen, std::span<const std::uint8_t> wire,
-                   kindesk::OpenedFileFrame& out, std::string& error) {
-                if (!host_ || !host_->controller) {
-                    error = "controller is not available";
-                    return false;
-                }
-                return host_->controller->openFileFrame(session_gen, wire, out, error);
-            },
+    // Spec B3: offloaded large sync chunks travel over the LAN file worker.
+    // The exchange wraps the normal Storage path for SyncEngine only; backup,
+    // restore and pairing keep the unmodified adapter through the controller.
+    host_->sync_blob_exchange = std::make_unique<kindesk::SyncBlobExchange>(
+        host_->storage_bridge->adapter(), host_->storage_bridge->localCache(),
+        host_->state_dir + "/sync_blob_index",
+        kindesk::SyncBlobEngineFunctions{
             [this](const std::string& after, int limit) {
                 std::string json;
                 std::string error;
@@ -2213,6 +2203,86 @@ bool KinDeskCoreImpl::ensureConfiguredLocked(std::string& error) {
                     throw std::runtime_error(error);
                 }
                 return response;
+            }},
+        kindesk::SyncBlobExchangeCallbacks{
+            [lan_peer_count]() -> std::uint64_t { return lan_peer_count(); },
+            [this]() {
+                if (host_ && host_->file_sync) {
+                    host_->file_sync->wake();
+                }
+            },
+            [this]() {
+                if (host_ && host_->auto_sync) {
+                    host_->auto_sync->wake();
+                }
+            },
+            []() { return wallClockMs(); }});
+
+    kindesk::HouseholdControllerConfig config;
+    config.state_dir = host_->state_dir;
+    config.storage_dir = host_->storage_dir;
+    config.transport_dir = host_->spool_dir;
+    host_->controller = std::make_unique<kindesk::HouseholdController>(
+        std::move(config), &host_->module.hostEngine(), &host_->storage_bridge->adapter(),
+        host_->delivery_bridge.get(), &host_->sync_blob_exchange->adapter());
+    host_->controller_ready.store(true, std::memory_order_release);
+
+    // Background file transfer worker: one thread, one event loop, every
+    // dependency injected. Controller hooks gate on the live session, so a lock
+    // stops transfers by itself and the idle timer is never refreshed.
+    host_->file_sync = std::make_shared<kindesk::FileSyncWorker>(
+        kindesk::FileSyncHooks{
+            [this](std::string& lan_topic, std::string& own_pub_hex,
+                   std::uint64_t& session_gen) {
+                if (!host_ || !host_->controller) {
+                    return kindesk::AutoSyncOutcome::Unavailable;
+                }
+                return host_->controller->fileSyncReady(lan_topic, own_pub_hex, session_gen);
+            },
+            [this](std::uint64_t session_gen,
+                   const std::array<std::uint8_t, kindesk::kFileRequestIdBytes>& request_id,
+                   std::span<const std::uint8_t> plaintext, std::vector<std::uint8_t>& wire,
+                   std::string& error) {
+                if (!host_ || !host_->controller) {
+                    error = "controller is not available";
+                    return false;
+                }
+                return host_->controller->sealFileFrame(session_gen, request_id, plaintext, wire,
+                                                        error);
+            },
+            [this](std::uint64_t session_gen, std::span<const std::uint8_t> wire,
+                   kindesk::OpenedFileFrame& out, std::string& error) {
+                if (!host_ || !host_->controller) {
+                    error = "controller is not available";
+                    return false;
+                }
+                return host_->controller->openFileFrame(session_gen, wire, out, error);
+            },
+            [this](const std::string& after, int limit) {
+                if (!host_ || !host_->sync_blob_exchange) {
+                    throw std::runtime_error("blob exchange is not available");
+                }
+                return host_->sync_blob_exchange->listMissing(after, limit);
+            },
+            [this](const std::vector<std::string>& keys) {
+                if (!host_ || !host_->sync_blob_exchange) {
+                    throw std::runtime_error("blob exchange is not available");
+                }
+                return host_->sync_blob_exchange->describe(keys);
+            },
+            [this](const std::string& key, std::uint64_t offset,
+                   std::uint32_t length) -> std::optional<std::vector<std::uint8_t>> {
+                if (!host_ || !host_->sync_blob_exchange) {
+                    throw std::runtime_error("blob exchange is not available");
+                }
+                return host_->sync_blob_exchange->readPiece(key, offset, length);
+            },
+            [this](const std::string& key, const std::string& sha256, std::uint64_t total,
+                   std::uint64_t offset, std::span<const std::uint8_t> data) {
+                if (!host_ || !host_->sync_blob_exchange) {
+                    throw std::runtime_error("blob exchange is not available");
+                }
+                return host_->sync_blob_exchange->submitPiece(key, sha256, total, offset, data);
             },
             [this](const std::string& topic, std::span<const std::uint8_t> wire) {
                 if (!isContextReady()) {
@@ -2230,22 +2300,7 @@ bool KinDeskCoreImpl::ensureConfiguredLocked(std::string& error) {
                     throw std::runtime_error(reply);
                 }
             },
-            [this]() -> std::uint64_t {
-                if (!isContextReady()) {
-                    return 0;
-                }
-                logos::CallError call_err;
-                const std::string text =
-                    modules().lan_mesh.reachablePeers(&call_err, 1500);
-                if (!call_err.ok()) {
-                    return 0;
-                }
-                std::uint64_t count = 0;
-                if (!parseDecimalU64(text, count)) {
-                    throw std::runtime_error("lan_mesh returned an invalid peer count");
-                }
-                return count;
-            },
+            [lan_peer_count]() -> std::uint64_t { return lan_peer_count(); },
             [this]() { return wallClockMs(); }},
         kindesk::FileSyncConfig{});
     host_->file_sync->start();
@@ -2260,6 +2315,16 @@ bool KinDeskCoreImpl::ensureConfiguredLocked(std::string& error) {
         kindesk::AutoSyncHooks{
             [this]() {
                 host_->refreshAvailabilityUnlocked(this, false);
+                // Working in the browser keeps the vault open; a page left open
+                // does not.
+                const std::uint64_t now = steadyNowMs();
+                if (now - host_->last_browser_check_ms >= 30000) {
+                    host_->last_browser_check_ms = now;
+                    std::uint64_t idle_ms = 0;
+                    if (host_->module.hostEngine().browserIdleMs(idle_ms)) {
+                        host_->controller->noteBrowserUse(idle_ms);
+                    }
+                }
                 // Runs on the worker thread, outside the worker's mutex.
                 const bool peer_rose =
                     host_->loam_peer_rose.exchange(false, std::memory_order_acq_rel) |

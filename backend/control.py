@@ -439,6 +439,11 @@ def create_control_app(
             "port": int(settings.port),
             "uptime_seconds": max(0.0, time.monotonic() - runtime.started_at),
             "worker_running": bool(runtime.ingestion_worker.running),
+            "user_idle_ms": (
+                None
+                if runtime.last_user_activity is None
+                else int(max(0.0, time.monotonic() - runtime.last_user_activity) * 1000)
+            ),
         }
 
     @app.post("/control/login-handoff", dependencies=[control_auth])

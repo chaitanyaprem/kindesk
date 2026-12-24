@@ -9,11 +9,19 @@
 #include <cstdint>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace kindesk {
 
 constexpr const char* kCidPrefix = "kdc1_";
+
+/// Error prefix returned by the LAN blob exchange when a valid sync blob is
+/// waiting for LAN peers or Storage and may be retried.
+inline constexpr const char* kBlobPendingErrorPrefix = "sync blob pending";
+inline bool isBlobPendingError(std::string_view error) {
+    return error.rfind(kBlobPendingErrorPrefix, 0) == 0;
+}
 constexpr std::size_t kCidPrefixLength = 5;
 constexpr std::size_t kCidHexLength = 64;
 constexpr std::size_t kCidLength = kCidPrefixLength + kCidHexLength;

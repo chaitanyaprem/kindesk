@@ -109,11 +109,14 @@ class HouseholdController {
 public:
     /// `supervisor` may be null; backup and every sync path then fails closed.
     /// `external_storage` / `external_transport` must outlive this controller
-    /// when non-null; the controller never owns them.
+    /// when non-null; the controller never owns them. `external_sync_storage`
+    /// (Spec B3) is used ONLY to build `SyncEngine`; backup, restore and
+    /// pairing keep `external_storage`. Null means the normal adapter.
     explicit HouseholdController(HouseholdControllerConfig config,
                                  const EngineSupervisor* supervisor = nullptr,
                                  StorageAdapter* external_storage = nullptr,
-                                 MessagingTransport* external_transport = nullptr);
+                                 MessagingTransport* external_transport = nullptr,
+                                 StorageAdapter* external_sync_storage = nullptr);
     /// Locks the session and wipes every key, token and plaintext buffer.
     ~HouseholdController();
 
@@ -345,6 +348,11 @@ public:
     /// `autoSyncTick`.
     AutoSyncOutcome autoSyncCatchup(std::string& error_out);
 
+    /// Someone used the browser app `idle_ms` ago: that counts as using KinDesk,
+    /// so the session lives on from then. Never revives an expired session and
+    /// never moves the last activity backwards.
+    void noteBrowserUse(std::uint64_t idle_ms);
+
     /// Spec B1c: token-free file-sync readiness. `Ran` only while the session
     /// is live (never refreshed), the device is joined, and the engine runs.
     AutoSyncOutcome fileSyncReady(std::string& lan_topic_out, std::string& own_pub_hex_out,
@@ -468,6 +476,7 @@ private:
     HouseholdControllerConfig config_;
     const EngineSupervisor* supervisor_ = nullptr;
     StorageAdapter* storage_ = nullptr;
+    StorageAdapter* sync_storage_ = nullptr;
     MessagingTransport* transport_ = nullptr;
     /// True when the host injected its own transport; the built-in shared-dir
     /// spool is then never created.
