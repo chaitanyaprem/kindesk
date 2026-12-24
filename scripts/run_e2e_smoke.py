@@ -71,7 +71,7 @@ SAMPLE_LAB_PDF = Path(os.environ.get("KINDESK_SAMPLE_LAB_PDF", "")) if os.enviro
 ENCRYPTED_PASSWORD = "TestDob1990"
 WRONG_PASSWORD = "WrongPass-2026!"
 VALID_TIERS = ("primary", "secondary", "fallback")
-TERMINAL_DOC_STATES = ("completed", "failed", "password_required")
+TERMINAL_DOC_STATES = ("completed", "failed", "not_analyzed", "password_required")
 EMERGENCY_BUDGET_MS = 200.0
 
 RESULTS: list[tuple[str, bool, str]] = []

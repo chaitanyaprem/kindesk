@@ -248,7 +248,7 @@ function EmptyState({
       <p className="mx-auto mt-2 max-w-md text-sm text-ink2">
         Your family's medical records stay 100% local — saved in your local vault with
         zero cloud uploads. Load the synthetic demo family to explore, or add your
-        first real family member.
+        first family member.
       </p>
       {error && (
         <p role="alert" className="kd-badge kd-badge-bad mx-auto mt-4 w-fit">

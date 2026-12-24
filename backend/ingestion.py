@@ -43,7 +43,12 @@ from .db import (
     normalize_vital_kind,
     sync_document_fts,
 )
-from .llm_router import LLMRouter, ThoughtStreamParser, strip_thinking_blocks
+from .llm_router import (
+    LLMRouter,
+    LLMUnavailableError,
+    ThoughtStreamParser,
+    strip_thinking_blocks,
+)
 from .normalizer import (
     detect_patient_mismatch,
     normalize_biomarker,
@@ -1646,6 +1651,36 @@ class IngestionWorker:
                 {"type": "status", "state": "running", "stage": "normalizing", "progress": 85},
             )
             self._finalize(doc, member, extraction, tier_used, reasoning)
+        except LLMUnavailableError as exc:
+            logger.warning("ingestion job %s ended without an LLM server: %s", job_id, exc)
+            now = _utcnow()
+            conn = get_connection(self.db_path)
+            try:
+                conn.execute(
+                    "UPDATE ingestion_jobs SET state = 'failed', stage = 'failed',"
+                    " error = ?, progress = 100, updated_at = ? WHERE id = ?",
+                    (str(exc)[:500], now, job_id),
+                )
+                conn.execute(
+                    "UPDATE documents SET status = 'not_analyzed', error_message = NULL,"
+                    " updated_at = ? WHERE id = ?",
+                    (now, doc_id),
+                )
+                # The saved-not-analysed state is part of the synced document state.
+                emit_local_patch(
+                    conn, "documents", doc_id, ("status", "error_message")
+                )
+                conn.commit()
+            finally:
+                conn.close()
+            self._publish(
+                doc_id,
+                {
+                    "type": "not_analyzed",
+                    "state": "not_analyzed",
+                    "progress": 100,
+                },
+            )
         except Exception as exc:  # noqa: BLE001 — any failure parks the job
             logger.exception("ingestion job %s failed", job_id)
             now = _utcnow()
@@ -1798,6 +1833,9 @@ class IngestionWorker:
             reasonings = [reasoning] if reasoning else []
             return [(page_nums, parsed)], [tier], reasonings, [], None
         except Exception as exc:  # noqa: BLE001 — bisect; never sink the document
+            if isinstance(exc, LLMUnavailableError):
+                # No server to retry against. Pages already extracted are kept.
+                return [], [], [], page_nums, exc
             if len(chunk) > 1:
                 mid = len(chunk) // 2
                 logger.warning(

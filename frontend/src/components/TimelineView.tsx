@@ -120,6 +120,7 @@ const STATUS_TONE: Record<string, string> = {
   moderate: 'kd-badge-warn',
   severe: 'kd-badge-bad',
   failed: 'kd-badge-bad',
+  not_analyzed: 'kd-badge-neutral',
   // immunization statuses
   scheduled: 'kd-badge-neutral',
   skipped: 'kd-badge-warn',
