@@ -37,6 +37,7 @@ pytest suite). See [`AGENTS.md`](../AGENTS.md) for the module map.
    - `init_vault()` — `os.umask(0o077)` and creates `data/`, `data/files/`, `data/tmp/` at `0700`.
    - `init_db()` — schema creation, pre-schema `ALTER TABLE` migrations, idempotent backfills.
    - `seed_guidelines_fts()` — curated offline guideline library (idempotent).
+   - Load any stored per-device AI server setting (`app_settings`) and apply it to the LLM router.
    - `IngestionWorker.start()` — resumes any job left in `running` by a crash as `queued`.
 2. **Routing** — every `/api/*` router is registered **before** the SPA fallback, so unknown
    `/api/*` paths always return JSON `404`, never HTML.
@@ -59,6 +60,7 @@ columns added after a release are applied by `PRAGMA table_info(...)` + `ALTER T
 | `biomarkers` | Extracted lab values: canonical key, display/raw name, LOINC code, numeric/text value, comparator, unit + UCUM code, raw value/unit, reference range, status, page number, observed date, `verified`, `original_ai_value` |
 | `ingestion_jobs` | Crash-safe queue: state, stage, progress, error, attempts |
 | `chat_messages` | Per-member chat history with thinking text, tool traces, and tier used |
+| `app_settings` | Per-device key/value settings (`ai_server` JSON: URL, model, vision flag); never synced |
 | `medications` | Normalized medications (active flag, dose, condition link) |
 | `allergies` | Normalized allergies |
 | `conditions` | Long-term conditions with `course` (`chronic` / `acute` / `recurrent`) and tracked biomarkers |
@@ -115,6 +117,13 @@ markers, and also understands OpenAI-style `reasoning_content` / `reasoning` del
 **Health probes.** `probe_health()` concurrently probes each tier's `/models` with a short
 timeout; the Settings modal and `/api/system/status` show online/offline, latency, model
 counts, and whether the configured model is available.
+
+**Per-device AI server setting.** `backend/ai_server.py` stores one `ai_server` row in
+`app_settings` (URL, model, vision flag) and validates URLs and their resolved addresses
+(loopback, RFC 1918, IPv6 ULA, Tailscale only). `apply_ai_server()` rebuilds the primary tier as
+`Your AI server` with `private_only=True`; every request and health probe re-checks that
+address before sending anything. The setting is managed by `/api/system/ai-server`
+(`GET`, `PUT`, `DELETE`, and `POST .../test`) and the `AiServerSettings` section in Settings.
 
 ## 4. Ingestion pipeline (`backend/ingestion.py`)
 
@@ -216,9 +225,9 @@ dark/light themes. Routing uses the History API with query-string deep links:
 | `/ask` | `AskKinDeskView` — streaming chat, emergency banner, tool/math cards, reasoning trace |
 | `/print-brief/:memberId` | `PrintBriefView` — locked light paper, `@media print` layout |
 
-Supporting components: `LoginGate`, `Header`, `NavBar`, `SettingsModal`, `MemberModal`,
-`UploadModal`, `DicomViewport`, `Crest`. Shared helpers live in `frontend/src/lib/`
-(`api.ts`, `format.ts`, `theme.ts`).
+Supporting components: `LoginGate`, `Header`, `NavBar`, `SettingsModal`, `AiServerSettings`,
+`MemberModal`, `UploadModal`, `DicomViewport`, `Crest`. Shared helpers live in
+`frontend/src/lib/` (`api.ts`, `format.ts`, `theme.ts`).
 
 ## 8. Auth & security headers (`backend/auth.py`, `backend/routers/auth.py`)
 
@@ -233,9 +242,9 @@ Supporting components: `LoginGate`, `Header`, `NavBar`, `SettingsModal`, `Member
 
 ## 9. Tests
 
-`tests/` holds the offline suite (368 tests at the time of writing) covering vault permissions
-and auth, the router and ingestion pipeline, safety/calculators/chat, SPA serving, DICOM, TIFF
-uploads, document workflow, lab trends, FTS5 search, clinical entities, scenarios, timeline,
-conditions, and vaccinations. Every test builds its own throwaway vault with synthetic data;
+`tests/` holds the offline suite (434 tests at the time of writing) covering vault permissions
+and auth, the router and ingestion pipeline, AI server settings, safety/calculators/chat, SPA
+serving, DICOM, TIFF uploads, document workflow, lab trends, FTS5 search, clinical entities,
+scenarios, timeline, conditions, and vaccinations. Every test builds its own throwaway vault with synthetic data;
 `scripts/run_e2e_smoke.py` exercises a **running** server and must also be pointed at a
 throwaway `KINDESK_DATA_DIR`.

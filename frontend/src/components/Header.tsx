@@ -23,7 +23,7 @@ interface Props {
 }
 
 const TIER_SHORT: Record<string, string> = {
-  primary: 'Primary · MedGemma 2',
+  primary: 'Primary AI server',
   secondary: 'Secondary · Local llama.cpp',
   chat_fallback: 'Chat Fallback · MedPsy-4B',
   fallback: 'Fallback · Local Ollama',
@@ -194,7 +194,7 @@ export function Header({
                   <div>
                     <dt className="text-ink3">Active LLM tier</dt>
                     <dd className="text-ink2">
-                      {activeTier ? (TIER_SHORT[activeTier] ?? activeTier) : 'Probing router…'}
+                      {activeTier === 'primary' && status?.llm.primary.label === 'Your AI server' ? 'Your AI server' : activeTier ? (TIER_SHORT[activeTier] ?? activeTier) : 'Probing router…'}
                     </dd>
                   </div>
                 </dl>

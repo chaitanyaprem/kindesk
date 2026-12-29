@@ -29,14 +29,14 @@ function tierPill(status: SystemStatus | null): {
     return {
       text: 'Local LLM router',
       tone: 'neutral',
-      title: 'Dual-Tier MedGemma 2 router — probing tiers…',
+      title: 'Checking the AI servers…',
     }
   }
   const probe = llm?.[tier]
   const online = probe?.status === 'online'
   const names: Record<string, string> = {
-    primary: 'Primary · MedGemma 2',
-    secondary: 'Secondary · Local MedGemma 2',
+    primary: probe?.label === 'Your AI server' ? 'Your AI server' : 'Primary AI server',
+    secondary: 'Secondary AI server',
     chat_fallback: 'Chat Fallback · MedPsy-4B',
     fallback: 'Fallback · Local Ollama',
   }

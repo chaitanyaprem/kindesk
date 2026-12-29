@@ -19,6 +19,7 @@ from typing import AsyncIterator
 
 import httpx
 
+from .ai_server import resolve_private
 from .config import Settings
 
 logger = logging.getLogger("kindesk.llm_router")
@@ -39,19 +40,34 @@ class LLMTier:
     supports_tools: bool = True
     supports_thinking: bool = True
     chat_only: bool = False
+    private_only: bool = False
 
 
-def tiers_from_settings(settings: Settings) -> list[LLMTier]:
+def tiers_from_settings(
+    settings: Settings, ai_server: dict | None = None
+) -> list[LLMTier]:
+    primary_url = settings.primary_llm_url
+    primary_model = settings.primary_llm_model
+    primary_vision = True
+    primary_label = "Primary (MedGemma 2)"
+    primary_private_only = False
+    if ai_server is not None:
+        primary_url = ai_server["url"]
+        primary_model = ai_server["model"]
+        primary_vision = bool(ai_server["vision"])
+        primary_label = "Your AI server"
+        primary_private_only = True
     tiers: list[LLMTier] = [
         LLMTier(
             name="primary",
-            label="Primary (MedGemma 2)",
-            base_url=settings.primary_llm_url,
-            model=settings.primary_llm_model,
+            label=primary_label,
+            base_url=primary_url,
+            model=primary_model,
             connect_timeout=settings.primary_connect_timeout,
-            supports_vision=True,
+            supports_vision=primary_vision,
             supports_tools=True,
             supports_thinking=True,
+            private_only=primary_private_only,
         ),
         LLMTier(
             name="secondary",
@@ -332,6 +348,14 @@ class LLMRouter:
         # injectable for tests.
         self._client_factory = client_factory or self._default_client_factory
 
+    def apply_ai_server(self, ai_server: dict | None) -> None:
+        self.tiers = tiers_from_settings(self.settings, ai_server)
+        self.tiers_by_name = {t.name: t for t in self.tiers}
+        self.active_tier = self.tiers[0].name if self.tiers else "primary"
+        self.last_failover_at = None
+        self.last_failover_reason = None
+        self.tier_errors = {t.name: 0 for t in self.tiers}
+
     # -- plumbing ----------------------------------------------------------
 
     @staticmethod
@@ -379,6 +403,7 @@ class LLMRouter:
         return vision + rest
 
     async def _post_chat(self, tier: LLMTier, payload: dict) -> httpx.Response:
+        await _ensure_private_tier(tier)
         client = self._client_factory(tier.connect_timeout)
         try:
             return await client.post(f"{tier.base_url}/chat/completions", json=payload)
@@ -553,6 +578,7 @@ class LLMRouter:
                 parser = ThoughtStreamParser()
                 retry_without_tools = False
                 try:
+                    await _ensure_private_tier(tier)
                     async with client.stream(
                         "POST", f"{tier.base_url}/chat/completions", json=payload
                     ) as resp:
@@ -651,6 +677,7 @@ class LLMRouter:
             started = time.perf_counter()
             client = self._client_factory(timeout_s)
             try:
+                await _ensure_private_tier(tier)
                 resp = await client.get(f"{tier.base_url}/models")
                 latency_ms = int((time.perf_counter() - started) * 1000)
                 if resp.status_code >= 400:
@@ -705,6 +732,15 @@ class LLMRouter:
                     await aclose()
 
         return list(await asyncio.gather(*(_probe(t) for t in self.tiers)))
+
+
+async def _ensure_private_tier(tier: LLMTier) -> None:
+    if not tier.private_only:
+        return
+    try:
+        await resolve_private(tier.base_url)
+    except ValueError as exc:
+        raise httpx.ConnectError(str(exc)) from exc
 
 
 def _same_model_name(configured: str, listed: object) -> bool:

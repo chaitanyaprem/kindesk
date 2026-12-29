@@ -1679,16 +1679,17 @@ class IngestionWorker:
         probes = await self.llm_router.probe_health()
         probe_by_name = {p["tier"]: p for p in probes}
         usable_tiers = []
-        fallback_probe = None
+        missing_model: str | None = None
         for tier in self.llm_router.tiers:
             probe = probe_by_name.get(tier.name)
             if probe is None:
                 continue
-            if tier.name == "fallback":
-                fallback_probe = probe
             if probe.get("status") != "online" or tier.chat_only:
                 continue
-            if tier.name == "fallback" and probe.get("model_available") is False:
+            if (
+                tier.name == "fallback" or tier.private_only
+            ) and probe.get("model_available") is False:
+                missing_model = missing_model or probe.get("model")
                 continue
             usable_tiers.append(tier)
 
@@ -1714,13 +1715,9 @@ class IngestionWorker:
         if ready < waiting:
             if has_any:
                 reason = "needs_vision" if blocked_by_vision else "files_pending"
-            elif (
-                fallback_probe is not None
-                and fallback_probe.get("status") == "online"
-                and fallback_probe.get("model_available") is False
-            ):
+            elif missing_model is not None:
                 reason = "model_missing"
-                model = fallback_probe.get("model")
+                model = missing_model
             else:
                 reason = "no_server"
         return {

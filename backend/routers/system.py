@@ -6,13 +6,33 @@ import sqlite3
 import time
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, Request
+import httpx
+from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel
 
+from ..ai_server import (
+    clear_ai_server,
+    load_ai_server,
+    normalize_model,
+    normalize_url,
+    resolve_private,
+    save_ai_server,
+)
 from ..auth import is_authenticated, require_auth
 from ..db import get_connection
 from ..demo_seed import clear_demo_data, reset_demo_family
 
 router = APIRouter(tags=["system"])
+
+
+class AiServerTestBody(BaseModel):
+    url: str
+
+
+class AiServerBody(BaseModel):
+    url: str
+    model: str
+    vision: bool = False
 
 
 def _mode_str(path: Path) -> str | None:
@@ -123,6 +143,114 @@ def user_activity(request: Request) -> None:
     not look like use, so only this call counts.
     """
     request.app.state.runtime.last_user_activity = time.monotonic()
+
+
+def _ai_server_config(request: Request) -> dict:
+    settings = request.app.state.settings
+    conn = get_connection(settings.db_path)
+    try:
+        stored = load_ai_server(conn)
+    finally:
+        conn.close()
+    if stored is not None:
+        return {"custom": True, **stored}
+    router_instance = getattr(request.app.state, "llm_router", None)
+    primary = None
+    if router_instance is not None:
+        by_name = getattr(router_instance, "tiers_by_name", None)
+        if isinstance(by_name, dict):
+            primary = by_name.get("primary")
+        if primary is None:
+            for tier in getattr(router_instance, "tiers", []) or []:
+                if getattr(tier, "name", None) == "primary":
+                    primary = tier
+                    break
+    if primary is not None:
+        return {
+            "custom": False,
+            "url": primary.base_url,
+            "model": primary.model,
+            "vision": bool(primary.supports_vision),
+        }
+    return {
+        "custom": False,
+        "url": settings.primary_llm_url,
+        "model": settings.primary_llm_model,
+        "vision": True,
+    }
+
+
+@router.get("/api/system/ai-server", dependencies=[Depends(require_auth)])
+def get_ai_server(request: Request) -> dict:
+    return _ai_server_config(request)
+
+
+@router.post("/api/system/ai-server/test", dependencies=[Depends(require_auth)])
+async def test_ai_server(body: AiServerTestBody) -> dict:
+    try:
+        url = normalize_url(body.url)
+        await resolve_private(url)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    client = httpx.AsyncClient(timeout=5.0)
+    try:
+        resp = await client.get(f"{url}/models")
+    except httpx.TimeoutException:
+        return {"ok": False, "error": "The AI server did not answer in time."}
+    except Exception:
+        return {"ok": False, "error": "Could not connect to that AI server."}
+    finally:
+        aclose = getattr(client, "aclose", None)
+        if aclose is not None:
+            await aclose()
+    if resp.status_code != 200:
+        return {"ok": False, "error": f"The AI server answered with HTTP {resp.status_code}."}
+    try:
+        data = resp.json()
+    except Exception:
+        return {"ok": False, "error": "That address did not return a JSON model list."}
+    raw_models = data.get("data") if isinstance(data, dict) else None
+    if not isinstance(raw_models, list):
+        return {"ok": False, "error": "That address did not return a model list."}
+    models: list[str] = []
+    for item in raw_models[:200]:
+        if isinstance(item, dict) and isinstance(item.get("id"), str):
+            models.append(item["id"][:200])
+    return {"ok": True, "url": url, "models": models}
+
+
+@router.put("/api/system/ai-server", dependencies=[Depends(require_auth)])
+async def put_ai_server(body: AiServerBody, request: Request) -> dict:
+    try:
+        url = normalize_url(body.url)
+        model = normalize_model(body.model)
+        await resolve_private(url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    settings = request.app.state.settings
+    conn = get_connection(settings.db_path)
+    try:
+        save_ai_server(conn, url, model, body.vision)
+    finally:
+        conn.close()
+    llm_router = getattr(request.app.state, "llm_router", None)
+    if llm_router is not None and hasattr(llm_router, "apply_ai_server"):
+        llm_router.apply_ai_server({"url": url, "model": model, "vision": body.vision})
+    return _ai_server_config(request)
+
+
+@router.delete("/api/system/ai-server", dependencies=[Depends(require_auth)])
+def delete_ai_server(request: Request) -> dict:
+    settings = request.app.state.settings
+    conn = get_connection(settings.db_path)
+    try:
+        clear_ai_server(conn)
+    finally:
+        conn.close()
+    llm_router = getattr(request.app.state, "llm_router", None)
+    if llm_router is not None and hasattr(llm_router, "apply_ai_server"):
+        llm_router.apply_ai_server(None)
+    return _ai_server_config(request)
 
 
 @router.post("/api/system/demo/reset", dependencies=[Depends(require_auth)])

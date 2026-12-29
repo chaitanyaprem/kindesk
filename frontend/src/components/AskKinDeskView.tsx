@@ -40,8 +40,8 @@ const SUGGESTIONS = [
 ]
 
 const TIER_LABEL: Record<string, string> = {
-  primary: 'MedGemma 2 · Primary',
-  secondary: 'MedGemma 2 · Secondary',
+  primary: 'Primary AI server',
+  secondary: 'Secondary AI server',
   chat_fallback: 'MedPsy-4B · chat fallback',
   fallback: 'Ollama · Local fallback',
 }
@@ -659,7 +659,7 @@ export function AskKinDeskView({ memberId, firstName, autoQuestion, onAutoQuesti
               {msg.streaming && !msg.content && !msg.emergency && (
                 <p className="flex items-center gap-2 text-sm text-ink3">
                   <span className="h-2 w-2 animate-pulse rounded-full bg-sage" aria-hidden="true" />
-                  MedGemma 2 is thinking locally…
+                  Your AI server is thinking…
                 </p>
               )}
               {msg.error && (

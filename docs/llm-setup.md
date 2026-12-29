@@ -46,6 +46,29 @@ without tools rather than failing the turn.
 failover). Generation itself uses a long read timeout so slow local models are not cut off
 mid-answer.
 
+## 1a. Choose the server in Settings
+
+You can pick the primary AI server inside the app instead of editing environment variables. Open
+**Settings → AI server**, enter the **Address** of an OpenAI-compatible server on this computer
+or your own network (for example `http://127.0.0.1:11434`), enter its **Model**, and tick **This
+model can read pictures** only if the model supports images (needed for photos and scanned pages;
+leave it off if you are not sure). **Test connection** lists the models the server reports, and
+**Save** stores the setting on this device only. It overrides `KINDESK_PRIMARY_LLM_*` for the
+primary tier; **Use the default** clears it and returns to the environment configuration.
+
+Only loopback, RFC 1918 private LAN, IPv6 ULA (`fc00::/7`), and Tailscale (`100.64.0.0/10`)
+addresses are accepted, and the address is re-checked before every request. Public, link-local,
+unspecified, and multicast addresses are refused, so KinDesk cannot send a report to a server on
+the public internet through this setting.
+
+Plain `http://` to another machine is unencrypted: reports and page images are readable to anyone
+who can watch your network. The Settings form warns about this; use it only on a network you
+trust (or use HTTPS / WireGuard / Tailscale).
+
+For **Ollama on another machine**, Ollama must listen on the network before KinDesk can reach it.
+Start it with `OLLAMA_HOST=0.0.0.0 ollama serve` (or bind to that machine's specific LAN address),
+then enter `http://<machine-ip>:11434` in Settings. Expose it only on a trusted network.
+
 ## 2. Example server commands
 
 ### vLLM (Tier 1 / Tier 2)

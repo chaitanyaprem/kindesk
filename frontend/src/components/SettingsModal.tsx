@@ -14,6 +14,7 @@ import {
 import type { SystemStatus, TierName } from '../types'
 import { ApiError, clearDemoData, getSystemStatus, resetDemoFamily } from '../lib/api'
 import { getThemeMode, setThemeMode, type ThemeMode } from '../lib/theme'
+import { AiServerSettings } from './AiServerSettings'
 
 interface Props {
   onClose: () => void
@@ -22,7 +23,7 @@ interface Props {
 }
 
 const TIER_ROWS: { key: TierName; title: string; where: string; optional?: boolean }[] = [
-  { key: 'primary', title: 'Primary', where: 'MedGemma 2 :8010' },
+  { key: 'primary', title: 'Primary', where: 'Default server' },
   { key: 'secondary', title: 'Secondary', where: 'Local llama.cpp :8103' },
   { key: 'chat_fallback', title: 'Chat fallback', where: 'MedPsy · chat only', optional: true },
   { key: 'fallback', title: 'Fallback', where: 'Local Ollama :11434' },
@@ -43,6 +44,7 @@ export function SettingsModal({ onClose, onDataChanged }: Props) {
   const [demoBusy, setDemoBusy] = useState<'reset' | 'clear' | null>(null)
   const [demoFeedback, setDemoFeedback] = useState<string | null>(null)
   const [demoError, setDemoError] = useState<string | null>(null)
+  const [customAiServer, setCustomAiServer] = useState(false)
 
   // Close on Escape.
   useEffect(() => {
@@ -141,10 +143,19 @@ export function SettingsModal({ onClose, onDataChanged }: Props) {
           </p>
         </section>
 
-        {/* --------------------------------------- Dual-Tier MedGemma Router */}
+        {/* ---------------------------------------------------------- AI server */}
+        <AiServerSettings
+          onChanged={() => {
+            void refresh()
+            onDataChanged()
+          }}
+          onCustomChange={setCustomAiServer}
+        />
+
+        {/* ------------------------------------------------- AI server status */}
         <section className="mt-6">
           <div className="flex items-center justify-between">
-            <SectionTitle>Dual-Tier MedGemma 2 Router Status</SectionTitle>
+            <SectionTitle>AI server status</SectionTitle>
             <button
               className="kd-btn kd-btn-ghost px-2.5 py-1 text-xs"
               onClick={() => void refresh()}
@@ -168,6 +179,9 @@ export function SettingsModal({ onClose, onDataChanged }: Props) {
               const probe = llm?.[key]
               const online = probe?.status === 'online'
               const isActive = llm?.active_tier === key
+              const displayTitle = customAiServer && key === 'primary' ? 'Your AI server' : title
+              const displayWhere =
+                customAiServer && key === 'primary' ? 'Configured in Settings' : where
               return (
                 <div
                   key={key}
@@ -175,8 +189,8 @@ export function SettingsModal({ onClose, onDataChanged }: Props) {
                 >
                   <div className="flex flex-wrap items-center gap-2">
                     <Server size={14} className={online ? 'text-sage' : 'text-ink3'} />
-                    <span className="text-sm font-semibold">{title}</span>
-                    <span className="text-xs text-ink3">{where}</span>
+                    <span className="text-sm font-semibold">{displayTitle}</span>
+                    <span className="text-xs text-ink3">{displayWhere}</span>
                     {isActive && <span className="kd-badge kd-badge-ok">ACTIVE TIER</span>}
                     <span
                       className={`kd-badge ml-auto ${online ? 'kd-badge-ok' : probe?.status === 'not_probed' ? 'kd-badge-neutral' : 'kd-badge-warn'}`}
