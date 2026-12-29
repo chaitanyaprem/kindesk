@@ -4,13 +4,11 @@ KinDesk is a local app for keeping a household's medical records on your own com
 
 > **Synthetic data only:** use the built-in fictional demo family (**Aarav & Priya**) and made-up names. Do not add real people or upload real reports, photos, or scans. Use a throwaway passphrase, not one you use anywhere else.
 
-This build (v0.4.1) runs KinDesk inside **Logos Basecamp**: a household passphrase and a 24-word recovery phrase, the app itself in your browser, encrypted backups, and two or more devices that stay in sync.
+This build (v0.4.2) runs KinDesk inside **Logos Basecamp**: a household passphrase and a 24-word recovery phrase, the app itself in your browser, encrypted backups, and two or more devices that stay in sync.
 
-New in v0.4.1:
-- **Reports and scans sync too.** Before, only their details reached your other devices. The files now follow within seconds on the same network, and an interrupted transfer picks up where it stopped.
-- **Save a backup file.** One encrypted file you can keep on another computer or a USB drive. With your recovery phrase, it restores everything on a new computer.
-- **Works without an AI server.** A report is saved and readable even when no AI is running to read its values.
-- **Locking hides your records.** An open browser tab returns to the sign-in screen when you lock the vault.
+New in v0.4.2:
+- **Choose your AI server in Settings.** It can run on this computer or on another one on your own network.
+- **Analyse saved reports later.** Once an AI server is available, analyse one report or all that are waiting.
 
 The installer adds four packages: `kindesk_core`, `kindesk_ui`, and two modules from [Loam](https://github.com/vpavlin/loam-basecamp), `loam_core` and `lan_mesh`, which carry the sync traffic. The Loam packages are built from [a fork](https://github.com/chaitanyaprem/loam-basecamp) while [the local-network change](https://github.com/vpavlin/loam-basecamp/pull/11) is under review. They are MIT/Apache-2.0 licensed; see [`third_party/loam`](third_party/loam).
 
@@ -34,7 +32,7 @@ The installer adds four packages: `kindesk_core`, `kindesk_ui`, and two modules 
 1. **Clone the release and build the app.** The engine runs from this checkout, so keep it where it is after installing.
 
    ```bash
-   git clone -b kindesk-basecamp-v0.4.1 https://github.com/chaitanyaprem/kindesk.git
+   git clone -b kindesk-basecamp-v0.4.2 https://github.com/chaitanyaprem/kindesk.git
    cd kindesk
    python3 -m venv .venv
    .venv/bin/pip install -e .
@@ -48,10 +46,10 @@ The installer adds four packages: `kindesk_core`, `kindesk_ui`, and two modules 
 3. **Install the packages:**
 
    ```bash
-   KINDESK_RELEASE=kindesk-basecamp-v0.4.1 logos/basecamp/install.sh
+   KINDESK_RELEASE=kindesk-basecamp-v0.4.2 logos/basecamp/install.sh
    ```
 
-   The script downloads the packages for your platform from the [GitHub release](https://github.com/chaitanyaprem/kindesk/releases/tag/kindesk-basecamp-v0.4.1), checks them against `SHA256SUMS`, and unpacks them into Basecamp. Nix and `lgpm` are not needed. It also writes a private local-only `host-paths.txt` outside the hashed module directory — under the user config dir (`~/Library/Application Support/KinDesk/host-paths.txt` on macOS, `${XDG_CONFIG_HOME:-~/.config}/kindesk/host-paths.txt` on Linux) — pointing at this checkout and its `.venv`. Installed `.lgx` files and their `manifest.json` stay byte-for-byte unmodified.
+   The script downloads the packages for your platform from the [GitHub release](https://github.com/chaitanyaprem/kindesk/releases/tag/kindesk-basecamp-v0.4.2), checks them against `SHA256SUMS`, and unpacks them into Basecamp. Nix and `lgpm` are not needed. It also writes a private local-only `host-paths.txt` outside the hashed module directory — under the user config dir (`~/Library/Application Support/KinDesk/host-paths.txt` on macOS, `${XDG_CONFIG_HOME:-~/.config}/kindesk/host-paths.txt` on Linux) — pointing at this checkout and its `.venv`. Installed `.lgx` files and their `manifest.json` stay byte-for-byte unmodified.
 
    If you already have a newer `loam_core` or `lan_mesh`, for example from another app, the installer keeps it. An older one is replaced.
 
@@ -92,8 +90,8 @@ To look around first, open Settings (the gear) and click **Reset Demo Family**. 
 
 5. Click **Add** at the top and create a member with a made-up name.
 6. Open **Reports & Scans**, click **Add Lab PDF** and choose `sample-lab-report.pdf`. The report opens page by page.
-   - **With an AI server:** KinDesk reads the values. Check each one against the page and mark it verified; until then it says *Needs review*. See [LLM setup](../../docs/llm-setup.md). On a computer without a fast graphics card this can take ten minutes or more.
-   - **Without one:** the report says **Saved, not analysed**. You can still read and download it.
+   - **With an AI server:** KinDesk reads the values. Check each one against the page and mark it verified; until then it says *Needs review*. To use a server on another computer, open Settings (the gear), go to **AI server**, enter its address and model, and click **Test connection**, then **Save**. See [LLM setup](../../docs/llm-setup.md). On a computer without a fast graphics card this can take ten minutes or more.
+   - **Without one:** the report says **Saved, not analysed**. You can still read and download it. When a server is available, **Reports & Scans** offers to analyse everything that is waiting, or open one report and click **Analyse now**.
 7. Add `sample-scan.png` with **Add Medical Scan**, and `sample-dicom-study.zip` with **Add DICOM Study**. Scroll through the slices.
 8. In **Clinical Profile**, add a medication and a vital sign.
 9. Look at **Timeline** and **Overview**. Everything you added is there.
