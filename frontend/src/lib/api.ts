@@ -6,6 +6,7 @@
 
 import type {
   Allergy,
+  AnalysisOverview,
   AllergyCreateBody,
   AllergyPatchBody,
   AuthStatus,
@@ -422,6 +423,15 @@ export const unlockDocument = (memberId: string, docId: string, password: string
 export const reextractDocument = (memberId: string, docId: string) =>
   request<{ document: DocumentRecord; status: string }>(
     `/api/members/${encodeURIComponent(memberId)}/documents/${encodeURIComponent(docId)}/reextract`,
+    { method: 'POST' },
+  )
+
+export const getAnalysisOverview = (memberId: string) =>
+  request<AnalysisOverview>(`${memberPath(memberId)}/analysis`)
+
+export const analyseSavedReports = (memberId: string) =>
+  request<{ queued: number; overview: AnalysisOverview }>(
+    `${memberPath(memberId)}/analysis`,
     { method: 'POST' },
   )
 

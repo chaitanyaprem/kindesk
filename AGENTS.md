@@ -81,7 +81,7 @@ These rules override convenience. A change that breaks one of them is not mergea
 | `frontend/src/lib/` | `api.ts` (typed fetch + SSE helpers), `format.ts`, `theme.ts` |
 | `scripts/kindesk.service.template` | systemd **user** unit template (`UMask=0077`, private `TMPDIR`) |
 | `scripts/run_e2e_smoke.py` | Live E2E smoke against a running server — synthetic data only |
-| `tests/` | Offline pytest suite (`conftest.py` + 16 test modules) |
+| `tests/` | Offline pytest suite (`conftest.py` + 17 test modules) |
 
 ## 4. Development, Test & Build Commands
 
@@ -89,7 +89,7 @@ These rules override convenience. A change that breaks one of them is not mergea
 # Backend deps (editable install; add [dev] to run tests)
 python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
 
-# Backend tests — 368 tests, fully offline, synthetic data only
+# Backend tests — 386 tests, fully offline, synthetic data only
 .venv/bin/pytest -q
 
 # Frontend build (TypeScript project build + Vite bundle -> frontend/dist)

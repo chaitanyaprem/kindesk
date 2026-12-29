@@ -43,7 +43,12 @@ from .db import (
     normalize_vital_kind,
     sync_document_fts,
 )
-from .llm_router import LLMRouter, ThoughtStreamParser, strip_thinking_blocks
+from .llm_router import (
+    LLMRouter,
+    LLMUnavailableError,
+    ThoughtStreamParser,
+    strip_thinking_blocks,
+)
 from .normalizer import (
     detect_patient_mismatch,
     normalize_biomarker,
@@ -376,6 +381,21 @@ structured_notes MUST contain exactly 4 short cards (title + 1-2 sentence note e
 - If a date is visibly printed on the scan, X-ray, ECG, ultrasound, or document photo, \
 convert it to ISO ``YYYY-MM-DD`` (Indian day-first ``DD/MM/YYYY`` prints) and put it in \
 ``document_date``; otherwise ``document_date`` is null. NEVER invent a date."""
+
+
+def _document_needs_vision(doc, pages) -> bool:
+    """True when extraction would send page images to a vision tier."""
+    doc_kind = (doc["kind"] or "").strip().lower()
+    if (
+        (doc["modality"] or "") == "image"
+        and len(pages) == 1
+        and doc_kind not in ("lab_pdf", "lab", "prescription", "vaccination_card")
+    ):
+        return True
+    total_text_chars = sum(
+        len((p["extracted_text"] or "").strip()) for p in pages
+    )
+    return total_text_chars < _MIN_USABLE_TEXT_CHARS
 
 
 def _salvage_string_field(text: str, key: str) -> str | None:
@@ -1535,6 +1555,90 @@ class IngestionWorker:
         self._wakeup.set()
         return {"document": updated, "status": "queued"}
 
+    async def _analysis_plan(self, member_id: str) -> tuple[dict, list[str]]:
+        conn = get_connection(self.db_path)
+        try:
+            waiting_docs = conn.execute(
+                "SELECT id, kind, modality, created_at FROM documents"
+                " WHERE member_id = ? AND status = 'not_analyzed'"
+                " AND COALESCE(modality, '') != 'dicom'"
+                " ORDER BY created_at ASC, id ASC",
+                (member_id,),
+            ).fetchall()
+            waiting = len(waiting_docs)
+            if waiting == 0:
+                return {
+                    "waiting": 0,
+                    "ready": 0,
+                    "reason": None,
+                    "model": None,
+                }, []
+            ids = [doc["id"] for doc in waiting_docs]
+            placeholders = ", ".join("?" * len(ids))
+            page_rows = conn.execute(
+                "SELECT document_id, page_num, extracted_text FROM document_pages"
+                f" WHERE document_id IN ({placeholders}) ORDER BY document_id, page_num",
+                ids,
+            ).fetchall()
+        finally:
+            conn.close()
+
+        pages_by_doc: dict[str, list] = defaultdict(list)
+        for row in page_rows:
+            pages_by_doc[row["document_id"]].append(row)
+
+        probes = await self.llm_router.probe_health()
+        probe_by_name = {p["tier"]: p for p in probes}
+        usable_tiers = []
+        fallback_probe = None
+        for tier in self.llm_router.tiers:
+            probe = probe_by_name.get(tier.name)
+            if probe is None:
+                continue
+            if tier.name == "fallback":
+                fallback_probe = probe
+            if probe.get("status") != "online" or tier.chat_only:
+                continue
+            if tier.name == "fallback" and probe.get("model_available") is False:
+                continue
+            usable_tiers.append(tier)
+
+        has_any = bool(usable_tiers)
+        has_vision = any(t.supports_vision for t in usable_tiers)
+        ready_ids: list[str] = []
+        for doc in waiting_docs:
+            needs_vision = _document_needs_vision(doc, pages_by_doc[doc["id"]])
+            if needs_vision and has_vision:
+                ready_ids.append(doc["id"])
+            elif not needs_vision and has_any:
+                ready_ids.append(doc["id"])
+
+        ready = len(ready_ids)
+        reason: str | None = None
+        model: str | None = None
+        if ready < waiting:
+            if has_any:
+                reason = "needs_vision"
+            elif (
+                fallback_probe is not None
+                and fallback_probe.get("status") == "online"
+                and fallback_probe.get("model_available") is False
+            ):
+                reason = "model_missing"
+                model = fallback_probe.get("model")
+            else:
+                reason = "no_server"
+        return {
+            "waiting": waiting,
+            "ready": ready,
+            "reason": reason,
+            "model": model,
+        }, ready_ids
+
+    async def analysis_overview(self, member_id: str) -> dict:
+        overview, _ = await self._analysis_plan(member_id)
+        return overview
+
     # -- job processing -------------------------------------------------------------
 
     async def _process_job(self, job_id: int) -> None:
@@ -1579,6 +1683,32 @@ class IngestionWorker:
                 {"type": "status", "state": "running", "stage": "normalizing", "progress": 85},
             )
             self._finalize(doc, member, extraction, tier_used, reasoning)
+        except LLMUnavailableError as exc:
+            logger.warning("ingestion job %s ended without an LLM server: %s", job_id, exc)
+            now = _utcnow()
+            conn = get_connection(self.db_path)
+            try:
+                conn.execute(
+                    "UPDATE ingestion_jobs SET state = 'failed', stage = 'failed',"
+                    " error = ?, progress = 100, updated_at = ? WHERE id = ?",
+                    (str(exc)[:500], now, job_id),
+                )
+                conn.execute(
+                    "UPDATE documents SET status = 'not_analyzed', error_message = NULL,"
+                    " updated_at = ? WHERE id = ?",
+                    (now, doc_id),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+            self._publish(
+                doc_id,
+                {
+                    "type": "not_analyzed",
+                    "state": "not_analyzed",
+                    "progress": 100,
+                },
+            )
         except Exception as exc:  # noqa: BLE001 — any failure parks the job
             logger.exception("ingestion job %s failed", job_id)
             now = _utcnow()
@@ -1727,6 +1857,9 @@ class IngestionWorker:
             reasonings = [reasoning] if reasoning else []
             return [(page_nums, parsed)], [tier], reasonings, [], None
         except Exception as exc:  # noqa: BLE001 — bisect; never sink the document
+            if isinstance(exc, LLMUnavailableError):
+                # No server to retry against. Pages already extracted are kept.
+                return [], [], [], page_nums, exc
             if len(chunk) > 1:
                 mid = len(chunk) // 2
                 logger.warning(

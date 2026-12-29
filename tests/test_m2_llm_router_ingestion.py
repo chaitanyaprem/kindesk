@@ -37,6 +37,7 @@ from backend.ingestion import (
 from backend.llm_router import (
     LLMRouter,
     LLMTier,
+    LLMUnavailableError,
     ThoughtStreamParser,
     build_chat_payload,
     strip_thinking_blocks,
@@ -302,10 +303,28 @@ def wait_completed(client: TestClient, member_id: str, doc_id: str, timeout: flo
         status = last["document"]["status"]
         if status == "completed":
             return last
-        if status == "failed":
+        if status in ("failed", "not_analyzed"):
             raise AssertionError(f"ingestion failed: {last}")
         time.sleep(0.05)
     raise AssertionError(f"ingestion did not complete in time: {last}")
+
+
+def wait_terminal(client: TestClient, member_id: str, doc_id: str, timeout: float = 8.0) -> dict:
+    deadline = time.time() + timeout
+    last = None
+    while time.time() < deadline:
+        resp = client.get(f"/api/members/{member_id}/documents/{doc_id}/status")
+        assert resp.status_code == 200, resp.text
+        last = resp.json()
+        if last["document"]["status"] in (
+            "completed",
+            "failed",
+            "not_analyzed",
+            "password_required",
+        ):
+            return last
+        time.sleep(0.05)
+    raise AssertionError(f"ingestion did not reach a terminal state: {last}")
 
 
 def upload(client: TestClient, member_id: str, filename: str, data: bytes, **form) -> object:
@@ -433,7 +452,7 @@ async def test_failover_on_secondary_404_model_not_found(settings):
     assert "404" in (router.last_failover_reason or "")
 
 
-async def test_vision_requirement_prefers_vision_tiers_then_degrades(settings):
+async def test_vision_requirement_uses_only_vision_tiers(settings):
     # Primary connect error -> secondary (vision) succeeds; fallback untouched.
     script = [httpx.ConnectError("down"), FakeResponse(200, _OK_PAYLOAD)]
     router, clients = make_failover_router(settings, script)
@@ -443,17 +462,56 @@ async def test_vision_requirement_prefers_vision_tiers_then_degrades(settings):
     assert result["tier"] == "secondary"
     assert len(clients) == 2  # degraded fallback never needed
 
-    # All vision tiers down -> text-only fallback still serves (degraded).
+    # All vision tiers unreachable -> no text-only fallback request; unavailable.
     script = [
         httpx.ConnectError("p"),
-        httpx.ReadTimeout("s"),
+        httpx.ConnectError("s"),
         FakeResponse(200, _OK_PAYLOAD),
     ]
+    router, clients = make_failover_router(settings, script)
+    with pytest.raises(LLMUnavailableError):
+        await router.chat_completion(
+            [{"role": "user", "content": "hi"}], require_vision=True
+        )
+    assert len(clients) == 2
+    assert all("fallback" not in c.calls[0]["url"] for c in clients)
+
+
+async def test_chat_completion_unavailable_only_when_no_tier_answers(settings):
+    # Every tier refuses at connect level -> LLMUnavailableError.
+    script = [
+        httpx.ConnectError("primary down"),
+        httpx.ConnectTimeout("secondary connect timeout"),
+        httpx.ConnectError("fallback down"),
+    ]
     router, _ = make_failover_router(settings, script)
-    result = await router.chat_completion(
-        [{"role": "user", "content": "hi"}], require_vision=True
-    )
-    assert result["tier"] == "fallback"
+    with pytest.raises(LLMUnavailableError):
+        await router.chat_completion([{"role": "user", "content": "hi"}])
+
+    # No candidates configured -> also unavailable.
+    no_tiers = LLMRouter(settings, tiers=[])
+    with pytest.raises(LLMUnavailableError):
+        await no_tiers.chat_completion([{"role": "user", "content": "hi"}])
+
+    # A read timeout while generating is NOT "no server reachable".
+    script = [
+        httpx.ConnectError("primary down"),
+        httpx.ReadTimeout("secondary read timeout"),
+        httpx.ConnectError("fallback down"),
+    ]
+    router, _ = make_failover_router(settings, script)
+    with pytest.raises(RuntimeError) as exc_info:
+        await router.chat_completion([{"role": "user", "content": "hi"}])
+    assert not isinstance(exc_info.value, LLMUnavailableError)
+    assert "all LLM tiers failed" in str(exc_info.value)
+
+    # A tier that answers HTTP 500 also keeps the plain RuntimeError.
+    script = [FakeResponse(500), FakeResponse(500), FakeResponse(500)]
+    router, _ = make_failover_router(settings, script)
+    with pytest.raises(RuntimeError) as exc_info:
+        await router.chat_completion([{"role": "user", "content": "hi"}])
+    assert not isinstance(exc_info.value, LLMUnavailableError)
+    assert "HTTP 500" in str(exc_info.value)
 
 
 async def test_router_extracts_reasoning_fields_and_inline_thinking(settings):
@@ -2390,3 +2448,132 @@ def test_system_status_includes_chat_fallback_when_configured(auth_mock_client, 
     assert llm["chat_fallback"]["status"] == "online"
     assert llm["chat_fallback"]["model"] == "medpsy-4b"
     assert llm["chat_fallback"]["url"] == "http://127.0.0.1:11435/v1"
+
+
+# ---------------------------------------------------------------------------
+# (14) B0: saved-not-analysed when no AI server is reachable
+# ---------------------------------------------------------------------------
+
+
+def test_unreachable_llm_marks_document_not_analyzed(app, settings, passphrase):
+    router, _ = make_failover_router(
+        settings,
+        [
+            httpx.ConnectError("primary down"),
+            httpx.ConnectError("secondary down"),
+            httpx.ConnectError("fallback down"),
+        ],
+    )
+    app.state.llm_router = router
+    app.state.ingestion_worker.llm_router = router
+    with TestClient(app) as client:
+        assert client.post("/api/auth/login", json={"passphrase": passphrase}).status_code == 200
+        member_id = create_member(client)
+        resp = upload(
+            client, member_id, "saved_only.pdf",
+            synthetic_pdf(["Hemoglobin 13.5 g/dL", "FBS 102 mg/dL"]),
+        )
+        assert resp.status_code == 201, resp.text
+        doc_id = resp.json()["document"]["id"]
+
+        settled = wait_terminal(client, member_id, doc_id)
+        assert settled["document"]["status"] == "not_analyzed"
+        assert settled["document"]["error_message"] is None
+        assert settled["job"]["state"] == "failed"
+        assert settled["job"]["stage"] == "failed"
+
+        page = client.get(f"/api/members/{member_id}/documents/{doc_id}/pages/1")
+        assert page.status_code == 200, page.text
+        assert page.headers["content-type"] == "image/png"
+
+        sse = _sse_events(client, member_id, doc_id)
+        assert sse[-1]["event"] == "not_analyzed"
+        assert sse[-1]["type"] == "not_analyzed"
+        assert sse[-1]["state"] == "not_analyzed"
+        assert sse[-1]["progress"] == 100
+
+
+def test_llm_lost_midway_keeps_pages_already_extracted(app, settings, passphrase):
+    class LostAfterFirstChunk(FakeRouter):
+        served = 0
+
+        async def chat_completion(self, *args, **kwargs):
+            if self.served:
+                raise LLMUnavailableError("all LLM tiers failed (last: fallback: ConnectError)")
+            self.served += 1
+            return await super().chat_completion(*args, **kwargs)
+
+    router = LostAfterFirstChunk()
+    app.state.llm_router = router
+    app.state.ingestion_worker.llm_router = router
+    with TestClient(app) as client:
+        assert client.post("/api/auth/login", json={"passphrase": passphrase}).status_code == 200
+        member_id = create_member(client)
+        pdf = pymupdf.open()
+        for number in range(1, 5):
+            pdf.new_page().insert_text((72, 72), f"Page {number} Hemoglobin 13.5 g/dL")
+        resp = upload(client, member_id, "lost_midway.pdf", pdf.tobytes())
+        assert resp.status_code == 201, resp.text
+        doc_id = resp.json()["document"]["id"]
+
+        settled = wait_terminal(client, member_id, doc_id)
+        assert settled["document"]["status"] == "completed"
+        assert "could not be parsed" in settled["document"]["error_message"]
+        assert client.get(f"/api/members/{member_id}/documents/{doc_id}").json()["biomarkers"]
+
+
+def test_llm_http_500_still_marks_document_failed(app, settings, passphrase):
+    router, _ = make_failover_router(
+        settings,
+        [FakeResponse(500), FakeResponse(500), FakeResponse(500)],
+    )
+    app.state.llm_router = router
+    app.state.ingestion_worker.llm_router = router
+    with TestClient(app) as client:
+        assert client.post("/api/auth/login", json={"passphrase": passphrase}).status_code == 200
+        member_id = create_member(client)
+        resp = upload(
+            client, member_id, "server_error.pdf",
+            synthetic_pdf(["Hemoglobin 13.5 g/dL", "FBS 102 mg/dL"]),
+        )
+        assert resp.status_code == 201, resp.text
+        doc_id = resp.json()["document"]["id"]
+
+        settled = wait_terminal(client, member_id, doc_id)
+        assert settled["document"]["status"] == "failed"
+        assert "all LLM tiers failed" in settled["document"]["error_message"]
+        assert "HTTP 500" in settled["document"]["error_message"]
+
+
+def test_reextract_from_not_analyzed_completes(app, settings, passphrase):
+    unavailable, _ = make_failover_router(
+        settings,
+        [
+            httpx.ConnectError("primary down"),
+            httpx.ConnectError("secondary down"),
+            httpx.ConnectError("fallback down"),
+        ],
+    )
+    app.state.llm_router = unavailable
+    app.state.ingestion_worker.llm_router = unavailable
+    with TestClient(app) as client:
+        assert client.post("/api/auth/login", json={"passphrase": passphrase}).status_code == 200
+        member_id = create_member(client)
+        resp = upload(
+            client, member_id, "retry_later.pdf",
+            synthetic_pdf(["Hemoglobin 13.5 g/dL", "FBS 102 mg/dL"]),
+        )
+        doc_id = resp.json()["document"]["id"]
+        assert wait_terminal(client, member_id, doc_id)["document"]["status"] == "not_analyzed"
+
+        working = FakeRouter()
+        app.state.llm_router = working
+        app.state.ingestion_worker.llm_router = working
+        retry = client.post(f"/api/members/{member_id}/documents/{doc_id}/reextract")
+        assert retry.status_code == 200, retry.text
+        assert retry.json()["status"] == "queued"
+
+        wait_completed(client, member_id, doc_id)
+        detail = client.get(f"/api/members/{member_id}/documents/{doc_id}").json()
+        assert detail["document"]["status"] == "completed"
+        assert detail["biomarkers"]

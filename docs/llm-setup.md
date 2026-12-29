@@ -21,12 +21,14 @@ each tier in turn until one answers.
 | 1 `primary` | `KINDESK_PRIMARY_LLM_*` | vision + thinking + tools | GPU host running vLLM or llama.cpp |
 | 2 `secondary` | `KINDESK_SECONDARY_LLM_*` | vision + thinking + tools | Second local server; optional |
 | 2b `chat_fallback` | `KINDESK_CHAT_FALLBACK_LLM_*` | tools + thinking, **no vision**, chat only | Small text model used for Ask KinDesk when vision tiers are down; **empty URL disables it** |
-| 3 `fallback` | `KINDESK_FALLBACK_LLM_*` | tools only, text-only | Local Ollama; image parts are stripped |
+| 3 `fallback` | `KINDESK_FALLBACK_LLM_*` | tools only, text-only | Local Ollama; chat strips image parts |
 
 **Failover triggers:** connect timeout, connection error, read timeout before the first token,
 read/write/pool errors, `RemoteProtocolError`, HTTP 5xx, and — on any non-final tier — HTTP 404
-(the configured model is not deployed there). The router never dead-ends: a vision request
-tries the vision tiers first and then degrades to text-only tiers with image parts removed.
+(the configured model is not deployed there). For chat, a vision request tries the vision
+tiers first and then degrades to text-only tiers with image parts removed. Document
+extraction that needs vision only uses vision-capable tiers, so pictures are never sent to a
+text-only tier.
 
 Chat-only tiers are excluded from document extraction and parsing, so ingestion always stays
 on the vision/extraction tiers.
@@ -131,10 +133,23 @@ With the server running and a session cookie:
 curl -s -b cookies.txt http://127.0.0.1:8770/api/system/status | jq .llm
 ```
 
-Each tier reports `status` (`online` / `offline`), latency, model counts, and the configured
-connect timeout; the block also carries `active_tier`, `last_failover_at`,
+Each tier reports `status` (`online` / `offline`), latency, model counts, `model_available`
+(whether the configured model is listed, with `X` and `X:latest` treated as equal), and the
+configured connect timeout; the block also carries `active_tier`, `last_failover_at`,
 `last_failover_reason`, and per-tier error counts. The Settings modal in the UI shows the same
 data. `GET /api/health` (no auth) is the cheap liveness probe.
+
+## 4a. Reports saved without an AI server
+
+If no AI server was reachable when a report was uploaded, the report is saved with status
+“Saved, not analysed”. Open Reports and use the waiting banner’s **Analyse** / **Analyse all**
+button (or **Analyse now** on the report itself) once a server is running. Nothing starts by
+itself: analysing a report can take ten minutes or more, so it only runs when you ask.
+
+Photos and scanned pages need a vision tier (`primary` or `secondary`); they are no longer
+sent to a text-only fallback with their images stripped. Text reports can use any usable tier.
+If only the text-only fallback is available, the banner analyses text reports and explains
+that pictures still need a vision server.
 
 ## 5. Transport warning: where does document text go?
 

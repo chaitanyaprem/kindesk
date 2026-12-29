@@ -90,13 +90,15 @@ Tiers are built from `KINDESK_*` settings by `tiers_from_settings()`:
 | 1 | `primary` | vision + thinking + tools | GPU host (vLLM / llama.cpp) |
 | 2 | `secondary` | vision + thinking + tools | Optional second local server |
 | 2b | `chat_fallback` | tools + thinking, **no vision** | Optional; excluded from non-chat work; disabled when its URL is empty |
-| 3 | `fallback` | tools only, text-only | Local Ollama; image parts are stripped when degrading |
+| 3 | `fallback` | tools only, text-only | Local Ollama; chat strips image parts when degrading |
 
 **Failover** triggers on `ConnectTimeout`, `ConnectError`, `ReadTimeout`, read/write/pool
 errors, `RemoteProtocolError`, HTTP 5xx, and — on any non-final tier — HTTP 404 (model not
-deployed there). The router never dead-ends: vision requests try vision tiers first and then
-fall back to text-only tiers with image parts removed. Active tier, last failover timestamp
-and reason, and per-tier error counts are exposed by `GET /api/system/status`.
+deployed there). For chat, vision requests try vision tiers first and then fall back to
+text-only tiers with image parts removed; document extraction with `require_vision=True` only
+uses vision-capable tiers and raises `LLMUnavailableError` when none are reachable. Active tier,
+last failover timestamp and reason, and per-tier error counts are exposed by
+`GET /api/system/status`.
 
 **Hard payload invariant.** `build_chat_payload()` raises `ValueError` if `tools` and
 `response_format` are supplied together, because OpenAI-compatible servers reject that
@@ -111,8 +113,8 @@ markers, and also understands OpenAI-style `reasoning_content` / `reasoning` del
 `strip_thinking_blocks()` removes historical reasoning before tool results are sent back.
 
 **Health probes.** `probe_health()` concurrently probes each tier's `/models` with a short
-timeout; the Settings modal and `/api/system/status` show online/offline, latency, and model
-counts.
+timeout; the Settings modal and `/api/system/status` show online/offline, latency, model
+counts, and whether the configured model is available.
 
 ## 4. Ingestion pipeline (`backend/ingestion.py`)
 

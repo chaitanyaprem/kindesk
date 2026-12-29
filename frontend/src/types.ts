@@ -139,6 +139,7 @@ export type DocumentStatus =
   | 'password_required'
   | 'completed'
   | 'failed'
+  | 'not_analyzed'
   | string
 
 export interface DocumentRecord {
@@ -261,6 +262,13 @@ export interface DocumentDetailResponse {
   job: IngestionJob | null
 }
 
+export interface AnalysisOverview {
+  waiting: number
+  ready: number
+  reason: 'needs_vision' | 'model_missing' | 'no_server' | null | string
+  model: string | null
+}
+
 export interface DocumentStatusPoll {
   document: {
     id: string
@@ -359,7 +367,7 @@ export interface DocumentSearchResponse {
 }
 
 export interface SseIngestEvent {
-  type: 'status' | 'password_required' | 'completed' | 'failed' | string
+  type: 'status' | 'password_required' | 'completed' | 'failed' | 'not_analyzed' | string
   state?: string
   stage?: string | null
   progress?: number | null
@@ -832,6 +840,7 @@ export interface LLMTierProbe {
   models_count: number | null
   url: string | null
   model: string | null
+  model_available?: boolean | null
   error: string | null
   connect_timeout?: number | null
 }

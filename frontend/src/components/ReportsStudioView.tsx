@@ -31,6 +31,7 @@ import {
   ZoomIn,
 } from 'lucide-react'
 import type {
+  AnalysisOverview,
   BiomarkerRow,
   Condition,
   DocumentDetailResponse,
@@ -43,6 +44,7 @@ import type {
 } from '../types'
 import {
   ApiError,
+  analyseSavedReports,
   attachDocumentToCondition,
   attachDocumentToScenario,
   bulkAttachDocumentsToScenario,
@@ -51,6 +53,7 @@ import {
   deleteScenario,
   detachDocumentFromCondition,
   detachDocumentFromScenario,
+  getAnalysisOverview,
   getDocument,
   getDocumentStatus,
   getFhirBundle,
@@ -238,6 +241,7 @@ const STAGE_LABEL: Record<string, string> = {
   normalizing: 'Normalizing biomarkers (LOINC · UCUM)',
   done: 'Done',
   failed: 'Extraction failed',
+  not_analyzed: 'Saved, not analysed',
   awaiting_password: 'Waiting for the PDF password',
 }
 
@@ -315,6 +319,9 @@ function DocStatusPill({ status }: { status: string }) {
         <AlertTriangle size={10} /> Failed
       </span>
     )
+  }
+  if (status === 'not_analyzed') {
+    return <span className="kd-badge kd-badge-neutral">Saved</span>
   }
   return <span className="kd-badge kd-badge-neutral">{status}</span>
 }
@@ -1614,6 +1621,82 @@ function SidebarDocRow({
   )
 }
 
+function AnalysisWaitingBanner({
+  overview,
+  loading,
+  queueing,
+  onCheckAgain,
+  onAnalyse,
+}: {
+  overview: AnalysisOverview
+  loading: boolean
+  queueing: boolean
+  onCheckAgain: () => void
+  onAnalyse: () => void
+}) {
+  if (overview.waiting <= 0) return null
+  const { waiting, ready, reason, model } = overview
+  const label =
+    waiting === 1
+      ? 'Analyse'
+      : ready === waiting
+        ? 'Analyse all'
+        : `Analyse ${ready} of ${waiting}`
+  const reasonText =
+    reason === 'needs_vision'
+      ? waiting === 1
+        ? 'It is a photo or scanned page, which needs a server that can read pictures.'
+        : 'They are photos or scanned pages, which need a server that can read pictures.'
+      : reason === 'model_missing'
+        ? `The AI server is running, but the model ${model ?? ''} is not installed on it.`
+        : 'No AI server is reachable. You can still read the reports.'
+  return (
+    <div className="kd-card mb-4 p-4 text-sm" role="status">
+      <p className="font-semibold">
+        {waiting === 1
+          ? '1 report is waiting to be analysed'
+          : `${waiting} reports are waiting to be analysed`}
+      </p>
+      {ready > 0 ? (
+        <p className="mt-1 text-ink2">
+          Your AI server is available. This can take several minutes per report.
+          {ready < waiting && reason === 'needs_vision' && (
+            <>
+              {' '}
+              {waiting - ready === 1
+                ? 'The other one is a photo or scanned page, which needs a server that can read pictures.'
+                : 'The others are photos or scanned pages, which need a server that can read pictures.'}
+            </>
+          )}
+        </p>
+      ) : (
+        <p className="mt-1 text-ink2">{reasonText}</p>
+      )}
+      <div className="mt-3 flex flex-wrap items-center gap-2">
+        {ready > 0 && (
+          <button
+            type="button"
+            className="kd-btn kd-btn-primary px-3 py-1 text-xs"
+            disabled={queueing}
+            onClick={onAnalyse}
+          >
+            {queueing ? <Loader2 size={12} className="animate-spin" /> : null}
+            {label}
+          </button>
+        )}
+        <button
+          type="button"
+          className="kd-btn kd-btn-ghost px-3 py-1 text-xs"
+          disabled={loading}
+          onClick={onCheckAgain}
+        >
+          Check again
+        </button>
+      </div>
+    </div>
+  )
+}
+
 // ---------------------------------------------------------------------------
 // Main view
 // ---------------------------------------------------------------------------
@@ -1648,6 +1731,9 @@ export function ReportsStudioView(props: Props) {
 
   // One-click re-extraction
   const [reextracting, setReextracting] = useState(false)
+  const [analysis, setAnalysis] = useState<AnalysisOverview | null>(null)
+  const [analysisLoading, setAnalysisLoading] = useState(false)
+  const [analysisQueueing, setAnalysisQueueing] = useState(false)
 
   // PDF unlock form
   const [unlockPw, setUnlockPw] = useState('')
@@ -1669,6 +1755,8 @@ export function ReportsStudioView(props: Props) {
   const listReqRef = useRef(0)
   const detailReqRef = useRef(0)
   const fhirReqRef = useRef(0)
+  const analysisReqRef = useRef(0)
+  const hadInProgressRef = useRef(false)
 
   // Visible alert banner for delete / re-extract failures.
   const [actionError, setActionError] = useState<string | null>(null)
@@ -1734,6 +1822,11 @@ export function ReportsStudioView(props: Props) {
     listReqRef.current += 1
     detailReqRef.current += 1
     fhirReqRef.current += 1
+    analysisReqRef.current += 1
+    hadInProgressRef.current = false
+    setAnalysis(null)
+    setAnalysisLoading(false)
+    setAnalysisQueueing(false)
     setDocs([])
     setListLoading(true)
     setDetail(null)
@@ -1818,6 +1911,21 @@ export function ReportsStudioView(props: Props) {
       if (req === listReqRef.current) setListLoading(false)
     }
   }, [memberId, kindFilter, scenarioFilter, conditionFilter])
+
+  const loadAnalysis = useCallback(async () => {
+    const req = ++analysisReqRef.current
+    setAnalysisLoading(true)
+    try {
+      const res = await getAnalysisOverview(memberId)
+      if (req !== analysisReqRef.current) return
+      setAnalysis(res)
+    } catch {
+      if (req !== analysisReqRef.current) return
+      setAnalysis(null)
+    } finally {
+      if (req === analysisReqRef.current) setAnalysisLoading(false)
+    }
+  }, [memberId])
 
   const loadScenarios = useCallback(async () => {
     const req = ++scenReqRef.current
@@ -1931,6 +2039,25 @@ export function ReportsStudioView(props: Props) {
   }, [loadList, docsVersion])
 
   useEffect(() => {
+    void loadAnalysis()
+  }, [loadAnalysis, docsVersion])
+
+  const hasInProgressDoc = docs.some((d) => IN_PROGRESS[d.status])
+  useEffect(() => {
+    if (hasInProgressDoc) {
+      hadInProgressRef.current = true
+      const timer = window.setInterval(() => {
+        void loadList()
+      }, 5000)
+      return () => window.clearInterval(timer)
+    }
+    if (hadInProgressRef.current) {
+      hadInProgressRef.current = false
+      void loadAnalysis()
+    }
+  }, [hasInProgressDoc, loadList, loadAnalysis])
+
+  useEffect(() => {
     if (!selectedDocId) {
       setDetail(null)
       return
@@ -1962,7 +2089,7 @@ export function ReportsStudioView(props: Props) {
       if (settled) return
       settled = true
       controller.abort()
-      await Promise.all([loadDetail(selectedDocId), loadList()])
+      await Promise.all([loadDetail(selectedDocId), loadList(), loadAnalysis()])
       onCountChanged()
     }
 
@@ -1974,7 +2101,7 @@ export function ReportsStudioView(props: Props) {
             const data = ev.data as SseIngestEvent
             if (data.stage) setLiveStage(STAGE_LABEL[data.stage] ?? data.stage)
             if (typeof data.progress === 'number') setLiveProgress(data.progress)
-            if (['completed', 'failed', 'password_required'].includes(ev.event)) void finish()
+            if (['completed', 'failed', 'not_analyzed', 'password_required'].includes(ev.event)) void finish()
           },
           controller.signal,
         )
@@ -2165,18 +2292,38 @@ export function ReportsStudioView(props: Props) {
 
   async function onReextract() {
     if (!doc) return
+    const firstAnalysis = doc.status === 'not_analyzed'
     setReextracting(true)
     setActionError(null)
     try {
       await reextractDocument(memberId, doc.id)
       // Reload detail & list so the live progress banner + SSE/poll kicks in.
-      await Promise.all([loadDetail(doc.id), loadList()])
+      await Promise.all([loadDetail(doc.id), loadList(), loadAnalysis()])
     } catch (err) {
       setActionError(
-        `Re-extraction could not start: ${err instanceof Error ? err.message : 'request failed.'}`,
+        `${firstAnalysis ? 'Analysis' : 'Re-extraction'} could not start: ${err instanceof Error ? err.message : 'request failed.'}`,
       )
     } finally {
       setReextracting(false)
+    }
+  }
+
+  async function onAnalyseSaved() {
+    if (!analysis || analysis.ready === 0 || analysisQueueing) return
+    setAnalysisQueueing(true)
+    setActionError(null)
+    try {
+      await analyseSavedReports(memberId)
+      const tasks: Promise<unknown>[] = [loadAnalysis(), loadList()]
+      if (doc && doc.status === 'not_analyzed') tasks.push(loadDetail(doc.id))
+      await Promise.all(tasks)
+    } catch (err) {
+      setActionError(
+        `Analysis could not start: ${err instanceof Error ? err.message : 'request failed.'}`,
+      )
+      void loadAnalysis()
+    } finally {
+      setAnalysisQueueing(false)
     }
   }
 
@@ -2446,6 +2593,16 @@ export function ReportsStudioView(props: Props) {
           </div>
         )}
 
+        {analysis && (
+          <AnalysisWaitingBanner
+            overview={analysis}
+            loading={analysisLoading}
+            queueing={analysisQueueing}
+            onCheckAgain={() => void loadAnalysis()}
+            onAnalyse={() => void onAnalyseSaved()}
+          />
+        )}
+
         {/* Mobile document picker — the sidebar column is hidden below md */}
         <div className="mb-4 md:hidden" aria-label="Saved items">
           <div className="mb-2 flex items-center justify-between">
@@ -2681,19 +2838,26 @@ export function ReportsStudioView(props: Props) {
                   >
                     <Pencil size={12} /> {editing ? 'Close editor' : 'Edit details'}
                   </button>
-                  {!dicomMode && (doc.status === 'completed' || doc.status === 'failed') && (
+                  {!dicomMode &&
+                    (doc.status === 'completed' ||
+                      doc.status === 'failed' ||
+                      doc.status === 'not_analyzed') && (
                     <button
                       className="kd-btn kd-btn-ghost px-3 py-1 text-xs"
                       disabled={reextracting}
                       onClick={() => void onReextract()}
-                      title="Re-run extraction from the stored pages"
+                      title={
+                        doc.status === 'not_analyzed'
+                          ? 'Read this report with your AI server'
+                          : 'Re-run extraction from the stored pages'
+                      }
                     >
                       {reextracting ? (
                         <Loader2 size={12} className="animate-spin" />
                       ) : (
                         <RotateCcw size={12} />
                       )}
-                      Re-extract
+                      {doc.status === 'not_analyzed' ? 'Analyse now' : 'Re-extract'}
                     </button>
                   )}
                   <button
@@ -2954,10 +3118,23 @@ export function ReportsStudioView(props: Props) {
               </div>
             )}
 
+            {/* Saved but not analysed (no LLM server reachable) */}
+            {doc.status === 'not_analyzed' && (
+              <div className="kd-card p-4 text-sm" role="status">
+                <p className="font-semibold">Saved, not analysed</p>
+                <p className="mt-1 text-ink2">
+                  You can read this report, but no AI server that can read it was reachable, so its
+                  values were not extracted. Start one and choose Analyse now, or add details by
+                  hand.
+                </p>
+              </div>
+            )}
+
             {/* =================================================== LAB / REPORT MODE */}
-            {reportMode && doc.status === 'completed' && (
+            {reportMode && (doc.status === 'completed' || doc.status === 'not_analyzed') && (
               <>
                 {/* Plain-English summary */}
+                {doc.status === 'completed' && (
                 <div
                   className="rounded-2xl border p-5"
                   style={{
@@ -2972,6 +3149,7 @@ export function ReportsStudioView(props: Props) {
                     {doc.summary ?? 'Summary pending — finish processing to see the plain-English walkthrough.'}
                   </p>
                 </div>
+                )}
 
                 {/* Source document pages */}
                 {pageCount > 0 && (
@@ -3089,6 +3267,8 @@ export function ReportsStudioView(props: Props) {
                 )}
 
                 {/* Extracted biomarkers table */}
+                {doc.status === 'completed' && (
+                <>
                 <div className="kd-card p-5">
                   <h2 className="text-[11px] font-semibold uppercase tracking-[0.18em] text-ink3">
                     Extracted biomarkers · click any value to verify or edit
@@ -3219,6 +3399,8 @@ export function ReportsStudioView(props: Props) {
                       ))}
                     </div>
                   </div>
+                )}
+                </>
                 )}
               </>
             )}

@@ -290,6 +290,10 @@ def _split_inline_thinking(content: str | None) -> tuple[str, str]:
 # Router
 # ---------------------------------------------------------------------------
 
+class LLMUnavailableError(RuntimeError):
+    """No configured LLM tier was reachable at the connection level."""
+
+
 _FAILOVER_EXCEPTIONS = (
     httpx.ConnectTimeout,
     httpx.ConnectError,
@@ -299,6 +303,11 @@ _FAILOVER_EXCEPTIONS = (
     httpx.WriteTimeout,
     httpx.PoolTimeout,
     httpx.RemoteProtocolError,
+)
+
+_UNAVAILABLE_EXCEPTIONS = (
+    httpx.ConnectTimeout,
+    httpx.ConnectError,
 )
 
 
@@ -350,9 +359,11 @@ class LLMRouter:
         are excluded from non-chat requests (document extraction / parsing) so
         parsing stays on vision/extraction tiers.
 
-        With ``require_vision`` the vision-capable tiers are tried first; if all
-        of them fail, non-vision tiers remain available as a degraded fallback
-        (the router never dead-ends — callers surface degraded results).
+        With ``require_vision`` and ``for_chat=False`` (document extraction)
+        only vision-capable tiers are returned — text-only tiers never receive
+        a degraded request that silently omits images. Chat requests
+        (``for_chat=True``) keep the degraded ordering: vision tiers first,
+        then text-only tiers.
         """
         pool = (
             list(self.tiers)
@@ -362,6 +373,8 @@ class LLMRouter:
         if not require_vision:
             return pool
         vision = [t for t in pool if t.supports_vision]
+        if not for_chat:
+            return vision
         rest = [t for t in pool if not t.supports_vision]
         return vision + rest
 
@@ -441,6 +454,7 @@ class LLMRouter:
         temperature: float = 0.2,
     ) -> dict:
         last_reason = "no tiers configured"
+        unavailable = True
         candidates = self._candidates(require_vision, for_chat=False)
         for position, tier in enumerate(candidates):
             tier_messages = self._prepare_messages_for_tier(messages, tier)
@@ -456,9 +470,12 @@ class LLMRouter:
             try:
                 resp = await self._post_chat(tier, payload)
             except _FAILOVER_EXCEPTIONS as exc:
+                if not isinstance(exc, _UNAVAILABLE_EXCEPTIONS):
+                    unavailable = False
                 self._record_failover(tier, f"{type(exc).__name__}: {exc}")
                 last_reason = f"{tier.name}: {type(exc).__name__}"
                 continue
+            unavailable = False
             reason = self._failover_reason_for_status(
                 tier, resp, is_final=position == len(candidates) - 1
             )
@@ -487,6 +504,8 @@ class LLMRouter:
                 "tool_calls": msg.get("tool_calls"),
                 "raw": data,
             }
+        if unavailable:
+            raise LLMUnavailableError(f"all LLM tiers failed (last: {last_reason})")
         raise RuntimeError(f"all LLM tiers failed (last: {last_reason})")
 
     # -- streaming -----------------------------------------------------------
@@ -643,11 +662,19 @@ class LLMRouter:
                         "models_count": 0,
                         "url": tier.base_url,
                         "model": tier.model,
+                        "model_available": None,
                         "error": f"HTTP {resp.status_code}",
                     }
                 data = resp.json()
                 models = data.get("data") if isinstance(data, dict) else None
                 count = len(models) if isinstance(models, list) else 0
+                model_available: bool | None = None
+                if isinstance(models, list):
+                    model_available = any(
+                        isinstance(m, dict)
+                        and _same_model_name(tier.model, m.get("id"))
+                        for m in models
+                    )
                 return {
                     "tier": tier.name,
                     "label": tier.label,
@@ -656,6 +683,7 @@ class LLMRouter:
                     "models_count": count,
                     "url": tier.base_url,
                     "model": tier.model,
+                    "model_available": model_available,
                     "error": None,
                 }
             except Exception as exc:  # any transport failure => offline
@@ -668,6 +696,7 @@ class LLMRouter:
                     "models_count": 0,
                     "url": tier.base_url,
                     "model": tier.model,
+                    "model_available": None,
                     "error": f"{type(exc).__name__}: {exc}",
                 }
             finally:
@@ -676,6 +705,15 @@ class LLMRouter:
                     await aclose()
 
         return list(await asyncio.gather(*(_probe(t) for t in self.tiers)))
+
+
+def _same_model_name(configured: str, listed: object) -> bool:
+    """Match model ids, treating X and X:latest as the same model."""
+    if not isinstance(listed, str):
+        return False
+    if configured == listed:
+        return True
+    return configured + ":latest" == listed or listed + ":latest" == configured
 
 
 def _merge_tool_call_deltas(acc: list[dict], delta: dict) -> list[dict]:
