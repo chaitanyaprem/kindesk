@@ -418,6 +418,10 @@ add_test(NAME test_kdk1_compromised_peer_cannot_forge_rotation_or_revocation
 set_tests_properties(test_kdk1_compromised_peer_cannot_forge_rotation_or_revocation
                      PROPERTIES TIMEOUT 120)
 
+add_test(NAME test_edits_after_a_restore_still_sync
+         COMMAND test_phase4_gate test_edits_after_a_restore_still_sync)
+set_tests_properties(test_edits_after_a_restore_still_sync PROPERTIES TIMEOUT 120)
+
 add_test(NAME test_kdk1_adopter_can_immediately_create_backup_and_restore
          COMMAND test_phase4_gate
                  test_kdk1_adopter_can_immediately_create_backup_and_restore)
