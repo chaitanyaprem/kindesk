@@ -347,6 +347,32 @@ def test_finalize_preserves_existing_report_date_on_reextract(auth_client, setti
     assert fetch_document(settings.db_path, doc_id)["report_date"] == "2026-01-01"
 
 
+def test_reextract_brings_back_only_the_unverified_one_of_a_repeated_test(
+    auth_client, settings, conn
+):
+    member_id = create_member(auth_client, "Synthetic Repeat")
+    doc_id = add_document(conn, member_id, kind="lab_pdf", report_date="2026-01-01")
+    result = {
+        "document_date": "2026-01-01",
+        "summary": "Synthetic.",
+        "lab_results": [
+            {"test_name": "Hemoglobin", "value_num": 13.5, "unit": "g/dL"},
+            {"test_name": "Hemoglobin", "value_num": 11.0, "unit": "g/dL"},
+        ],
+    }
+    drive_finalize(settings, doc_id, member_id, result)
+    # The second one is verified, so the first is the one still to review.
+    conn.execute("UPDATE biomarkers SET verified = 1 WHERE value_num = 11.0")
+    conn.execute("DELETE FROM biomarkers WHERE verified = 0")
+    conn.commit()
+    drive_finalize(settings, doc_id, member_id, result)
+    rows = conn.execute(
+        "SELECT value_num, verified FROM biomarkers WHERE document_id = ? ORDER BY verified",
+        (doc_id,),
+    ).fetchall()
+    assert [tuple(row) for row in rows] == [(13.5, 0), (11.0, 1)]
+
+
 # ---------------------------------------------------------------------------
 # (6) init_db() startup backfill
 # ---------------------------------------------------------------------------

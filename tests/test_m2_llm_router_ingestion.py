@@ -1979,8 +1979,6 @@ def test_reextract_keeps_verified_biomarkers(mock_app, passphrase):
         wait_completed(client, member_id, doc_id)
 
         after = client.get(f"/api/members/{member_id}/documents/{doc_id}").json()
-        # Looked up by id: _finalize re-inserts every extracted marker, so the
-        # verified key may also carry a fresh unverified draft.
         by_id = {b["id"]: b for b in after["biomarkers"]}
 
         # The verified row survived untouched: same id, human value, still verified.
@@ -1988,6 +1986,8 @@ def test_reextract_keeps_verified_biomarkers(mock_app, passphrase):
         assert kept["canonical_key"] == "hemoglobin"
         assert kept["value_num"] == 14.2
         assert kept["verified"] == 1
+        # The same result read again is not added next to it.
+        assert [b["canonical_key"] for b in after["biomarkers"]].count("hemoglobin") == 1
 
         # The unverified draft was wiped and re-created fresh by the re-extraction.
         assert draft_row["id"] not in by_id

@@ -15,6 +15,7 @@ from .vault import delete_member_files, harden_db_files
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS members (
     sync_uid            TEXT,
+    lists_done_json     TEXT,
     id                  TEXT PRIMARY KEY,
     name                TEXT NOT NULL,
     former_names_json   TEXT NOT NULL DEFAULT '[]',
@@ -586,6 +587,10 @@ def init_db(db_path: Path) -> None:
             if columns and "sync_uid" not in columns:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN sync_uid TEXT;")
                 conn.commit()
+        member_columns = {row[1] for row in conn.execute("PRAGMA table_info(members)")}
+        if member_columns and "lists_done_json" not in member_columns:
+            conn.execute("ALTER TABLE members ADD COLUMN lists_done_json TEXT;")
+            conn.commit()
         conn.executescript(_SCHEMA)
         # Idempotent, non-destructive migration for databases created before
         # the biomarkers.method (assay method) column existed.
@@ -788,15 +793,25 @@ def _migrate_legacy_clinical_lists(conn: sqlite3.Connection) -> int:
     legacy list, names are de-duplicated case-insensitively, which also keeps
     repeated ``init_db()`` calls from ever inserting a duplicate.
 
+    ``members.lists_done_json`` remembers, on this device only, the names already
+    handled. Without it a member whose last row was deleted would get it back at
+    the next start.
+
     The JSON columns are never rewritten — ``members.medications`` /
     ``allergies`` / ``conditions`` stay backward-compatible in API responses.
     """
     now = _utcnow()
     inserted = 0
     members = conn.execute(
-        "SELECT id, medications_json, allergies_json, conditions_json FROM members"
+        "SELECT id, medications_json, allergies_json, conditions_json, lists_done_json"
+        " FROM members"
     ).fetchall()
     for member in members:
+        try:
+            done = json.loads(member["lists_done_json"] or "{}")
+        except (TypeError, ValueError):
+            done = {}
+        handled = {key: list(names) for key, names in done.items()}
         for column, table, field in _LEGACY_CLINICAL_LISTS:
             raw = member[column]
             if not raw:
@@ -807,11 +822,13 @@ def _migrate_legacy_clinical_lists(conn: sqlite3.Connection) -> int:
                 continue
             if not isinstance(values, list):
                 continue
+            names = {str(value).strip().lower() for value in values if value is not None}
+            seen: set[str] = set(done.get(table, []))
+            handled[table] = sorted(seen | (names - {""}))
             if conn.execute(
                 f"SELECT 1 FROM {table} WHERE member_id = ? LIMIT 1", (member["id"],)
             ).fetchone():
                 continue
-            seen: set[str] = set()
             for value in values:
                 name = str(value).strip() if value is not None else ""
                 if not name or name.lower() in seen:
@@ -823,8 +840,13 @@ def _migrate_legacy_clinical_lists(conn: sqlite3.Connection) -> int:
                     (member["id"], name, now, now),
                 )
                 inserted += 1
-    if inserted:
-        conn.commit()
+        handled = {table: names for table, names in handled.items() if names}
+        if handled != done:
+            conn.execute(
+                "UPDATE members SET lists_done_json = ? WHERE id = ?",
+                (json.dumps(handled), member["id"]),
+            )
+    conn.commit()
     return inserted
 
 
@@ -1186,6 +1208,7 @@ def reconcile_member_document_mismatches(
 
 def _member_to_dict(row: sqlite3.Row) -> dict:
     data = dict(row)
+    data.pop("lists_done_json", None)
     for key, column in _JSON_COLUMNS.items():
         raw = data.pop(column, None)
         try:

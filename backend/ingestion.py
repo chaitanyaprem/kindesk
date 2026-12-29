@@ -392,6 +392,45 @@ convert it to ISO ``YYYY-MM-DD`` (Indian day-first ``DD/MM/YYYY`` prints) and pu
 ``document_date``; otherwise ``document_date`` is null. NEVER invent a date."""
 
 
+def _already_verified(read: list[tuple[dict, dict]], verified_rows: list) -> set[int]:
+    """Indexes in ``read`` that a person has already verified on this report.
+
+    Each verified row stands for one result, so a test that is printed twice with
+    only one of the two verified still brings the other back for review. The row
+    with the same value goes first; a corrected one also matches what the AI read.
+    """
+
+    def test(key: object, raw_name: object) -> str:
+        return str(key or raw_name or "").strip().lower()
+
+    def values(row) -> set:
+        found = {(row["value_num"], row["value_text"])}
+        try:
+            first = json.loads(row["original_ai_value"] or "{}")
+        except ValueError:
+            first = {}
+        if isinstance(first, dict) and first:
+            found.add((first.get("value_num"), first.get("value_text")))
+        return found
+
+    known: set[int] = set()
+    left = list(verified_rows)
+    for same_value in (True, False):
+        for row in list(left):
+            for index, (_item, new) in enumerate(read):
+                name = test(row["canonical_key"], row["raw_name"])
+                if index in known or not name:
+                    continue
+                if test(new["canonical_key"], new["raw_name"]) != name:
+                    continue
+                if same_value and (new["value_num"], new["value_text"]) not in values(row):
+                    continue
+                known.add(index)
+                left.remove(row)
+                break
+    return known
+
+
 def _document_needs_vision(doc, pages) -> bool:
     """True when extraction would send page images to a vision tier."""
     doc_kind = (doc["kind"] or "").strip().lower()
@@ -2212,10 +2251,17 @@ class IngestionWorker:
                 ).fetchone()
             )
             biomarker_count = 0
+            # Values a person verified stay; the same result read again is not added.
+            verified_rows = conn.execute(
+                "SELECT canonical_key, raw_name, value_num, value_text, original_ai_value"
+                " FROM biomarkers WHERE document_id = ? AND verified = 1",
+                (doc_id,),
+            ).fetchall()
             biomarker_ids: list[int] = []
             observed_dates: list[str] = []
             lab_results = extraction.get("lab_results")
             if isinstance(lab_results, list):
+                read: list[tuple[dict, dict]] = []
                 for item in lab_results:
                     if not isinstance(item, dict):
                         continue
@@ -2230,6 +2276,9 @@ class IngestionWorker:
                         comparator=item.get("comparator"),
                         value_text=item.get("value_text"),
                     )
+                    read.append((item, normalized))
+                known = _already_verified(read, verified_rows)
+                for index, (item, normalized) in enumerate(read):
                     method = (
                         str(item.get("method")).strip() or None
                         if item.get("method") is not None
@@ -2241,6 +2290,9 @@ class IngestionWorker:
                     )
                     if observed:
                         observed_dates.append(observed)
+                    if index in known:
+                        biomarker_count += 1
+                        continue
                     page_num = item.get("page_num")
                     cur = conn.execute(
                         "INSERT INTO biomarkers (document_id, member_id, canonical_key,"
