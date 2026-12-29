@@ -1874,8 +1874,15 @@ void test_threaded_start_stop_during_transfer() {
     source.putHeld(key, bytes);
     receiver.expectKey(key, true, keySha(bytes), true, bytes.size());
 
-    harness.startWorkers();
+    // This test's clock stands still, so a request sent before the source listens
+    // would never be repeated. Wait until the source is listening.
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+    harness.workers[0]->start();
+    while (harness.workers[0]->snapshot().lan_peers == 0 &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    harness.startWorkers();
     bool started = false;
     while (std::chrono::steady_clock::now() < deadline) {
         const std::size_t part = receiver.partSize(key);
