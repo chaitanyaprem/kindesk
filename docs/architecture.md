@@ -243,7 +243,7 @@ Supporting components: `LoginGate`, `Header`, `NavBar`, `SettingsModal`, `AiServ
 
 ## 9. Tests
 
-`tests/` holds the offline suite (571 tests at the time of writing) covering vault permissions
+`tests/` holds the offline suite (578 tests at the time of writing) covering vault permissions
 and auth, the router and ingestion pipeline, AI server settings, safety/calculators/chat, SPA
 serving, DICOM, TIFF uploads, document workflow, lab trends, FTS5 search, clinical entities,
 scenarios, timeline, conditions, vaccinations, and Logos sync. Every test builds its own throwaway vault with synthetic data;

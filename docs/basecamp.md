@@ -1,6 +1,6 @@
 # KinDesk in Logos Basecamp: how it works
 
-This page describes the Basecamp edition as built in v0.4.2, for contributors. To install and use
+This page describes the Basecamp edition as built in v0.4.3, for contributors. To install and use
 it, see [`logos/basecamp/README.md`](../logos/basecamp/README.md).
 
 Self-hosted KinDesk needs none of this. The Logos parts start only under `KINDESK_LOGOS_MODE`,

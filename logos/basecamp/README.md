@@ -4,7 +4,9 @@ KinDesk is a local app for keeping a household's medical records on your own com
 
 > **Synthetic data only:** use the built-in fictional demo family (**Aarav & Priya**) and made-up names. Do not add real people or upload real reports, photos, or scans. Use a throwaway passphrase, not one you use anywhere else.
 
-This build (v0.4.2) runs KinDesk inside **Logos Basecamp**: a household passphrase and a 24-word recovery phrase, the app itself in your browser, encrypted backups, and two or more devices that stay in sync.
+This build (v0.4.3) runs KinDesk inside **Logos Basecamp**: a household passphrase and a 24-word recovery phrase, the app itself in your browser, encrypted backups, and two or more devices that stay in sync.
+
+New in v0.4.3: fixes for syncing and deleting items typed into the member form. See the [release notes](RELEASE_NOTES.md).
 
 New in v0.4.2:
 - **Choose your AI server in Settings.** It can run on this computer or on another one on your own network.
@@ -32,7 +34,7 @@ The installer adds four packages: `kindesk_core`, `kindesk_ui`, and two modules 
 1. **Clone the release and build the app.** The engine runs from this checkout, so keep it where it is after installing.
 
    ```bash
-   git clone -b kindesk-basecamp-v0.4.2 https://github.com/chaitanyaprem/kindesk.git
+   git clone -b kindesk-basecamp-v0.4.3 https://github.com/chaitanyaprem/kindesk.git
    cd kindesk
    python3 -m venv .venv
    .venv/bin/pip install -e .
@@ -46,10 +48,10 @@ The installer adds four packages: `kindesk_core`, `kindesk_ui`, and two modules 
 3. **Install the packages:**
 
    ```bash
-   KINDESK_RELEASE=kindesk-basecamp-v0.4.2 logos/basecamp/install.sh
+   KINDESK_RELEASE=kindesk-basecamp-v0.4.3 logos/basecamp/install.sh
    ```
 
-   The script downloads the packages for your platform from the [GitHub release](https://github.com/chaitanyaprem/kindesk/releases/tag/kindesk-basecamp-v0.4.2), checks them against `SHA256SUMS`, and unpacks them into Basecamp. Nix and `lgpm` are not needed. It also writes a private local-only `host-paths.txt` outside the hashed module directory — under the user config dir (`~/Library/Application Support/KinDesk/host-paths.txt` on macOS, `${XDG_CONFIG_HOME:-~/.config}/kindesk/host-paths.txt` on Linux) — pointing at this checkout and its `.venv`. Installed `.lgx` files and their `manifest.json` stay byte-for-byte unmodified.
+   The script downloads the packages for your platform from the [GitHub release](https://github.com/chaitanyaprem/kindesk/releases/tag/kindesk-basecamp-v0.4.3), checks them against `SHA256SUMS`, and unpacks them into Basecamp. Nix and `lgpm` are not needed. It also writes a private local-only `host-paths.txt` outside the hashed module directory — under the user config dir (`~/Library/Application Support/KinDesk/host-paths.txt` on macOS, `${XDG_CONFIG_HOME:-~/.config}/kindesk/host-paths.txt` on Linux) — pointing at this checkout and its `.venv`. Installed `.lgx` files and their `manifest.json` stay byte-for-byte unmodified.
 
    If you already have a newer `loam_core` or `lan_mesh`, for example from another app, the installer keeps it. An older one is replaced.
 
