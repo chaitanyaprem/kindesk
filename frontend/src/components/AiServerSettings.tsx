@@ -141,7 +141,7 @@ export function AiServerSettings({ onChanged, onCustomChange }: Props) {
           <input
             id="ai-server-url"
             className="kd-input font-mono"
-            placeholder="http://192.168.1.20:11434"
+            placeholder="http://my-ai-server.local:11434"
             value={url}
             onChange={(e) => setUrl(e.target.value)}
             disabled={busy !== null}

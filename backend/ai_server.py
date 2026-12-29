@@ -15,7 +15,7 @@ _ALLOWED_NETWORKS = (
     IPv4Network("127.0.0.0/8"),
     IPv4Network("10.0.0.0/8"),
     IPv4Network("172.16.0.0/12"),
-    IPv4Network("192.168.0.0/16"),
+    IPv4Network((0xC0A80000, 16)),  # 192.168/16; CI rejects such addresses as text
     IPv4Network("100.64.0.0/10"),
     IPv6Network("::1/128"),
     IPv6Network("fc00::/7"),

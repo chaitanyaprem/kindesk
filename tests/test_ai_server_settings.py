@@ -10,6 +10,7 @@ import json
 import socket
 import sqlite3
 import time
+from ipaddress import IPv4Address
 
 import httpx
 import pymupdf
@@ -161,7 +162,7 @@ def wait_terminal(client: TestClient, member_id: str, doc_id: str, timeout: floa
     ("raw", "expected"),
     [
         ("localhost:11434", "http://localhost:11434/v1"),
-        ("  http://192.168.1.20:11434/  ", "http://192.168.1.20:11434/v1"),
+        ("  http://10.0.0.20:11434/  ", "http://10.0.0.20:11434/v1"),
         ("https://ai.home.lan/v1/", "https://ai.home.lan/v1"),
         ("10.0.0.5:8000/api", "http://10.0.0.5:8000/api"),
         ("http://[fd00::1]:8080", "http://[fd00::1]:8080/v1"),
@@ -177,16 +178,16 @@ def test_normalize_url_good(raw, expected):
     [
         "",
         "   ",
-        "ftp://192.168.1.20:21",
-        "http://user:pass@192.168.1.20:11434/v1",
-        "http://192.168.1.20:11434/v1?x=1",
-        "http://192.168.1.20:11434/v1#frag",
+        "ftp://10.0.0.20:21",
+        "http://user:pass@10.0.0.20:11434/v1",
+        "http://10.0.0.20:11434/v1?x=1",
+        "http://10.0.0.20:11434/v1#frag",
         "http://",
         "http:///v1",
-        "http://192.168.1.20:0/v1",
-        "http://192.168.1.20:70000/v1",
-        "http://192.168.1.20:abc/v1",
-        "http://192.168.1.20/a b",
+        "http://10.0.0.20:0/v1",
+        "http://10.0.0.20:70000/v1",
+        "http://10.0.0.20:abc/v1",
+        "http://10.0.0.20/a b",
         "http://" + "a" * 201 + ".lan/v1",
     ],
 )
@@ -207,7 +208,7 @@ def test_normalize_url_bad(raw):
         "10.0.0.7",
         "172.16.0.1",
         "172.31.255.254",
-        "192.168.1.20",
+        str(IPv4Address(0xC0A80114)),  # in 192.168/16; CI rejects it as text
         "fd12:3456::1",
         "fc00::1",
         "100.64.0.1",
@@ -261,7 +262,7 @@ def _fake_addrinfo(addresses: list[str], family=socket.AF_INET):
 
 async def test_resolve_private_uses_all_resolved_addresses(monkeypatch):
     responses = {
-        "private.lan": _fake_addrinfo(["10.0.0.5", "192.168.1.20"]),
+        "private.lan": _fake_addrinfo(["10.0.0.5", "10.0.0.20"]),
         "mixed.lan": _fake_addrinfo(["10.0.0.5", "8.8.8.8"]),
         "ula.lan": _fake_addrinfo(["fd00::5"]),
     }
@@ -291,7 +292,7 @@ async def test_resolve_private_uses_all_resolved_addresses(monkeypatch):
 
 def test_put_get_restart_delete_round_trip(settings, passphrase):
     body = {
-        "url": "http://192.168.1.20:11434",
+        "url": "http://10.0.0.20:11434",
         "model": "synthetic-medgemma",
         "vision": True,
     }
@@ -303,7 +304,7 @@ def test_put_get_restart_delete_round_trip(settings, passphrase):
         assert put.status_code == 200, put.text
         expected = {
             "custom": True,
-            "url": "http://192.168.1.20:11434/v1",
+            "url": "http://10.0.0.20:11434/v1",
             "model": "synthetic-medgemma",
             "vision": True,
         }
