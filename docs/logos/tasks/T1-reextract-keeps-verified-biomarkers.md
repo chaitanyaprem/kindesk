@@ -1,6 +1,6 @@
 # T1 — Re-extraction must keep verified biomarkers
 
-**Repo:** `/home/prem/gnosis/kindesk-logos` (worktree, branch `logos/integration`). Read `AGENTS.md` first.
+**Repo:** `~/gnosis/kindesk-logos` (worktree, branch `logos/integration`). Read `AGENTS.md` first.
 - Never read or open `data/` or `.env`.
 - Synthetic data only, in pytest `tmp_path` fixtures.
 - Don't commit or push.
@@ -39,4 +39,4 @@ untouched". The loop that follows deletes from medications/allergies/conditions/
 
 The diff summary (files and line ranges), the new test name, pass/fail counts, and the duplicate-risk finding.
 
-**Note:** the same bug exists on `main` in `/home/prem/gnosis/kindesk`. Port it there only when the owner asks.
+**Note:** the same bug exists on `main` in `~/gnosis/kindesk`. Port it there only when the owner asks.

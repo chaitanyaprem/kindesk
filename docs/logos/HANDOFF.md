@@ -1,7 +1,7 @@
 # KinDesk → Logos: handoff (2026-12-10)
 
-**Where:** `/home/prem/gnosis/kindesk-logos` is a git worktree of `kindesk` on branch
-`logos/integration`, created from `main` @ `b8a7555`. The working project `/home/prem/gnosis/kindesk`
+**Where:** `~/gnosis/kindesk-logos` is a git worktree of `kindesk` on branch
+`logos/integration`, created from `main` @ `b8a7555`. The working project `~/gnosis/kindesk`
 (`main`) is untouched. Do all Logos work here.
 
 **Safety:** this worktree has **no `data/` and no `.env`** (both gitignored), so there is no real PHI.

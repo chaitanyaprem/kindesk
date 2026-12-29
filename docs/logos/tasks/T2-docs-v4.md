@@ -1,6 +1,6 @@
 # T2 — Architecture docs v4 (fold in the accepted peer review)
 
-**Repo:** `/home/prem/gnosis/kindesk-logos`. Read `AGENTS.md` first.
+**Repo:** `~/gnosis/kindesk-logos`. Read `AGENTS.md` first.
 - Never read or open `data/` or `.env`.
 - Edit ONLY `docs/logos/logos-architecture-proposal.md`, `docs/logos/logos-component-mapping.md` and
   `docs/logos/logos-reference-apps.md`.

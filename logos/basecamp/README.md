@@ -69,8 +69,8 @@ The installer adds four packages: `kindesk_core`, `kindesk_ui`, and two modules 
    - **Linux with a firewall:** open UDP port 7393 and TCP port 7394 to your own network. With `ufw`, replacing the address range with yours:
 
      ```bash
-     sudo ufw allow from 192.168.1.0/24 to any port 7393 proto udp
-     sudo ufw allow from 192.168.1.0/24 to any port 7394 proto tcp
+     sudo ufw allow from 10.0.0.0/24 to any port 7393 proto udp
+     sudo ufw allow from 10.0.0.0/24 to any port 7394 proto tcp
      ```
 
 ---
