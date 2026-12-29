@@ -499,7 +499,9 @@ void test_replay_and_duplicates() {
         auto confirm_frame = takeFront(confirm_out);
         host1->handleInbound(confirm_frame, 0, dup, error);
         host1->handleInbound(confirm_frame, 0, dup, error);
-        CHECK(host1->state() == PairingState::JoinerConfirmed);
+        // The joiner answering first must not take the question away here.
+        CHECK(host1->state() == PairingState::SasShown);
+        CHECK(!host1->wantsInvite());
         host1->confirmUser(true, 0, dup, error);
         CHECK(host1->wantsInvite());
         host1->handleInbound(confirm_frame, 0, dup, error);

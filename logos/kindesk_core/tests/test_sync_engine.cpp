@@ -17,6 +17,7 @@
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <set>
 #include <string>
 #include <thread>
 #include <utility>
@@ -1182,15 +1183,15 @@ void test_wire_rbsr_catchup_respects_150kb_and_zero_plaintext() {
     CHECK(device_b.store.size() == 80);
 
     std::size_t kdr1_frames = 0;
-    std::size_t kds1_frames = 0;
+    std::size_t kdw1_frames = 0;
     for (const CapturedWireMessage& captured : bus.capturedMessages()) {
         CHECK(captured.wire_bytes.size() <= SyncEngine::kMaxDeliveryMessageBytes);
         CHECK(captured.topic_hex == topic);
         if (hasMagic(captured.wire_bytes, "KDR1")) {
             ++kdr1_frames;
         }
-        if (hasMagic(captured.wire_bytes, "KDS1")) {
-            ++kds1_frames;
+        if (hasMagic(captured.wire_bytes, "KDW1")) {
+            ++kdw1_frames;
         }
         for (const std::string& canary : canaries) {
             CHECK(!containsBytes(captured.wire_bytes, canary));
@@ -1198,12 +1199,91 @@ void test_wire_rbsr_catchup_respects_150kb_and_zero_plaintext() {
         }
     }
     CHECK(kdr1_frames > 0);
-    CHECK(kds1_frames > 0);
+    CHECK(kdw1_frames > 0);
     for (const std::string& canary : canaries) {
         CHECK(!directoryContains(scratch.path() + "/storage", canary));
         CHECK(!directoryContains(scratch.path() + "/store-a", canary));
         CHECK(!directoryContains(scratch.path() + "/store-b", canary));
     }
+}
+
+// A device that was on the network before it was paired has already seen every
+// stored frame, and the bearers drop bytes they have seen. Each catch-up answer
+// must therefore be new bytes, except for a peer that predates `KDW1`.
+void test_catchup_answers_are_never_byte_identical() {
+    const std::string topic = syntheticTopicIdHex();
+    TempDir scratch("/tmp/kd-resend-XXXXXX");
+    REQUIRE(!scratch.path().empty());
+    std::string error;
+    SyntheticDevice device_a;
+    SyntheticDevice device_b;
+    REQUIRE(DeviceIdentity::generate(device_a.identity, &error));
+    REQUIRE(DeviceIdentity::generate(device_b.identity, &error));
+    REQUIRE(device_a.trusted_peers.add(device_b.identity.publicPeer(), &error));
+    REQUIRE(device_b.trusted_peers.add(device_a.identity.publicPeer(), &error));
+    EpochKey epoch_key;
+    REQUIRE(makeEpochKey(1, epoch_key));
+    REQUIRE(device_a.keyring.addEpochKey(cloneEpochKey(epoch_key)));
+    REQUIRE(device_b.keyring.addEpochKey(cloneEpochKey(epoch_key)));
+    REQUIRE(device_a.store.open(scratch.path() + "/store-a", &error));
+    REQUIRE(device_b.store.open(scratch.path() + "/store-b", &error));
+    LocalDirStorageAdapter storage(scratch.path() + "/storage");
+    InMemoryMessagingBus bus;
+    std::unique_ptr<MessagingTransport> transport_a = bus.attachPeer("device-a");
+    std::unique_ptr<MessagingTransport> transport_b = bus.attachPeer("device-b");
+    SyncEngine engine_a(nullptr, device_a.identity, device_a.trusted_peers, device_a.keyring, 1,
+                        topic, device_a.store, storage, *transport_a);
+
+    // Twenty events: more than one leaf, sent once while B is not paired yet.
+    std::set<std::string> seen;
+    const auto text = [](const std::vector<std::uint8_t>& wire) {
+        return std::string(wire.begin(), wire.end());
+    };
+    for (std::size_t i = 0; i < 20; ++i) {
+        const std::string id = "a-evt-" + paddedIndex(i);
+        const std::string hlc = "0001765000000000-" + paddedIndex(i) + "-a";
+        SignedSealedEvent signed_ev;
+        std::vector<std::uint8_t> wire;
+        bool offloaded = false;
+        REQUIRE(engine_a.sealAndSignEventJson(id, hlc, buildEventJson(id, hlc, 512u, {}), signed_ev,
+                                              wire, &offloaded, error));
+        REQUIRE(device_a.store.put(signed_ev, &error));
+        REQUIRE(transport_a->publish(topic, wire, error));
+        seen.insert(text(wire));
+    }
+
+    SyncEngine engine_b(nullptr, device_b.identity, device_b.trusted_peers, device_b.keyring, 1,
+                        topic, device_b.store, storage, *transport_b);
+    CHECK(device_b.store.size() == 0);
+    const std::size_t before = bus.capturedMessages().size();
+    REQUIRE(engine_b.initiateCatchup(error));
+    CHECK(device_b.store.size() == 20);
+    for (std::size_t i = before; i < bus.capturedMessages().size(); ++i) {
+        CHECK(seen.insert(text(bus.capturedMessages()[i].wire_bytes)).second);
+    }
+
+    // The same question from both generations of peer.
+    const auto answer = [&](std::uint32_t seq) {
+        kindesk::RbsrMessage ask;
+        ask.type = kindesk::RbsrMessageType::NeedIds;
+        ask.event_ids = {"a-evt-" + paddedIndex(0)};
+        ask.timestamp_ms = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now().time_since_epoch())
+                .count());
+        ask.seq = seq;
+        std::vector<std::uint8_t> wire;
+        SyncStats stats;
+        CHECK(kindesk::encodeRbsrMessage(device_b.identity, topic, ask, wire, &error));
+        CHECK(engine_a.handleIncomingRbsrFrame(wire, &stats, error));
+        return bus.capturedMessages().back().wire_bytes;
+    };
+    const std::vector<std::uint8_t> old_peer = answer(7);
+    CHECK(hasMagic(old_peer, "KDS1"));
+    CHECK(seen.count(text(old_peer)) == 1);
+    const std::vector<std::uint8_t> new_peer = answer(8 | kindesk::kRbsrFreshResendFlag);
+    CHECK(hasMagic(new_peer, "KDW1"));
+    CHECK(seen.count(text(new_peer)) == 0);
 }
 
 // --------------------------------- 5. post-rotation joiner (B1 + KDP2) -----
@@ -2672,6 +2752,8 @@ const TestCase kTests[] = {
      &test_no_plaintext_egress_across_wire_storage_and_index},
     {"test_three_real_engines_offline_edit_reconnect_and_converge_e2e",
      &test_three_real_engines_offline_edit_reconnect_and_converge_e2e},
+    {"test_catchup_answers_are_never_byte_identical",
+     &test_catchup_answers_are_never_byte_identical},
     {"test_wire_rbsr_catchup_respects_150kb_and_zero_plaintext",
      &test_wire_rbsr_catchup_respects_150kb_and_zero_plaintext},
     {"test_post_rotation_joiner_catches_up_on_historical_and_new_epochs",

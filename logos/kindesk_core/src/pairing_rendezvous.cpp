@@ -672,9 +672,9 @@ bool PairingHostSession::handleInbound(std::span<const std::uint8_t> wire, std::
             if (host_confirmed_) {
                 wants_invite_ = true;
                 state_ = PairingState::JoinerConfirmed;
-            } else {
-                state_ = PairingState::JoinerConfirmed;
             }
+            // Otherwise stay on SasShown: this user has not answered yet, and
+            // the screen only offers "Yes, they match" in that state.
             return true;
         }
         case PairingFrameType::Done: {
