@@ -1,0 +1,34 @@
+# C++ tests for the Logos core. Several start the real Python engine, so backend
+# changes run them too.
+name: KinDesk core
+
+on:
+  push:
+    branches: [main]
+    paths: ["logos/kindesk_core/**", "backend/**", "pyproject.toml", ".github/workflows/kindesk-core.yml"]
+  pull_request:
+    paths: ["logos/kindesk_core/**", "backend/**", "pyproject.toml", ".github/workflows/kindesk-core.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: core tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install the engine
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install -e .
+      - name: Build
+        run: |
+          cmake -S logos/kindesk_core -B "$RUNNER_TEMP/core" -DCMAKE_BUILD_TYPE=Release
+          cmake --build "$RUNNER_TEMP/core" -j"$(nproc)"
+      - name: Test
+        run: ctest --test-dir "$RUNNER_TEMP/core" -j"$(nproc)" --output-on-failure

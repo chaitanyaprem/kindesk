@@ -5,6 +5,8 @@
  */
 
 import type {
+  AiServerConfig,
+  AiServerTestResult,
   Allergy,
   AnalysisOverview,
   AllergyCreateBody,
@@ -26,6 +28,7 @@ import type {
   DicomStudyPayload,
   DoctorBrief,
   DocumentDetailResponse,
+  DocumentFiles,
   DocumentPatchBody,
   DocumentRecord,
   DocumentSearchResponse,
@@ -136,6 +139,9 @@ function jsonInit(method: string, body: unknown): RequestInit {
 // ---------------------------------------------------------------------------
 // Auth
 // ---------------------------------------------------------------------------
+
+/** Someone is using the page, so a Basecamp vault should not lock itself. */
+export const reportActivity = () => request<void>('/api/system/activity', { method: 'POST' })
 
 export const getAuthStatus = () => request<AuthStatus>('/api/auth/status')
 
@@ -426,6 +432,12 @@ export const reextractDocument = (memberId: string, docId: string) =>
     { method: 'POST' },
   )
 
+export const downloadDocumentFiles = (memberId: string, docId: string) =>
+  request<DocumentFiles>(
+    `/api/members/${encodeURIComponent(memberId)}/documents/${encodeURIComponent(docId)}/files/download`,
+    { method: 'POST' },
+  )
+
 export const getAnalysisOverview = (memberId: string) =>
   request<AnalysisOverview>(`${memberPath(memberId)}/analysis`)
 
@@ -583,6 +595,17 @@ export const documentEventsUrl = (memberId: string, docId: string) =>
 // ---------------------------------------------------------------------------
 
 export const getSystemStatus = () => request<SystemStatus>('/api/system/status')
+
+export const getAiServer = () => request<AiServerConfig>('/api/system/ai-server')
+
+export const testAiServer = (url: string) =>
+  request<AiServerTestResult>('/api/system/ai-server/test', jsonInit('POST', { url }))
+
+export const saveAiServer = (body: { url: string; model: string; vision: boolean }) =>
+  request<AiServerConfig>('/api/system/ai-server', jsonInit('PUT', body))
+
+export const clearAiServer = () =>
+  request<AiServerConfig>('/api/system/ai-server', { method: 'DELETE' })
 
 export const resetDemoFamily = () =>
   request<DemoResetResult>('/api/system/demo/reset', { method: 'POST' })

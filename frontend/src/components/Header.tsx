@@ -23,10 +23,29 @@ interface Props {
 }
 
 const TIER_SHORT: Record<string, string> = {
-  primary: 'Primary · MedGemma 2',
+  primary: 'Primary AI server',
   secondary: 'Secondary · Local llama.cpp',
   chat_fallback: 'Chat Fallback · MedPsy-4B',
   fallback: 'Fallback · Local Ollama',
+}
+
+function memberChipLabel(member: Member, allMembers: Member[]): string {
+  const parts = member.name.trim().split(/\s+/).filter(Boolean)
+  const first = parts[0] ?? member.name.trim()
+  if (parts.length < 2) return first
+  const collidingMembers = allMembers.filter((other) => {
+    const otherParts = other.name.trim().split(/\s+/).filter(Boolean)
+    const otherFirst = otherParts[0] ?? other.name.trim()
+    return otherFirst.toLowerCase() === first.toLowerCase()
+  })
+  if (collidingMembers.length <= 1) return first
+  const shortLabel = `${first} ${Array.from(parts[1])[0]}.`
+  const matchingShortLabels = collidingMembers.filter((other) => {
+    const otherParts = other.name.trim().split(/\s+/).filter(Boolean)
+    if (otherParts.length < 2) return false
+    return `${otherParts[0]} ${Array.from(otherParts[1])[0]}.`.toLowerCase() === shortLabel.toLowerCase()
+  })
+  return matchingShortLabels.length === 1 ? shortLabel : member.name.trim()
 }
 
 export function Header({
@@ -76,14 +95,16 @@ export function Header({
         {/* Family member pill switcher */}
         <nav
           aria-label="Family members"
-          className="order-3 -mx-1 flex w-full items-center gap-1 overflow-x-auto px-1 pb-1 sm:order-none sm:mx-0 sm:w-auto sm:flex-1 sm:justify-center sm:pb-0"
+          className="order-3 -mx-1 flex w-full items-center gap-1 overflow-x-auto px-1 pb-1 sm:order-none sm:mx-0 sm:w-auto sm:flex-1 sm:justify-center-safe sm:pb-0"
         >
           {members.map((m) => {
             const active = m.id === activeMemberId
+            const label = memberChipLabel(m, members)
             return (
               <button
                 key={m.id}
                 onClick={() => onSelectMember(m.id)}
+                title={m.name}
                 className={`flex shrink-0 items-center gap-2 rounded-full border py-1 pl-1 pr-3 text-sm transition ${
                   active
                     ? 'border-sage/50 bg-raised text-ink shadow-sm'
@@ -97,8 +118,10 @@ export function Header({
                 >
                   {monogram(m.name)}
                 </span>
-                <span className="max-w-28 truncate font-medium">
-                  {m.name.trim().split(/\s+/)[0]}
+                <span
+                  className={`${label.includes(' ') ? 'max-w-36' : 'max-w-28'} truncate font-medium`}
+                >
+                  {label}
                 </span>
               </button>
             )
@@ -171,7 +194,7 @@ export function Header({
                   <div>
                     <dt className="text-ink3">Active LLM tier</dt>
                     <dd className="text-ink2">
-                      {activeTier ? (TIER_SHORT[activeTier] ?? activeTier) : 'Probing router…'}
+                      {activeTier === 'primary' && status?.llm.primary.label === 'Your AI server' ? 'Your AI server' : activeTier ? (TIER_SHORT[activeTier] ?? activeTier) : 'Probing router…'}
                     </dd>
                   </div>
                 </dl>

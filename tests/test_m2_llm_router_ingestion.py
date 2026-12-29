@@ -1945,6 +1945,60 @@ def test_reextract_endpoint_clears_and_repopulates(mock_app, passphrase):
         assert len(rows) == len(set(rows))  # zero duplicates
 
 
+def test_reextract_keeps_verified_biomarkers(mock_app, passphrase):
+    """Re-extraction replaces AI drafts only: a biomarker the household
+    verified (verified = 1) survives untouched, while the document's
+    unverified drafts are wiped and re-inserted fresh."""
+    with TestClient(mock_app) as client:
+        resp = client.post("/api/auth/login", json={"passphrase": passphrase})
+        assert resp.status_code == 200
+        member_id = create_member(client)
+        resp = upload(
+            client, member_id, "lab.pdf",
+            synthetic_pdf(["Hemoglobin 13.5 g/dL", "FBS 102 mg/dL"]),
+        )
+        doc_id = resp.json()["document"]["id"]
+        wait_completed(client, member_id, doc_id)
+
+        detail = client.get(f"/api/members/{member_id}/documents/{doc_id}").json()
+        by_key = {b["canonical_key"]: b for b in detail["biomarkers"]}
+        verified_row = by_key["hemoglobin"]
+        draft_row = by_key["glucose_fasting"]
+        assert draft_row["verified"] == 0
+
+        # The household verifies (and corrects) one marker; the other stays a draft.
+        patched = client.patch(
+            f"/api/members/{member_id}/biomarkers/{verified_row['id']}",
+            json={"value_num": 14.2, "unit": "g/dL"},
+        )
+        assert patched.status_code == 200, patched.text
+        assert patched.json()["verified"] == 1
+
+        resp = client.post(f"/api/members/{member_id}/documents/{doc_id}/reextract")
+        assert resp.status_code == 200, resp.text
+        wait_completed(client, member_id, doc_id)
+
+        after = client.get(f"/api/members/{member_id}/documents/{doc_id}").json()
+        by_id = {b["id"]: b for b in after["biomarkers"]}
+
+        # The verified row survived untouched: same id, human value, still verified.
+        kept = by_id[verified_row["id"]]
+        assert kept["canonical_key"] == "hemoglobin"
+        assert kept["value_num"] == 14.2
+        assert kept["verified"] == 1
+        # The same result read again is not added next to it.
+        assert [b["canonical_key"] for b in after["biomarkers"]].count("hemoglobin") == 1
+
+        # The unverified draft was wiped and re-created fresh by the re-extraction.
+        assert draft_row["id"] not in by_id
+        fresh = [
+            b for b in after["biomarkers"] if b["canonical_key"] == "glucose_fasting"
+        ]
+        assert len(fresh) == 1
+        assert fresh[0]["verified"] == 0
+        assert fresh[0]["value_num"] == draft_row["value_num"]
+
+
 def test_rejects_pdf_over_sixty_pages(auth_mock_client):
     member_id = create_member(auth_mock_client)
     big = synthetic_multipage_pdf(
@@ -2577,3 +2631,76 @@ def test_reextract_from_not_analyzed_completes(app, settings, passphrase):
         detail = client.get(f"/api/members/{member_id}/documents/{doc_id}").json()
         assert detail["document"]["status"] == "completed"
         assert detail["biomarkers"]
+
+
+def test_not_analyzed_status_syncs_to_second_vault(app, settings, passphrase, tmp_path):
+    from backend.db import get_connection, init_db
+    from backend.sync_fold import apply_sync_events, enable_sync_capture, list_sync_events
+    from backend.vault import init_vault
+
+    router, _ = make_failover_router(
+        settings,
+        [
+            httpx.ConnectError("primary down"),
+            httpx.ConnectError("secondary down"),
+            httpx.ConnectError("fallback down"),
+        ],
+    )
+    app.state.llm_router = router
+    app.state.ingestion_worker.llm_router = router
+    with TestClient(app) as client:
+        conn = get_connection(settings.db_path)
+        enable_sync_capture(conn)
+        conn.close()
+        assert client.post("/api/auth/login", json={"passphrase": passphrase}).status_code == 200
+        member_id = create_member(client)
+        resp = upload(
+            client, member_id, "sync_status.pdf",
+            synthetic_pdf(["Hemoglobin 13.5 g/dL", "FBS 102 mg/dL"]),
+        )
+        doc_id = resp.json()["document"]["id"]
+        assert wait_terminal(client, member_id, doc_id)["document"]["status"] == "not_analyzed"
+
+    conn_a = get_connection(settings.db_path)
+    try:
+        doc_uid = conn_a.execute(
+            "SELECT sync_uid FROM documents WHERE id = ?", (doc_id,)
+        ).fetchone()["sync_uid"]
+        events: list[dict] = []
+        after = 0
+        while True:
+            page = list_sync_events(conn_a, after_seq=after, limit=1000)
+            events.extend(page["events"])
+            after = page["last_seq"]
+            if not page["has_more"]:
+                break
+    finally:
+        conn_a.close()
+
+    patches = [
+        json.loads(event["payload"])
+        for event in events
+        if event["kind"] == "entity.patch"
+        and json.loads(event["payload"]).get("table") == "documents"
+        and json.loads(event["payload"]).get("fields", {}).get("status") == "not_analyzed"
+    ]
+    assert patches, "no entity.patch carrying not_analyzed was emitted"
+    assert patches[-1]["fields"]["error_message"] is None
+
+    second_dir = tmp_path / "second-vault"
+    init_vault(second_dir)
+    init_db(second_dir / "kindesk.db")
+    conn_b = get_connection(second_dir / "kindesk.db")
+    try:
+        result = apply_sync_events(conn_b, events, data_dir=second_dir)
+        assert result["rejected"] == 0, result
+        row = conn_b.execute(
+            "SELECT status, error_message FROM documents WHERE sync_uid = ?",
+            (doc_uid,),
+        ).fetchone()
+        assert row is not None
+        assert row["status"] == "not_analyzed"
+        assert row["error_message"] is None
+    finally:
+        conn_b.close()
+

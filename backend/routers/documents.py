@@ -33,6 +33,11 @@ from ..db import (
 )
 from ..dicom import safe_zip_component
 from ..fhir import build_fhir_r4_bundle
+from ..file_sync import (
+    dicom_instance_path,
+    document_file_state,
+    page_image_path,
+)
 from ..ingestion import (
     MAX_UPLOAD_BYTES,
     DuplicateDocumentError,
@@ -41,6 +46,15 @@ from ..ingestion import (
     _MIME_EXT,
 )
 from ..normalizer import compute_visual_bar, get_entry, normalize_biomarker, parse_indian_date
+from ..sync_fold import (
+    collect_descendant_sync_uids,
+    emit_local_hard_delete,
+    emit_local_link_upsert,
+    emit_local_patch,
+    is_demo_entity,
+    is_safe_local_id,
+    is_valid_file_uuid,
+)
 
 router = APIRouter(tags=["documents"], dependencies=[Depends(require_auth)])
 
@@ -86,6 +100,22 @@ def _job_for(conn, doc_id: str) -> dict | None:
         (doc_id,),
     ).fetchone()
     return dict(row) if row else None
+
+
+def _page_has_image(
+    data_dir,
+    member_id: str,
+    document_id: str,
+    page_num: int,
+    relpath: object,
+) -> bool:
+    """True only when the locally built page path (or legacy safe path) exists."""
+    return (
+        page_image_path(
+            Path(data_dir), member_id, document_id, page_num, relpath
+        )
+        is not None
+    )
 
 
 # --- P5 clinical episodes / scenarios --------------------------------------
@@ -406,11 +436,23 @@ async def upload_document(
         try:
             if wanted_scenarios:
                 _attach_to_owned_scenarios(conn, member_id, new_doc_id, wanted_scenarios)
+                for scenario_id in wanted_scenarios:
+                    owned = conn.execute(
+                        "SELECT 1 FROM scenarios WHERE id = ? AND member_id = ?",
+                        (scenario_id, member_id),
+                    ).fetchone()
+                    if owned is not None:
+                        emit_local_link_upsert(
+                            conn, "scenario_documents", scenario_id, new_doc_id
+                        )
             for condition_id in wanted_conditions:
                 conn.execute(
                     "INSERT OR IGNORE INTO condition_documents"
                     " (condition_id, document_id) VALUES (?, ?)",
                     (condition_id, new_doc_id),
+                )
+                emit_local_link_upsert(
+                    conn, "condition_documents", condition_id, new_doc_id
                 )
             conn.commit()
         finally:
@@ -621,6 +663,7 @@ def search_member_documents(
 
 @router.get("/api/members/{member_id}/documents/{doc_id}")
 def document_detail(member_id: str, doc_id: str, request: Request):
+    settings = request.app.state.settings
     conn = _db(request)
     try:
         _require_member(conn, member_id)
@@ -638,8 +681,13 @@ def document_detail(member_id: str, doc_id: str, request: Request):
             {
                 "page_num": p["page_num"],
                 "image_relpath": p["image_relpath"],
-                "has_image": bool(p["image_relpath"])
-                and (Path(request.app.state.settings.data_dir) / p["image_relpath"]).is_file(),
+                "has_image": _page_has_image(
+                    settings.data_dir,
+                    member_id,
+                    doc_id,
+                    p["page_num"],
+                    p["image_relpath"],
+                ),
                 "text_length": len(p["extracted_text"] or ""),
             }
             for p in pages
@@ -666,7 +714,41 @@ def document_detail(member_id: str, doc_id: str, request: Request):
             "biomarkers": biomarkers,
             "structured_notes": structured_notes,
             "job": _job_for(conn, doc_id),
+            "files": document_file_state(
+                conn,
+                Path(settings.data_dir),
+                document,
+                logos_mode=bool(settings.logos_mode),
+            ),
         }
+    finally:
+        conn.close()
+
+
+@router.post("/api/members/{member_id}/documents/{doc_id}/files/download")
+def approve_document_files_download(
+    member_id: str, doc_id: str, request: Request
+):
+    """Approve fetching a held-back study (over the automatic size limit)."""
+    settings = request.app.state.settings
+    conn = _db(request)
+    try:
+        _require_member(conn, member_id)
+        document = _require_document(conn, member_id, doc_id)
+        now = datetime.now(timezone.utc).isoformat()
+        conn.execute(
+            "INSERT INTO file_fetch_approvals(document_id, created_at)"
+            " VALUES (?, ?)"
+            " ON CONFLICT(document_id) DO UPDATE SET created_at = excluded.created_at",
+            (doc_id, now),
+        )
+        conn.commit()
+        return document_file_state(
+            conn,
+            Path(settings.data_dir),
+            document,
+            logos_mode=bool(settings.logos_mode),
+        )
     finally:
         conn.close()
 
@@ -741,6 +823,8 @@ def patch_document(member_id: str, doc_id: str, body: DocumentPatch, request: Re
             # title / notes feed the full-text index — keep the mirror in step.
             sync_document_fts(conn, doc_id)
             conn.commit()
+            emit_local_patch(conn, "documents", doc_id, updates)
+            conn.commit()
 
         row = conn.execute(
             "SELECT d.*, ds.study_date AS study_date,"
@@ -769,7 +853,8 @@ def document_original_file(member_id: str, doc_id: str, request: Request):
             dicom_rows = [
                 dict(r)
                 for r in conn.execute(
-                    "SELECT i.relpath, i.instance_number, s.series_number,"
+                    "SELECT i.id AS id, i.series_id AS series_id, i.relpath,"
+                    " i.instance_number, s.series_number,"
                     " s.series_description, s.modality"
                     " FROM dicom_instances i"
                     " JOIN dicom_series s ON s.id = i.series_id"
@@ -786,7 +871,18 @@ def document_original_file(member_id: str, doc_id: str, request: Request):
         if not dicom_rows:
             raise HTTPException(status_code=404, detail="original DICOM files missing")
         data_dir = Path(settings.data_dir)
-        member_dir = (data_dir / "files" / member_id).resolve()
+        dicom_paths = [
+            dicom_instance_path(
+                data_dir, member_id, doc_id, row["series_id"], row["id"], row["relpath"]
+            )
+            for row in dicom_rows
+        ]
+        if settings.logos_mode and None in dicom_paths:
+            # Never hand out a scan with slices silently left out.
+            raise HTTPException(
+                status_code=409,
+                detail="This report's files haven't all arrived on this device yet.",
+            )
         tmp_dir = data_dir / ".tmp"
         tmp_dir.mkdir(parents=True, exist_ok=True)
         os.chmod(tmp_dir, 0o700)
@@ -798,13 +894,8 @@ def document_original_file(member_id: str, doc_id: str, request: Request):
         try:
             with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_STORED) as zf:
                 per_series_idx: dict[str, int] = {}
-                for row in dicom_rows:
-                    candidate = (data_dir / row["relpath"]).resolve()
-                    try:
-                        candidate.relative_to(member_dir)
-                    except (ValueError, OSError):
-                        continue
-                    if not candidate.is_file():
+                for row, candidate in zip(dicom_rows, dicom_paths):
+                    if candidate is None:
                         continue
                     s_num = f"{int(row['series_number']):03d}" if row["series_number"] is not None else "000"
                     s_label = safe_zip_component(row["series_description"] or row["modality"], "Series")
@@ -870,32 +961,63 @@ def delete_document(member_id: str, doc_id: str, request: Request):
     try:
         _require_member(conn, member_id)
         document = _require_document(conn, member_id, doc_id)
+        # Capture the sync uids BEFORE the cascade drops the child rows.
+        doc_uid, descendants = collect_descendant_sync_uids(conn, "documents", doc_id)
+        is_demo = is_demo_entity(conn, "documents", document)
+        # M13: the row delete, the FTS clear and the log purge are ONE transaction.
+        conn.execute("PRAGMA secure_delete = ON;")
         # FK cascade removes document_pages, biomarkers, ingestion_jobs; the FTS
         # mirror has no FK, so it is cleared explicitly in the same transaction.
         delete_document_fts(conn, doc_id)
         conn.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
+        emit_local_hard_delete(
+            conn, "documents", doc_uid, descendants, is_demo=is_demo, commit=False
+        )
         conn.commit()
     finally:
         conn.close()
 
-    member_dir = (Path(settings.data_dir) / "files" / member_id).resolve()
     removed = 0
-    patterns = [f"{document['file_uuid']}.*", f"{doc_id}_p*"]
-    for pattern in patterns:
-        for path in member_dir.glob(pattern):
-            if path.is_file():
-                path.unlink(missing_ok=True)
-                removed += 1
-    dicom_study_dir = (member_dir / "dicom" / doc_id).resolve()
+    # B5: never glob with an unvalidated pattern or an unvalidated directory.
+    if is_safe_local_id(member_id) and is_safe_local_id(doc_id):
+        files_root = (Path(settings.data_dir) / "files").resolve()
+        member_dir = (files_root / member_id).resolve()
+        try:
+            member_dir.relative_to(files_root)
+        except ValueError:
+            member_dir = None
+        if member_dir is not None and member_dir.is_dir():
+            patterns = []
+            if is_valid_file_uuid(document["file_uuid"]):
+                patterns.append(f"{document['file_uuid']}.*")
+            patterns.append(f"{doc_id}_p*")
+            for pattern in patterns:
+                for path in member_dir.glob(pattern):
+                    try:
+                        resolved = path.resolve()
+                        resolved.relative_to(member_dir)
+                    except (ValueError, OSError):
+                        continue
+                    if resolved.is_file():
+                        resolved.unlink(missing_ok=True)
+                        removed += 1
+            dicom_study_dir = (member_dir / "dicom" / doc_id).resolve()
+            try:
+                dicom_study_dir.relative_to(member_dir)
+                if dicom_study_dir.is_dir():
+                    for p in dicom_study_dir.rglob("*"):
+                        if p.is_file():
+                            removed += 1
+                    shutil.rmtree(dicom_study_dir, ignore_errors=True)
+            except (ValueError, OSError):
+                pass
+
+    # Checkpoint only AFTER the purge has committed and the files are gone.
+    checkpoint = _db(request)
     try:
-        dicom_study_dir.relative_to(member_dir)
-        if dicom_study_dir.is_dir():
-            for p in dicom_study_dir.rglob("*"):
-                if p.is_file():
-                    removed += 1
-            shutil.rmtree(dicom_study_dir, ignore_errors=True)
-    except (ValueError, OSError):
-        pass
+        checkpoint.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+    finally:
+        checkpoint.close()
     return {"deleted": True, "id": doc_id, "files_removed": removed}
 
 
@@ -925,7 +1047,7 @@ def document_status(member_id: str, doc_id: str, request: Request):
 # SSE events
 # ---------------------------------------------------------------------------
 
-_SSE_TERMINAL = ("completed", "failed", "not_analyzed", "password_required")
+_SSE_TERMINAL = ("completed", "failed", "not_analyzed", "password_required", "shutdown")
 
 
 @router.get("/api/members/{member_id}/documents/{doc_id}/events")
@@ -984,10 +1106,18 @@ def document_page(member_id: str, doc_id: str, page_num: int, request: Request):
         ).fetchone()
     finally:
         conn.close()
-    if row is None or not row["image_relpath"]:
+    if row is None:
         raise HTTPException(status_code=404, detail="page not found")
-    path = Path(settings.data_dir) / row["image_relpath"]
-    if not path.is_file():
+    # Locally built path (canonical) or a safe legacy stored path; never a
+    # path copied from another device.
+    path = page_image_path(
+        Path(settings.data_dir),
+        member_id,
+        doc_id,
+        page_num,
+        row["image_relpath"],
+    )
+    if path is None:
         raise HTTPException(status_code=404, detail="page image missing")
     return Response(content=path.read_bytes(), media_type="image/png")
 
@@ -1114,6 +1244,8 @@ def patch_biomarker(
             f"UPDATE biomarkers SET {set_clause} WHERE id = ? AND member_id = ?",
             (*updates.values(), biomarker_id, member_id),
         )
+        conn.commit()
+        emit_local_patch(conn, "biomarkers", biomarker_id, updates)
         conn.commit()
         updated = dict(
             conn.execute(

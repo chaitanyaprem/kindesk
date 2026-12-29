@@ -1,0 +1,10 @@
+{
+  "name": "kindesk_core",
+  "version": "0.1.0",
+  "type": "core",
+  "interface": "universal",
+  "concurrency": "single",
+  "description": "Phase-0 Logos core module that supervises the local KinDesk engine over a private unix control socket and exposes only PHI-free lifecycle and status calls",
+  "dependencies": [],
+  "provides": []
+}

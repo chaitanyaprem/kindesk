@@ -30,7 +30,18 @@ from ..dicom import (
     parse_dicom_metadata,
     render_dicom_thumbnail_png,
 )
+from ..file_sync import dicom_instance_path
 from ..normalizer import detect_patient_mismatch, parse_indian_date
+from ..sync_fold import (
+    TABLE_META,
+    collect_descendant_sync_uids,
+    emit_local_hard_delete,
+    emit_local_link_upsert,
+    emit_local_patch,
+    emit_local_upsert,
+    ensure_row_sync_uid,
+    is_demo_entity,
+)
 from ..vault import ensure_member_files_dir, write_private_bytes
 from .documents import _attach_to_owned_scenarios, _parse_id_list, _with_link_ids
 
@@ -40,6 +51,73 @@ router = APIRouter(tags=["dicom"], dependencies=[Depends(require_auth)])
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+def _row_already_captured(conn, table: str, sync_uid: str) -> bool:
+    """True when this row already produced sync events (its field clocks exist)."""
+    return (
+        conn.execute(
+            "SELECT 1 FROM sync_field_clocks"
+            " WHERE entity_table = ? AND entity_sync_uid = ? LIMIT 1",
+            (table, sync_uid),
+        ).fetchone()
+        is not None
+    )
+
+
+def _emit_new_rows(conn, table: str, doc_id: str) -> None:
+    """Capture only the rows of a study that were never emitted (M14).
+
+    Batch uploads previously re-emitted the whole study tree on every call,
+    which is O(n²) events across a folder upload.
+    """
+    meta = TABLE_META[table]
+    rows = conn.execute(
+        f"SELECT {meta.pk_col} AS pk, sync_uid FROM {table} WHERE document_id = ?"
+        " ORDER BY rowid",
+        (doc_id,),
+    ).fetchall()
+    for row in rows:
+        uid = row["sync_uid"]
+        if not uid:
+            uid = ensure_row_sync_uid(conn, table, row["pk"], commit=False)
+        if not uid or _row_already_captured(conn, table, str(uid)):
+            continue
+        emit_local_upsert(conn, table, row["pk"])
+
+
+def _emit_study_events(conn, doc_id: str) -> None:
+    """Capture the study tree: header rows once, then only the new children."""
+    for table in ("documents", "dicom_studies"):
+        meta = TABLE_META[table]
+        uid = ensure_row_sync_uid(conn, table, doc_id, commit=False)
+        if not uid:
+            continue
+        if not _row_already_captured(conn, table, str(uid)):
+            emit_local_upsert(conn, table, doc_id)
+        elif table == "dicom_studies":
+            # Counts move on every batch: patch them instead of re-emitting rows.
+            emit_local_patch(
+                conn,
+                "dicom_studies",
+                doc_id,
+                ("series_count", "instance_count", "total_bytes", "updated_at"),
+            )
+    _emit_new_rows(conn, "dicom_series", doc_id)
+    _emit_new_rows(conn, "dicom_instances", doc_id)
+    conn.commit()
+
+
+def _emit_owned_scenario_links(conn, member_id: str, doc_id: str, scenario_ids) -> None:
+    """Link events only for episodes this member actually owns."""
+    for scenario_id in scenario_ids or []:
+        owned = conn.execute(
+            "SELECT 1 FROM scenarios WHERE id = ? AND member_id = ?",
+            (scenario_id, member_id),
+        ).fetchone()
+        if owned is not None:
+            emit_local_link_upsert(conn, "scenario_documents", scenario_id, doc_id)
+    conn.commit()
 
 
 def _utcnow() -> str:
@@ -88,18 +166,6 @@ def _member_dicom_dir(data_dir: Path, member_id: str, doc_id: str) -> Path:
     return study_dir
 
 
-def _resolve_member_relpath(data_dir: Path, member_id: str, relpath: str) -> Path:
-    member_dir = (Path(data_dir) / "files" / member_id).resolve()
-    candidate = (Path(data_dir) / relpath).resolve()
-    try:
-        candidate.relative_to(member_dir)
-    except (ValueError, OSError):
-        raise HTTPException(status_code=404, detail="DICOM file not found")
-    if not candidate.is_file():
-        raise HTTPException(status_code=404, detail="DICOM file missing")
-    return candidate
-
-
 def _is_zip_upload(filename: str | None, data: bytes) -> bool:
     if len(data) >= 4 and data[:4] in (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"):
         return True
@@ -137,8 +203,23 @@ def _create_draft_study(
 
 
 def _cleanup_study(conn, data_dir: Path, member_id: str, doc_id: str) -> None:
+    """Roll a failed study back — rows, files AND the sync log, atomically.
+
+    M14: peers must never keep a ghost study, and ``patient_name_raw`` /
+    ``institution_name`` must not survive in ``sync_events``.
+    """
+    doc_uid, descendants = collect_descendant_sync_uids(conn, "documents", doc_id)
+    is_demo = is_demo_entity(conn, "documents", doc_id)
+    conn.execute("PRAGMA secure_delete = ON;")
     conn.execute("DELETE FROM documents WHERE id = ? AND member_id = ?", (doc_id, member_id))
+    if doc_uid:
+        emit_local_hard_delete(
+            conn, "documents", doc_uid, descendants, is_demo=is_demo, commit=False
+        )
     conn.commit()
+    # Outside the transaction: the purged pages must leave the WAL too, so a
+    # rolled-back study leaves no recoverable bytes behind.
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
     member_dir = (Path(data_dir) / "files" / member_id).resolve()
     study_dir = (member_dir / "dicom" / doc_id).resolve()
     try:
@@ -627,6 +708,8 @@ def create_dicom_study(member_id: str, body: StudyCreateBody, request: Request):
         )
         if body.scenario_ids:
             _attach_to_owned_scenarios(conn, member_id, doc_id, body.scenario_ids)
+            _emit_owned_scenario_links(conn, member_id, doc_id, body.scenario_ids)
+        _emit_study_events(conn, doc_id)
         return {"document_id": doc_id, "status": "processing"}
     finally:
         conn.close()
@@ -690,6 +773,7 @@ async def upload_dicom_instances(
             " (SELECT COUNT(*) FROM dicom_instances WHERE document_id = ?) AS total_instances",
             (doc_id, doc_id),
         ).fetchone()
+        _emit_study_events(conn, doc_id)
         return {
             "document_id": doc_id,
             "added": added,
@@ -730,6 +814,10 @@ def finalize_dicom_study(
         except ValueError as exc:
             _cleanup_study(conn, Path(settings.data_dir), member_id, doc_id)
             raise HTTPException(status_code=400, detail=str(exc))
+        _emit_owned_scenario_links(
+            conn, member_id, doc_id, body.scenario_ids if body else None
+        )
+        _emit_study_events(conn, doc_id)
         return payload
     finally:
         conn.close()
@@ -831,6 +919,8 @@ async def upload_dicom_oneshot(
         payload["added"] = added
         payload["duplicates"] = duplicates
         payload["skipped"] = skipped
+        _emit_owned_scenario_links(conn, member_id, doc_id, wanted_scenarios)
+        _emit_study_events(conn, doc_id)
         return payload
     finally:
         conn.close()
@@ -867,7 +957,7 @@ async def get_dicom_instance_pixels(
         _require_member(conn, member_id)
         _require_dicom_doc(conn, member_id, doc_id)
         row = conn.execute(
-            "SELECT relpath, num_frames FROM dicom_instances"
+            "SELECT series_id, relpath, num_frames FROM dicom_instances"
             " WHERE id = ? AND document_id = ? AND member_id = ?",
             (instance_id, doc_id, member_id),
         ).fetchone()
@@ -880,7 +970,16 @@ async def get_dicom_instance_pixels(
     if frame < 0 or frame >= num_frames:
         raise HTTPException(status_code=400, detail="frame index out of range")
 
-    path = _resolve_member_relpath(Path(settings.data_dir), member_id, row["relpath"])
+    path = dicom_instance_path(
+        Path(settings.data_dir),
+        member_id,
+        doc_id,
+        row["series_id"],
+        instance_id,
+        row["relpath"],
+    )
+    if path is None:
+        raise HTTPException(status_code=404, detail="DICOM file missing")
     try:
         decoded = await asyncio.to_thread(decode_dicom_frame, path, frame)
     except Exception as exc:
@@ -898,7 +997,7 @@ async def get_dicom_instance_pixels(
             "X-Dicom-Photometric": decoded.photometric,
             "X-Dicom-Min": str(decoded.min_val),
             "X-Dicom-Max": str(decoded.max_val),
-            "Cache-Control": "private, max-age=3600",
+            "Cache-Control": "no-store",
         },
     )
 
@@ -922,7 +1021,7 @@ async def get_dicom_series_thumbnail(
         if series_row is None:
             raise HTTPException(status_code=404, detail="DICOM series not found")
         instances = conn.execute(
-            "SELECT relpath FROM dicom_instances"
+            "SELECT id, series_id, relpath FROM dicom_instances"
             " WHERE series_id = ? AND document_id = ? AND member_id = ?"
             " ORDER BY"
             "  CASE WHEN slice_location IS NULL THEN 1 ELSE 0 END,"
@@ -945,11 +1044,20 @@ async def get_dicom_series_thumbnail(
         return Response(
             content=thumb_path.read_bytes(),
             media_type="image/png",
-            headers={"Cache-Control": "private, max-age=86400"},
+            headers={"Cache-Control": "no-store"},
         )
 
     mid = instances[len(instances) // 2]
-    src_path = _resolve_member_relpath(data_dir, member_id, mid["relpath"])
+    src_path = dicom_instance_path(
+        data_dir,
+        member_id,
+        doc_id,
+        mid["series_id"],
+        mid["id"],
+        mid["relpath"],
+    )
+    if src_path is None:
+        raise HTTPException(status_code=404, detail="DICOM file missing")
     try:
         png_bytes = await asyncio.to_thread(render_dicom_thumbnail_png, src_path)
         await asyncio.to_thread(write_private_bytes, thumb_path, png_bytes)
@@ -959,5 +1067,5 @@ async def get_dicom_series_thumbnail(
     return Response(
         content=png_bytes,
         media_type="image/png",
-        headers={"Cache-Control": "private, max-age=86400"},
+        headers={"Cache-Control": "no-store"},
     )

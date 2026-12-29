@@ -8,6 +8,7 @@ import {
   listMembers,
   logout as apiLogout,
   registerUnauthorizedHandler,
+  reportActivity,
 } from './lib/api'
 import { LoginGate } from './components/LoginGate'
 import { Header } from './components/Header'
@@ -113,6 +114,7 @@ const ACTIVE_MEMBER_KEY = 'kindesk.activeMember'
 
 export default function App() {
   const [phase, setPhase] = useState<'boot' | 'login' | 'app'>('boot')
+  const [closedNotice, setClosedNotice] = useState<string | null>(null)
   const [route, setRoute] = useState<Route>(
     parseRoute(window.location.pathname + window.location.search),
   )
@@ -170,6 +172,7 @@ export default function App() {
         if (valid) localStorage.setItem(ACTIVE_MEMBER_KEY, valid)
         return valid
       })
+      setClosedNotice(null)
       setPhase('app')
     } catch {
       setPhase('login')
@@ -192,19 +195,78 @@ export default function App() {
     }
   }, [enterApp])
 
-  // Session expiry (401 anywhere) → clean transition back to the login gate.
-  useEffect(() => {
-    const unregister = registerUnauthorizedHandler(() => {
+  // Every way out of the app takes the family's records off the screen.
+  const leaveApp = useCallback(
+    (notice: string | null = null) => {
+      setClosedNotice(notice)
       setPhase('login')
       setMembers([])
       setOverview(null)
       setStatus(null)
       setActiveMemberId(null)
       setSelectedDocId(null)
+      setPendingQuestion(null)
+      setSettingsOpen(false)
+      setMemberModal({ open: false, member: null })
+      setUploadModal({ open: false, kind: null })
       navigate('/')
-    })
-    return unregister
-  }, [navigate])
+    },
+    [navigate],
+  )
+
+  // Session expiry (401 anywhere) → clean transition back to the login gate.
+  useEffect(() => registerUnauthorizedHandler(() => leaveApp()), [leaveApp])
+
+  // In Basecamp, locking the vault stops the engine, so this tab gets network
+  // errors rather than a 401. Watch for that: a locked vault must not leave
+  // records on screen. The engine is on this computer, so a failed check means
+  // it stopped; a self-hosted server may just be briefly out of reach.
+  const inBasecamp = status?.logos?.logos_mode === true
+  useEffect(() => {
+    if (phase !== 'app' || !inBasecamp) return
+    let stopped = false
+    let checking = false
+    const check = async () => {
+      if (checking) return
+      checking = true
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const answered = await fetch('/api/auth/status', {
+          credentials: 'include',
+          cache: 'no-store',
+          signal: AbortSignal.timeout(5000),
+        }).then(
+          () => true,
+          (err: unknown) => err instanceof DOMException && err.name === 'TimeoutError',
+        )
+        if (stopped || answered) break
+        if (attempt === 1) {
+          leaveApp('KinDesk is locked. Unlock it in Logos Basecamp, then open it from there.')
+        } else {
+          await new Promise((resolve) => window.setTimeout(resolve, 500))
+        }
+      }
+      checking = false
+    }
+    let reportedAt = 0
+    const onInput = () => {
+      if (Date.now() - reportedAt < 60_000) return
+      reportedAt = Date.now()
+      reportActivity().catch(() => undefined)
+    }
+    const inputs = ['pointerdown', 'keydown', 'wheel', 'touchstart'] as const
+    for (const name of inputs) window.addEventListener(name, onInput, { passive: true })
+    const timer = window.setInterval(() => void check(), 2000)
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') void check()
+    }
+    document.addEventListener('visibilitychange', onVisible)
+    return () => {
+      stopped = true
+      for (const name of inputs) window.removeEventListener(name, onInput)
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', onVisible)
+    }
+  }, [phase, inBasecamp, leaveApp])
 
   // ------------------------------------------------------------- data loads
   const refreshAll = useCallback(async () => {
@@ -300,13 +362,7 @@ export default function App() {
     try {
       await apiLogout()
     } finally {
-      setPhase('login')
-      setMembers([])
-      setOverview(null)
-      setStatus(null)
-      setActiveMemberId(null)
-      setSelectedDocId(null)
-      navigate('/')
+      leaveApp()
     }
   }
 
@@ -320,7 +376,7 @@ export default function App() {
   }
 
   if (phase === 'login') {
-    return <LoginGate onSuccess={enterApp} />
+    return <LoginGate onSuccess={enterApp} notice={closedNotice} />
   }
 
   // Print brief: standalone light-paper surface (no app chrome).

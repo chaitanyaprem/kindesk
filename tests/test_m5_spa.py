@@ -79,3 +79,10 @@ def test_path_traversal_never_escapes_dist(client, url: str, built_index: bytes)
     if resp.status_code == 200:
         # Any 200 must be exactly the SPA fallback index — never a foreign file.
         assert resp.content == built_index
+
+
+@pytest.mark.parametrize("route", ["/", "/index.html", "/reports", "/?from=basecamp"])
+def test_page_is_revalidated_so_upgrades_show_at_once(client, route: str) -> None:
+    response = client.get(route)
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-cache"

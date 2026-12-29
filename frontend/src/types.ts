@@ -254,9 +254,18 @@ export interface IngestionJob {
   updated_at: string
 }
 
+/** Which of a report's files are on this device (file sync between devices). */
+export interface DocumentFiles {
+  state: 'complete' | 'waiting' | 'held_back' | 'missing'
+  missing: number
+  total: number
+  missing_bytes: number | null
+}
+
 export interface DocumentDetailResponse {
   document: DocumentRecord
   pages: PageMeta[]
+  files: DocumentFiles
   biomarkers: BiomarkerRow[]
   structured_notes: StructuredNote[] | null
   job: IngestionJob | null
@@ -265,7 +274,7 @@ export interface DocumentDetailResponse {
 export interface AnalysisOverview {
   waiting: number
   ready: number
-  reason: 'needs_vision' | 'model_missing' | 'no_server' | null | string
+  reason: 'needs_vision' | 'files_pending' | 'model_missing' | 'no_server' | null | string
   model: string | null
 }
 
@@ -856,6 +865,20 @@ export interface SystemStatusLlm {
   fallback: LLMTierProbe
 }
 
+/**
+ * PHI-free Logos sync-engine counters (routers/system.py).
+ * Never carries uds_path, control_token or the passphrase.
+ */
+export interface LogosStatus {
+  logos_mode: boolean
+  uds_enabled: boolean
+  sync_events_count: number
+  latest_sync_seq: number
+  deferred_events_count: number
+  tombstones_count: number
+  blob_refs_count: number
+}
+
 export interface SystemStatus {
   vault: {
     path: string
@@ -871,6 +894,22 @@ export interface SystemStatus {
     authenticated: boolean
   }
   llm: SystemStatusLlm
+  /** Present on every engine; absent only on a pre-Logos backend. */
+  logos?: LogosStatus
+}
+
+export interface AiServerConfig {
+  custom: boolean
+  url: string
+  model: string
+  vision: boolean
+}
+
+export interface AiServerTestResult {
+  ok: boolean
+  url?: string
+  models?: string[]
+  error?: string
 }
 
 // ---------------------------------------------------------------------------

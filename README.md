@@ -28,6 +28,12 @@ automatic failover.
 >   (for example Google MedGemma 2 / Gemma) under Google's HAI-DEF / Gemma Terms of Use, and
 >   you are responsible for complying with those terms.
 
+**Prefer an app window to a server?** KinDesk also runs inside
+[Logos Basecamp](https://github.com/logos-co/logos-basecamp) on macOS (Apple Silicon) and Linux,
+with encrypted sync between your devices and backup files. It is an early prototype: use made-up
+data only. See the [Basecamp install guide](logos/basecamp/README.md). The rest of this page is
+about running KinDesk yourself.
+
 ---
 
 ## Key features
@@ -121,6 +127,7 @@ Every setting is read from the environment (or `.env`) with the `KINDESK_` prefi
 | --- | --- | --- |
 | `KINDESK_HOST` | `0.0.0.0` | Informational bind address (pass `--host` to `uvicorn` to control the real bind) |
 | `KINDESK_PORT` | `8770` | Informational port (pass `--port` to `uvicorn`) |
+| `KINDESK_ALLOWED_HOSTS` | *(empty — no check)* | Comma-separated host names you open KinDesk with, e.g. `kindesk.example.com,127.0.0.1`. Requests for any other name are refused, which blocks DNS rebinding |
 | `KINDESK_DATA_DIR` | `./data` | Vault root: SQLite DB + uploaded/rendered files (dirs `0700`, files `0600`) |
 | `KINDESK_AUTH_PASSPHRASE` | *placeholder* | Household login passphrase — **must be changed** (≥ 8 chars) or startup fails |
 | `KINDESK_AUTH_DISABLED` | `false` | Dev/demo login bypass — never enable on an exposed host |
@@ -157,9 +164,8 @@ timeout, connection error, read timeout before the first token, or HTTP 5xx.
 Live tier health (online/offline, latency, model counts, last failover reason) is in the
 Settings modal and at `GET /api/system/status`.
 
-The default model IDs and the UI tier labels (`MedGemma 2`, `MedPsy-4B`, `Ollama`) are
-currently opinionated and hardcoded for convenience. Swap models freely through `.env`; if you
-want the on-screen labels to match, edit the tier-label maps in `frontend/src/components/`.
+You can also choose the Tier 1 server in **Settings → AI server** instead of `.env`. The choice is
+saved on that KinDesk and replaces `KINDESK_PRIMARY_LLM_*`.
 Setup, VRAM sizing, and startup commands: [`docs/llm-setup.md`](docs/llm-setup.md).
 
 ---
@@ -198,6 +204,7 @@ printed. Exit code `0` means every check passed.
 | [`docs/deploy.md`](docs/deploy.md) | systemd user unit, reverse proxy + HTTPS, WAL-safe backup & restore |
 | [`docs/llm-setup.md`](docs/llm-setup.md) | Tier setup (vLLM / llama.cpp / Ollama), VRAM sizing, health checks |
 | [`docs/security.md`](docs/security.md) | Threat model, at-rest posture, sessions, prompt-injection boundaries |
+| [`docs/basecamp.md`](docs/basecamp.md) | How the Logos Basecamp edition works: sync, keys, backups |
 | [`AGENTS.md`](AGENTS.md) | Contributor & AI coding-agent guide (invariants, migrations, module map) |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | How to contribute — synthetic data only |
 | [`SECURITY.md`](SECURITY.md) | Private vulnerability reporting |

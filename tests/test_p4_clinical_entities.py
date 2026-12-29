@@ -481,6 +481,49 @@ def test_legacy_json_lists_migrate_once_and_stay_backward_compatible(tmp_path: P
     assert count(db_path, "medications", "member_id = 'm1' AND name = 'Synthetic Curated'") == 1
 
 
+def test_deleting_the_last_typed_item_survives_a_restart(auth_client, settings):
+    member_id = create_member(
+        auth_client, medications=["Samplemed"], allergies=["Synthetic pollen"]
+    )
+    base = f"/api/members/{member_id}"
+
+    def names(table: str, field: str) -> list[str]:
+        return [row[field] for row in auth_client.get(f"{base}/{table}").json()]
+
+    init_db(settings.db_path)
+    assert names("medications", "name") == ["Samplemed"]
+    for table in ("medications", "allergies"):
+        for row in auth_client.get(f"{base}/{table}").json():
+            assert auth_client.delete(f"{base}/{table}/{row['id']}").status_code < 300
+    init_db(settings.db_path)
+    assert names("medications", "name") == []
+    assert names("allergies", "substance") == []
+
+    # Something new typed into the form still becomes a row, the old one does not.
+    changed = auth_client.patch(base, json={"medications": ["Samplemed", "Othermed"]})
+    assert changed.status_code == 200
+    assert "lists_done_json" not in changed.json()
+    init_db(settings.db_path)
+    assert names("medications", "name") == ["Othermed"]
+
+
+def test_an_older_vault_forgets_a_typed_item_once_it_is_deleted(auth_client, settings):
+    """A vault from before the marker existed: its row is there, the marker is not."""
+    member_id = create_member(auth_client, medications=["Samplemed"])
+    init_db(settings.db_path)
+    conn = get_connection(settings.db_path)
+    try:
+        conn.execute("ALTER TABLE members DROP COLUMN lists_done_json")
+        conn.commit()
+        init_db(settings.db_path)
+        conn.execute("DELETE FROM medications WHERE member_id = ?", (member_id,))
+        conn.commit()
+        init_db(settings.db_path)
+        assert conn.execute("SELECT COUNT(*) FROM medications").fetchone()[0] == 0
+    finally:
+        conn.close()
+
+
 def test_member_profile_fields_round_trip(auth_client):
     resp = auth_client.post(
         "/api/members",

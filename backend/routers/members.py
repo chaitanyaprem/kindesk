@@ -11,12 +11,20 @@ from pydantic import BaseModel, Field
 from ..auth import require_auth
 from ..agent import build_member_brief, build_member_overview
 from ..db import (
+    _UPDATABLE_COLUMNS,
     create_member,
     delete_member_with_cleanup,
     get_connection,
     get_member,
     list_members,
     update_member,
+)
+from ..sync_fold import (
+    collect_descendant_sync_uids,
+    emit_local_hard_delete,
+    emit_local_patch,
+    emit_local_upsert,
+    is_demo_entity,
 )
 
 router = APIRouter(
@@ -91,7 +99,7 @@ def create_member_route(body: MemberCreate, request: Request) -> dict:
     member_id = uuid.uuid4().hex
     conn = _db(request)
     try:
-        return create_member(
+        member = create_member(
             conn,
             member_id,
             name=body.name,
@@ -106,6 +114,9 @@ def create_member_route(body: MemberCreate, request: Request) -> dict:
             medications=body.medications,
             conditions=body.conditions,
         )
+        emit_local_upsert(conn, "members", member_id)
+        conn.commit()
+        return member
     finally:
         conn.close()
 
@@ -136,6 +147,14 @@ def patch_member_route(member_id: str, body: MemberPatch, request: Request) -> d
     conn = _db(request)
     try:
         member = update_member(conn, member_id, updates)
+        if member is not None:
+            changed = {
+                _UPDATABLE_COLUMNS[key]
+                for key in updates
+                if key in _UPDATABLE_COLUMNS
+            }
+            emit_local_patch(conn, "members", member_id, changed)
+            conn.commit()
     finally:
         conn.close()
     if member is None:
@@ -146,8 +165,36 @@ def patch_member_route(member_id: str, body: MemberPatch, request: Request) -> d
 @router.delete("/{member_id}")
 def delete_member_route(member_id: str, request: Request) -> dict:
     settings = request.app.state.settings
+    # The sync uids the FK cascade is about to remove are read INSIDE the delete
+    # transaction (before_delete) — a separate connection here would leave a
+    # window in which a concurrent write changes what the purge covers.
+    captured: dict[str, object] = {}
+
+    def _before_delete(tx) -> None:
+        target_uid, descendants = collect_descendant_sync_uids(tx, "members", member_id)
+        captured["target_uid"] = target_uid
+        captured["descendants"] = descendants
+        captured["is_demo"] = (
+            is_demo_entity(tx, "members", member_id) if target_uid else False
+        )
+
+    def _capture(tx) -> None:
+        # Same transaction as the row delete: a purge failure rolls it all back.
+        emit_local_hard_delete(
+            tx,
+            "members",
+            captured["target_uid"],
+            captured["descendants"],
+            is_demo=bool(captured["is_demo"]),
+            commit=False,
+        )
+
     deleted = delete_member_with_cleanup(
-        settings.db_path, Path(settings.data_dir), member_id
+        settings.db_path,
+        Path(settings.data_dir),
+        member_id,
+        before_delete=_before_delete,
+        capture=_capture,
     )
     if not deleted:
         raise HTTPException(status_code=404, detail="member not found")
