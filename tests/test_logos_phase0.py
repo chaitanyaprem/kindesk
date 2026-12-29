@@ -493,7 +493,7 @@ def test_one_time_login_handoff(tmp_path: Path) -> None:
             f"/api/auth/handoff?token={token}", follow_redirects=False, headers=headers
         )
         assert resp.status_code == 303
-        assert resp.headers["location"] == "/"
+        assert resp.headers["location"] == "/?from=basecamp"
         assert resp.headers["cache-control"] == "no-store"
         set_cookie = resp.headers["set-cookie"]
         assert "kindesk_session=" in set_cookie
@@ -658,7 +658,7 @@ async def test_dual_server_end_to_end(tmp_path: Path, short_uds_dir: Path) -> No
                     f"/api/auth/handoff?token={token}", follow_redirects=False
                 )
                 assert redirect.status_code == 303
-                assert redirect.headers["location"] == "/"
+                assert redirect.headers["location"] == "/?from=basecamp"
                 assert redirect.headers["cache-control"] == "no-store"
                 assert "HttpOnly" in redirect.headers["set-cookie"]
                 session = redirect.cookies["kindesk_session"]

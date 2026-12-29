@@ -97,7 +97,9 @@ def handoff(token: str, request: Request) -> RedirectResponse:
     store = request.app.state.handoff_store
     if not store.consume(token):
         raise HTTPException(status_code=401, detail="invalid or expired handoff token")
-    response = RedirectResponse(url="/", status_code=303)
+    # Up to v0.4.1 the page at "/" had no Cache-Control, so a browser may still hold
+    # that old app. A different URL is always fetched.
+    response = RedirectResponse(url="/?from=basecamp", status_code=303)
     set_session_cookie(response, request.app.state.settings)
     return response
 

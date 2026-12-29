@@ -246,9 +246,12 @@ def create_app(
             except ValueError:
                 # Path traversal attempt — never escape frontend/dist.
                 raise HTTPException(status_code=404, detail="not found")
+            # Always revalidate: a browser that reuses a stored index.html keeps
+            # showing the old app after an upgrade. Hashed /assets stay cacheable.
+            headers = {"Cache-Control": "no-cache"}
             if candidate.is_file():
-                return FileResponse(candidate)
-            return FileResponse(index_html)
+                return FileResponse(candidate, headers=headers)
+            return FileResponse(index_html, headers=headers)
     return app
 
 

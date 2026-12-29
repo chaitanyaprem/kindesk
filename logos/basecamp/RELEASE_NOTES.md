@@ -6,6 +6,7 @@ KinDesk keeps a household's medical records on your own computers, inside Logos 
 - **Choose your AI server in Settings.** KinDesk in Basecamp could only use an AI server on the same computer. It can now use one on another computer on your own network, with the model you choose. Public internet addresses are refused. The choice stays on that device.
 - **Analyse saved reports later.** Reports added without an AI server wait on **Reports & Scans**. When a server is available, analyse one or all of them. Nothing starts by itself. The results sync to your other devices.
 - **Photos and scanned pages only go to a model that can read pictures.** Before, a text-only model could be asked about a picture it never received, and could make up values. Check any values that v0.4.1 or earlier read from a photo or scanned page.
+- **The browser shows the new version straight after an upgrade.** It could keep showing the old one until you refreshed the page.
 
 ## Upgrade or install
 Follow the [install guide](https://github.com/chaitanyaprem/kindesk/blob/kindesk-basecamp-v0.4.2/logos/basecamp/README.md). To upgrade, update your checkout, rebuild the app, and run the installer again. Upgrade all your devices: files only sync between devices on v0.4.1 or later. You need Logos Basecamp 0.4 on an Apple Silicon Mac or on Linux (x86_64 or ARM64).
