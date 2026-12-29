@@ -9,7 +9,7 @@ KinDesk keeps a household's medical records on your own computers, inside Logos 
 - **The browser shows the new version straight after an upgrade.** It could keep showing the old one until you refreshed the page.
 
 ## Upgrade or install
-Follow the [install guide](https://github.com/chaitanyaprem/kindesk/blob/kindesk-basecamp-v0.4.2/logos/basecamp/README.md). To upgrade, update your checkout, rebuild the app, and run the installer again. Upgrade all your devices: files only sync between devices on v0.4.1 or later. You need Logos Basecamp 0.4 on an Apple Silicon Mac or on Linux (x86_64 or ARM64).
+Follow the [install guide](https://github.com/chaitanyaprem/kindesk/blob/kindesk-basecamp-v0.4.2/logos/basecamp/README.md). To upgrade, run `git fetch --tags && git checkout kindesk-basecamp-v0.4.2` in your checkout, then repeat the build and install steps. Your household is kept. Upgrade all your devices: files only sync between devices on v0.4.1 or later. You need Logos Basecamp 0.4 on an Apple Silicon Mac or on Linux (x86_64 or ARM64).
 
 ## Known limits
 - Devices sync when they are on the same network and unlocked. Syncing across different networks needs the Logos Delivery module on both devices. We have not tested that, and files don't travel that way.
