@@ -1075,3 +1075,136 @@ def test_sync_started_later_carries_old_rows_and_edits_made_while_off(
     assert _state(peer) == _state(logos)
     assert not _state(peer)["tables"]["allergies"]
     assert "30 mg" in json.dumps(_state(peer)["tables"]["medications"])
+
+
+# ---------------------------------------------------------------------------
+# Medications, allergies and conditions typed into the member form
+# ---------------------------------------------------------------------------
+
+
+def _start(settings: Settings, work=None):
+    """One run of the engine: start, sign in, do ``work``, stop."""
+    app = create_app(settings)
+    with TestClient(app, base_url="http://127.0.0.1:8770") as client:
+        _ok(client.post("/api/auth/login", json={"passphrase": TEST_PASSPHRASE}))
+        return work(client) if work else None
+
+
+def _exchange(*vaults: Settings) -> None:
+    for _ in range(2):
+        for source in vaults:
+            events = _pull_all(_control(source))
+            for target in vaults:
+                if target is not source:
+                    assert _apply(_control(target), events)["rejected"] == 0
+
+
+_LISTS = {
+    "medications": ["Samplemed"],
+    "allergies": ["Synthetic pollen"],
+    "conditions": ["Sample condition"],
+}
+
+
+def _add_member_with_lists(client) -> None:
+    _ok(client.post("/api/members", json={"name": "Asha Sample", **_LISTS}), 201)
+
+
+def _profile(client) -> dict:
+    member = _ok(client.get("/api/members"))[0]["id"]
+    return {
+        table: [
+            (row.get("name") or row.get("substance"), row.get("dose"))
+            for row in _ok(client.get(f"/api/members/{member}/{table}"))
+        ]
+        for table in _LISTS
+    }
+
+
+def _edit_and_delete(client) -> None:
+    member = _ok(client.get("/api/members"))[0]["id"]
+    base = f"/api/members/{member}"
+    med = _ok(client.get(f"{base}/medications"))[0]["id"]
+    _ok(client.patch(f"{base}/medications/{med}", json={"dose": "10 mg"}))
+    allergy = _ok(client.get(f"{base}/allergies"))[0]["id"]
+    _ok(client.delete(f"{base}/allergies/{allergy}"))
+
+
+_AFTER_EDIT = {
+    "medications": [("Samplemed", "10 mg")],
+    "allergies": [],
+    "conditions": [("Sample condition", None)],
+}
+
+
+def test_lists_typed_into_the_member_form_sync_between_devices(tmp_path: Path) -> None:
+    a = _settings(tmp_path, "a", logos_mode=True)
+    b = _settings(tmp_path, "b", logos_mode=True)
+    _start(b)
+    _start(a, _add_member_with_lists)
+    _exchange(a, b)
+    # Both turn the lists into rows on their own, before hearing from the other.
+    _start(a)
+    _start(b)
+    _exchange(a, b)
+    assert _start(a, _profile) == _start(b, _profile)
+
+    _start(a, _edit_and_delete)
+    _exchange(a, b)
+    for settings in (a, b):
+        # Starting again must not bring the deleted allergy back.
+        _start(settings)
+        assert _start(settings, _profile) == _AFTER_EDIT
+    _exchange(a, b)
+    assert _state(a) == _state(b)
+
+
+def test_an_edit_survives_a_device_that_starts_later(tmp_path: Path) -> None:
+    a = _settings(tmp_path, "a", logos_mode=True)
+    b = _settings(tmp_path, "b", logos_mode=True)
+    _start(b)
+    _start(a, _add_member_with_lists)
+    _exchange(a, b)
+    _start(a)
+    _start(a, _edit_and_delete)
+    # B was off the network: it makes its own rows after A's edit.
+    _start(b)
+    _exchange(a, b)
+    assert _start(a, _profile) == _start(b, _profile) == _AFTER_EDIT
+    assert _state(a) == _state(b)
+
+
+def test_devices_that_already_made_separate_copies_agree_after_an_update(
+    tmp_path: Path,
+) -> None:
+    """Up to v0.4.2 each device kept its own copy under its own random id."""
+    a = _settings(tmp_path, "a", logos_mode=True)
+    b = _settings(tmp_path, "b", logos_mode=True)
+    _start(b)
+    _start(a, _add_member_with_lists)
+    _exchange(a, b)
+    for settings in (a, b):
+        init_db(settings.db_path)  # what v0.4.2 did at a start
+    _start(a)
+    _exchange(a, b)
+    _start(b)
+    _exchange(a, b)
+    assert _start(a, _profile) == _start(b, _profile)
+    assert all(len(rows) == 1 for rows in _start(b, _profile).values())
+    _start(a, _edit_and_delete)
+    _exchange(a, b)
+    assert _start(b, _profile) == _AFTER_EDIT
+
+
+def test_a_restart_records_nothing_twice(tmp_path: Path) -> None:
+    a = _settings(tmp_path, "a", logos_mode=True)
+    b = _settings(tmp_path, "b", logos_mode=True)
+    _start(b)
+    _start(a, _add_member_with_lists)
+    _start(a)
+    _exchange(a, b)
+    before = _count(a, "sync_events"), _count(b, "sync_events")
+    for settings in (a, b):
+        _start(settings)
+        _start(settings)
+    assert (_count(a, "sync_events"), _count(b, "sync_events")) == before

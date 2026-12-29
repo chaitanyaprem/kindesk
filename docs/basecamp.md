@@ -36,8 +36,10 @@ household locks and the engine stops.
 - Every synced row has a permanent `sync_uid`. Local row ids never leave the device.
 - `backend/sync_fold.py` records each change in `sync_events`, **only once the vault has been used
   with Logos** (`sync_in_use()`). From then on it stays on, even if the vault is opened without
-  Logos, because a missed change would never reach the other devices. When sync starts,
-  `emit_genesis_events()` adds the rows that already exist.
+  Logos, because a missed change would never reach the other devices. At each
+  start in Logos mode, `record_existing_rows()` adds the rows that have no history yet.
+- Medications, allergies and conditions typed into the member form become rows at the next start, on
+  every device. They get the same id everywhere, so the devices share one copy.
 - Devices replay each other's events. For each field the newest change wins. A value that a person
   verified never becomes unverified again.
 - Deleting a member or document also removes its earlier events from the log. Other devices do

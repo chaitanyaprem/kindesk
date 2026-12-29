@@ -27,6 +27,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .db import (
+    _LEGACY_CLINICAL_LISTS,
     SYNCED_ENTITY_TABLES,
     delete_document_fts,
     delete_member_documents_fts,
@@ -78,6 +79,7 @@ __all__ = [
     "backfill_sync_uids",
     "canonical_json",
     "enable_sync_capture",
+    "record_existing_rows",
     "sync_in_use",
     "is_demo_entity",
     "emit_genesis_events",
@@ -240,6 +242,8 @@ _HLC_RE = re.compile(r"^(\d{16})-(\d{6})-([A-Za-z0-9_.:-]{1,64})$")
 _DEVICE_ID_KEY = "device_id"
 _LAST_HLC_KEY = "last_hlc"
 _CAPTURE_KEY = "capture"
+# Fixed for good: devices must derive the same ids.
+_PROFILE_LIST_NAMESPACE = uuid.UUID("6f1b0c5e-7f0e-4c55-9a53-0f6a3f3f8a21")
 
 
 def format_hlc(wall_ms: int, counter: int, device_id: str) -> str:
@@ -2391,8 +2395,84 @@ def _genesis_payload(
     return {"table": meta.table, "sync_uid": row["sync_uid"], "fields": fields, "refs": refs}
 
 
-def emit_genesis_events(conn: sqlite3.Connection, *, include_demo: bool = False) -> int:
-    """Emit one idempotent genesis event per existing row. Returns new events."""
+def _share_profile_list_rows(conn: sqlite3.Connection) -> dict[tuple[str, str], tuple[str, str]]:
+    """Make rows from a member's typed lists identical on every device.
+
+    ``db._migrate_legacy_clinical_lists`` turns the medications, allergies and
+    conditions typed into the member form into rows at the next start. The member
+    syncs, so every device does this for itself; with random ids each would keep a
+    separate copy that edits and deletes from the others never reach. Only rows no
+    other device has heard of are touched.
+
+    Returns ``{(table, sync_uid): (member sync_uid, list column)}``: their event takes
+    the time the list was typed, so it never beats a later edit from another device.
+    """
+    shared_rows: dict[tuple[str, str], tuple[str, str]] = {}
+    for member in conn.execute(
+        "SELECT id, sync_uid, created_at, medications_json, allergies_json,"
+        " conditions_json FROM members WHERE is_demo = 0"
+    ).fetchall():
+        for column, table, field in _LEGACY_CLINICAL_LISTS:
+            try:
+                values = json.loads(member[column] or "[]")
+            except ValueError:
+                continue
+            if not member["sync_uid"] or not isinstance(values, list):
+                continue
+            names = {str(value).strip().lower() for value in values if value is not None}
+            for row in conn.execute(
+                f"SELECT id, sync_uid, {field} AS name FROM {table} WHERE member_id = ?"
+                " AND document_id IS NULL AND verified = 1 AND NOT EXISTS"
+                " (SELECT 1 FROM sync_field_clocks"
+                f"  WHERE entity_table = '{table}' AND entity_sync_uid = {table}.sync_uid)",
+                (member["id"],),
+            ).fetchall():
+                name = str(row["name"]).strip().lower()
+                if name not in names:
+                    continue
+                if table == "conditions" and any(
+                    conn.execute(
+                        f"SELECT 1 FROM {user} WHERE condition_id = ? LIMIT 1", (row["id"],)
+                    ).fetchone()
+                    for user in ("condition_documents", "medications", "scenarios")
+                ):
+                    continue  # already linked under its present id
+                shared = str(
+                    uuid.uuid5(_PROFILE_LIST_NAMESPACE, f"{member['sync_uid']}:{table}:{name}")
+                )
+                if (
+                    _get_tombstone(conn, table, shared) is not None
+                    or conn.execute(
+                        f"SELECT 1 FROM {table} WHERE sync_uid = ? AND id != ?",
+                        (shared, row["id"]),
+                    ).fetchone()
+                ):
+                    # Deleted somewhere already, or the shared row is here.
+                    conn.execute(f"DELETE FROM {table} WHERE id = ?", (row["id"],))
+                else:
+                    conn.execute(
+                        f"UPDATE {table} SET sync_uid = ?, created_at = ?, updated_at = ?"
+                        " WHERE id = ?",
+                        (shared, member["created_at"], member["created_at"], row["id"]),
+                    )
+                    shared_rows[(table, shared)] = (str(member["sync_uid"]), column)
+    conn.commit()
+    return shared_rows
+
+
+def record_existing_rows(conn: sqlite3.Connection) -> int:
+    """Put every row that is not in the sync history yet into it. Runs at each start."""
+    backfill_sync_uids(conn)
+    return emit_genesis_events(conn, list_rows=_share_profile_list_rows(conn))
+
+
+def emit_genesis_events(
+    conn: sqlite3.Connection,
+    *,
+    include_demo: bool = False,
+    list_rows: dict[tuple[str, str], tuple[str, str]] | None = None,
+) -> int:
+    """Emit one genesis event per row that has no history yet. Returns new events."""
     enable_sync_capture(conn)
     backfill_sync_uids(conn)
     device = ensure_device_id(conn)
@@ -2410,11 +2490,16 @@ def emit_genesis_events(conn: sqlite3.Connection, *, include_demo: bool = False)
                 continue
             if not include_demo and is_demo_entity(conn, table, row):
                 continue
+            if _get_clock(conn, table, str(uid), _UPSERT_CLOCK_FIELD) is not None:
+                continue  # already in the history; a new event would beat a peer's edit
             event_id = f"genesis:{table}:{uid}"
             if _event_exists(conn, event_id):
                 continue
             payload = _genesis_payload(conn, meta, row)
-            hlc = hlc_tick(conn)
+            typed = (list_rows or {}).get((table, str(uid)))
+            # Members come first in GENESIS_ORDER, so the list has its clock by now.
+            clock = _get_clock(conn, "members", *typed) if typed else None
+            hlc = clock[0] if clock else hlc_tick(conn)
             created_at = _utcnow()
             _insert_event(
                 conn, event_id, hlc, "entity.upsert", device, payload, created_at
@@ -2452,6 +2537,9 @@ def emit_genesis_events(conn: sqlite3.Connection, *, include_demo: bool = False)
                 is_demo_entity(conn, join["parent_table"], parent_row)
                 or _document_is_demo(conn, document_row["id"])
             ):
+                continue
+            link_key = f"{parent_uid}:{document_uid}"
+            if _get_clock(conn, join_table, link_key, "linked") is not None:
                 continue
             event_id = f"genesis:{join_table}:{parent_uid}:{document_uid}"
             if _event_exists(conn, event_id):

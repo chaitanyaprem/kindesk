@@ -4164,6 +4164,9 @@ void test_edits_after_a_restore_still_sync() {
 
     REQUIRE(supervisor.start(error));
     REQUIRE(runCommand(python, {helper, "seed", vault}, repo, &output, &error));
+    // The helper writes rows behind the engine's back; the next start records them.
+    REQUIRE(supervisor.stop());
+    REQUIRE(supervisor.start(error));
     REQUIRE(edit());
     kindesk::SyncStats before;
     REQUIRE(controller.syncPullAndBroadcast(token, before, error));

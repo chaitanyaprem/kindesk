@@ -32,7 +32,7 @@ from .routers import members as members_routes
 from .routers import scenarios as scenarios_routes
 from .routers import system as system_routes
 from .routers import timeline as timeline_routes
-from .sync_fold import enable_sync_capture
+from .sync_fold import record_existing_rows
 from .vault import init_vault
 
 
@@ -128,7 +128,7 @@ async def engine_lifespan(settings: Settings, state_target: EngineRuntime) -> As
             _LOGGER.warning("startup file-incoming sweep failed", exc_info=True)
         seed_guidelines_fts(conn)
         if settings.logos_mode:
-            enable_sync_capture(conn)
+            record_existing_rows(conn)
         # This device's own AI server choice, if one was saved in Settings.
         state_target.llm_router.apply_ai_server(load_ai_server(conn))
     finally:
