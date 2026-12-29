@@ -2499,6 +2499,13 @@ bool HouseholdController::saveBackupFile(const std::string& session_token,
         if (!sealEpochKeyForRecovery(root, *epoch_key, wrap, &error)) {
             return setError(error_out, "failed to seal the recovery wrap: " + error);
         }
+        // Keep the wrap, as the first device does, so the phrase is asked for
+        // once. The backup itself does not depend on this.
+        std::string wrap_cid;
+        if (storage_ != nullptr && storage_->putBlob(wrap, wrap_cid, error)) {
+            recovery_wrap_cids_[active_epoch_] = wrap_cid;
+            (void)sealStateLocked(error);
+        }
     } else {
         const auto known = recovery_wrap_cids_.find(active_epoch_);
         if (known == recovery_wrap_cids_.end() || storage_ == nullptr ||
