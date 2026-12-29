@@ -965,6 +965,18 @@ void test_save_asks_for_phrase_when_the_wrap_is_not_here() {
     CHECK(!needs_phrase);
     CHECK(error.find("engine") != std::string::npos);
     kindesk::wipeString(phrase);
+
+    // Asked once only: also not after the app is closed and opened again.
+    save("", needs_phrase);
+    CHECK(!needs_phrase);
+    HouseholdController reopened(config, nullptr, &storage, nullptr);
+    std::string reopened_token;
+    REQUIRE(reopened.unlockSession(kPassphrase, reopened_token, error));
+    BackupResult result;
+    std::uint64_t bytes = 0;
+    CHECK(!reopened.saveBackupFile(reopened_token, dest, scratch.path() + "/staging", "",
+                                   needs_phrase, result, bytes, error));
+    CHECK(!needs_phrase);
 }
 
 }  // namespace
