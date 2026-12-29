@@ -202,6 +202,17 @@ struct RbsrMessage {
 
 /// `KDR1` magic, as it appears in the first four bytes of a wire message.
 constexpr std::size_t kRbsrMagicBytes = 4;
+/// Set in every `KDR1` sequence number this version sends: "you may answer me
+/// with `KDW1` frames". Earlier versions never read `seq`, so they ignore it.
+constexpr std::uint32_t kRbsrFreshResendFlag = 0x80000000u;
+/// `KDW1` = magic(4) + random(16) + an unchanged `KDS1` or `KDK1` frame.
+///
+/// A stored frame is byte-identical every time it is sent, and each bearer (and
+/// KinDesk's own inbox) drops bytes it has seen before. A device that was on the
+/// network before it was paired has already seen, and could not use, the whole
+/// history, so a plain re-send would never reach it. The random prefix makes each
+/// catch-up answer new; the inner frame is verified exactly as before.
+constexpr std::size_t kResendHeaderBytes = 20;
 /// Largest wall-clock difference a `KDR1` timestamp may have from local time.
 constexpr std::uint64_t kRbsrMaxClockSkewMs = 60'000;
 /// Bounded FIFO replay cache: the number of distinct `KDR1` frames remembered.
@@ -454,6 +465,8 @@ public:
 private:
     bool openVerifiedFrame(const SignedSealedEvent& signed_ev, SecretBytes& event_json_out,
                            std::string& error_out, bool* transient_out = nullptr) const;
+    /// Re-sends stored wire bytes, wrapped in `KDW1` when the peer accepts it.
+    bool publishResend(std::span<const std::uint8_t> wire, std::string& error_out);
     bool publishStoredEvent(const std::string& event_id, std::string& error_out);
     bool publishRbsr(const RbsrMessage& message, std::string& error_out);
     bool onRbsrRangeReq(const RbsrMessage& message, std::string& error_out);
@@ -506,6 +519,8 @@ private:
 
     /// Monotonic outbound `KDR1` sequence number.
     std::uint32_t rbsr_seq_ = 0;
+    /// The peer being answered understands `KDW1`; only set during a reply.
+    bool reply_fresh_ = false;
     /// The session id this engine minted for the catch-up it initiated.
     std::array<std::uint8_t, 16> initiated_session_id_{};
     /// The session id of the inbound frame currently being answered, so a

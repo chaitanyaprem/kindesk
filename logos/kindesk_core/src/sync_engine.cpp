@@ -191,6 +191,7 @@ bool verifyEventMetadata(const JsonValue& root, const SignedSealedEvent& ev,
 // ------------------------------------------------------------------- KDR1 ----
 
 constexpr char kRbsrMagic[4] = {'K', 'D', 'R', '1'};
+constexpr char kResendMagic[4] = {'K', 'D', 'W', '1'};
 constexpr std::uint8_t kRbsrWireVersion = 0x01;
 constexpr char kRbsrSignatureDomain[] = "KDR1-SIG";
 constexpr std::size_t kRbsrSignatureBytes = 64;
@@ -629,6 +630,17 @@ void SyncEngine::attachSubscription() {
         }
         SyncStats stats;
         std::string error;
+        if (std::memcmp(wire.data(), kResendMagic, sizeof(kResendMagic)) == 0) {
+            // Only the two stored frame types are ever re-sent this way.
+            if (wire.size() < kResendHeaderBytes + kRbsrMagicBytes) {
+                return;
+            }
+            wire = wire.subspan(kResendHeaderBytes);
+            if (std::memcmp(wire.data(), "KDS1", 4) != 0 &&
+                std::memcmp(wire.data(), "KDK1", 4) != 0) {
+                return;
+            }
+        }
         const std::span<const std::uint8_t> magic = wire.subspan(0, kRbsrMagicBytes);
         if (std::memcmp(magic.data(), "KDS1", 4) == 0) {
             bool transient = false;
@@ -1975,7 +1987,7 @@ bool SyncEngine::publishRbsr(const RbsrMessage& message, std::string& error_out)
     // own. Either way the timestamp and the sequence number are this engine's.
     filled.session_id = has_response_session_ ? response_session_id_ : initiated_session_id_;
     filled.timestamp_ms = nowMs();
-    filled.seq = ++rbsr_seq_;
+    filled.seq = ++rbsr_seq_ | kRbsrFreshResendFlag;
     std::vector<std::uint8_t> wire;
     std::string encode_error;
     if (!encodeRbsrMessage(identity_, topic_id_hex_, filled, wire, &encode_error)) {
@@ -1997,7 +2009,20 @@ bool SyncEngine::publishStoredEvent(const std::string& event_id, std::string& er
     if (!buildSignedEventWire(*ev, wire, &build_error)) {
         return failWith(error_out, build_error);
     }
-    return transport_.publish(topic_id_hex_, wire, error_out);
+    return publishResend(wire, error_out);
+}
+
+bool SyncEngine::publishResend(std::span<const std::uint8_t> wire, std::string& error_out) {
+    std::array<std::uint8_t, kResendHeaderBytes> header{};
+    std::copy_n(kResendMagic, sizeof(kResendMagic), header.begin());
+    if (!reply_fresh_ || wire.size() + header.size() > kMaxDeliveryMessageBytes ||
+        !randomBytes(header.data() + sizeof(kResendMagic), header.size() - sizeof(kResendMagic),
+                     nullptr)) {
+        return transport_.publish(topic_id_hex_, wire, error_out);
+    }
+    std::vector<std::uint8_t> framed(header.begin(), header.end());
+    framed.insert(framed.end(), wire.begin(), wire.end());
+    return transport_.publish(topic_id_hex_, framed, error_out);
 }
 
 bool SyncEngine::onRbsrRangeReq(const RbsrMessage& message, std::string& error_out) {
@@ -2018,7 +2043,7 @@ bool SyncEngine::onRbsrRangeReq(const RbsrMessage& message, std::string& error_o
             trusted_peers_.isCurrentlyActive(message.sender_ed25519_pub) &&
             chargeRbsrReplyBudget(message.sender_ed25519_pub)) {
             std::string publish_error;
-            if (!transport_.publish(topic_id_hex_, *kdk_wire, publish_error)) {
+            if (!publishResend(*kdk_wire, publish_error)) {
                 last_error_ = publish_error;
             }
         }
@@ -2181,6 +2206,7 @@ bool SyncEngine::handleIncomingRbsrFrame(std::span<const std::uint8_t> wire,
     rbsr_reply_signer_ = &message.sender_ed25519_pub;
     response_session_id_ = message.session_id;
     has_response_session_ = true;
+    reply_fresh_ = (message.seq & kRbsrFreshResendFlag) != 0;
     active_stats_ = stats_out;
 
     bool handled = false;
@@ -2198,6 +2224,7 @@ bool SyncEngine::handleIncomingRbsrFrame(std::span<const std::uint8_t> wire,
 
     rbsr_reply_signer_ = nullptr;
     has_response_session_ = false;
+    reply_fresh_ = false;
     active_stats_ = nullptr;
     return handled;
 }

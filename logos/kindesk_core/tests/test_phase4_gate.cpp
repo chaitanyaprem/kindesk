@@ -518,7 +518,8 @@ bool auditSpool(const std::string& spool_dir, const std::string& topic_hex, Spoo
         if (hasMagic(wire, "KDR1")) {
             ++out->kdr1_frames;
         }
-        if (hasMagic(wire, "KDS1")) {
+        // A catch-up answer carries the same event inside a KDW1 frame.
+        if (hasMagic(wire, "KDS1") || hasMagic(wire, "KDW1")) {
             ++out->kds1_frames;
         }
     }

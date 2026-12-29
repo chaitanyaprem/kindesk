@@ -1394,7 +1394,7 @@ Item {
                         }
                         Text {
                             width: parent.width
-                            visible: root.pairingSas.length > 0
+                            visible: root.pairingSas.length > 0 && root.pairingState !== "done"
                             text: root.pairingSas
                             color: "#f4f7f5"
                             font.pixelSize: 34
