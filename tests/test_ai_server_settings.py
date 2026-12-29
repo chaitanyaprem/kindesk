@@ -672,3 +672,22 @@ async def test_router_http_client_does_not_follow_redirects(settings):
         assert client.follow_redirects is False
     finally:
         await client.aclose()
+
+
+def test_ai_server_choice_stays_on_this_device(settings, passphrase):
+    from backend.db import get_connection
+    from backend.sync_fold import list_sync_events
+
+    with TestClient(create_app(settings)) as client:
+        login(client, passphrase)
+        create_member(client)
+        body = {"url": "http://10.0.0.20:11434", "model": "synthetic", "vision": True}
+        assert client.put("/api/system/ai-server", json=body).status_code == 200
+        conn = get_connection(settings.db_path)
+        try:
+            events = list_sync_events(conn, after_seq=0, limit=1000)["events"]
+        finally:
+            conn.close()
+    assert events, "the new member should have been recorded for sync"
+    assert "10.0.0.20" not in str(events)
+    assert "app_settings" not in str(events)
