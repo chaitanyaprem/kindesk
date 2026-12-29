@@ -274,7 +274,7 @@ export interface DocumentDetailResponse {
 export interface AnalysisOverview {
   waiting: number
   ready: number
-  reason: 'needs_vision' | 'model_missing' | 'no_server' | null | string
+  reason: 'needs_vision' | 'files_pending' | 'model_missing' | 'no_server' | null | string
   model: string | null
 }
 

@@ -8,6 +8,7 @@ from __future__ import annotations
 import io
 import json
 import time
+from pathlib import Path
 
 import httpx
 import pymupdf
@@ -758,3 +759,87 @@ def test_photo_upload_only_text_tier_stays_not_analyzed_without_text_call(
         assert calls, "expected vision tiers to be attempted"
         assert all("11434" not in c["url"] for c in calls)
         assert all("/fallback/" not in c["url"] for c in calls)
+
+
+def test_report_with_files_on_another_device_is_not_ready(app, settings, passphrase):
+    router = FakeAnalysisRouter(probes={"primary": {"status": "online"}})
+    wire(app, router)
+    with TestClient(app) as client:
+        login(client, passphrase)
+        member_id = create_member(client)
+        pdf_id = upload_waiting(client, member_id, "text.pdf")
+        photo_id = upload_waiting(client, member_id, "photo.png", png_bytes())
+        page = Path(settings.data_dir) / "files" / member_id / f"{photo_id}_p1.png"
+        aside = page.read_bytes()
+        page.unlink()
+
+        router.extract_ok = True
+        body = client.post(f"/api/members/{member_id}/analysis").json()
+        assert body["queued"] == 1
+        assert body["overview"] == {
+            "waiting": 1,
+            "ready": 0,
+            "reason": "files_pending",
+            "model": None,
+        }
+        wait_completed(client, member_id, pdf_id)
+        assert client.post(f"/api/members/{member_id}/analysis").status_code == 409
+
+        page.write_bytes(aside)
+        overview = client.get(f"/api/members/{member_id}/analysis").json()
+        assert (overview["waiting"], overview["ready"]) == (1, 1)
+
+
+def _pull(source_db, target_db, target_dir, after: int) -> int:
+    from backend.db import get_connection
+    from backend.sync_fold import apply_sync_events, list_sync_events
+
+    source, target = get_connection(source_db), get_connection(target_db)
+    try:
+        while True:
+            page = list_sync_events(source, after_seq=after, limit=1000)
+            result = apply_sync_events(target, page["events"], data_dir=target_dir)
+            assert result["rejected"] == 0, result
+            after = page["last_seq"]
+            if not page["has_more"]:
+                return after
+    finally:
+        source.close()
+        target.close()
+
+
+def test_analysis_on_one_device_reaches_the_other(app, settings, passphrase, tmp_path):
+    from backend.db import get_connection, init_db
+    from backend.vault import init_vault
+
+    other = tmp_path / "other-device"
+    init_vault(other)
+    init_db(other / "kindesk.db")
+
+    def other_state():
+        conn = get_connection(other / "kindesk.db")
+        try:
+            return (
+                [r[0] for r in conn.execute("SELECT status FROM documents")],
+                conn.execute("SELECT COUNT(*) FROM biomarkers").fetchone()[0],
+            )
+        finally:
+            conn.close()
+
+    router = FakeAnalysisRouter(probes={"primary": {"status": "online"}})
+    wire(app, router)
+    with TestClient(app) as client:
+        login(client, passphrase)
+        member_id = create_member(client)
+        doc_id = upload_waiting(client, member_id)
+        seq = _pull(settings.db_path, other / "kindesk.db", other, 0)
+        assert other_state() == (["not_analyzed"], 0)
+
+        router.extract_ok = True
+        assert client.post(f"/api/members/{member_id}/analysis").json()["queued"] == 1
+        detail = wait_completed(client, member_id, doc_id)
+        assert detail
+    _pull(settings.db_path, other / "kindesk.db", other, seq)
+    status, biomarkers = other_state()
+    assert status == ["completed"]
+    assert biomarkers == 2

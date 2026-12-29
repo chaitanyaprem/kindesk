@@ -407,6 +407,19 @@ def _document_needs_vision(doc, pages) -> bool:
     return total_text_chars < _MIN_USABLE_TEXT_CHARS
 
 
+def _page_images_missing(data_dir: Path, member_id: str, doc_id: str, pages) -> bool:
+    """True while page images are still on another household device."""
+    from .file_sync import page_image_path
+
+    return any(
+        page_image_path(
+            data_dir, member_id, doc_id, page["page_num"], page["image_relpath"]
+        )
+        is None
+        for page in pages
+    )
+
+
 def _salvage_string_field(text: str, key: str) -> str | None:
     """Pull a cleanly-terminated string field out of a truncated JSON blob."""
     match = re.search(rf'"{key}"\s*:\s*"((?:[^"\\]|\\.)*)"', text)
@@ -1554,33 +1567,12 @@ class IngestionWorker:
             ).fetchall()
             if not page_rows:
                 raise ValueError("Document pages not available for re-extraction")
-            doc_kind = (document["kind"] or "").strip().lower()
-            would_scan = (
-                (document["modality"] or "") == "image"
-                and len(page_rows) == 1
-                and doc_kind
-                not in ("lab_pdf", "lab", "prescription", "vaccination_card")
-            )
-            total_text_chars = sum(
-                len((page["extracted_text"] or "").strip()) for page in page_rows
-            )
-            if would_scan or total_text_chars < _MIN_USABLE_TEXT_CHARS:
-                from .file_sync import page_image_path
-
-                for page in page_rows:
-                    if (
-                        page_image_path(
-                            self.data_dir,
-                            member_id,
-                            doc_id,
-                            page["page_num"],
-                            page["image_relpath"],
-                        )
-                        is None
-                    ):
-                        raise ValueError(
-                            "This report's files haven't arrived on this device yet."
-                        )
+            if _document_needs_vision(document, page_rows) and _page_images_missing(
+                self.data_dir, member_id, doc_id, page_rows
+            ):
+                raise ValueError(
+                    "This report's files haven't arrived on this device yet."
+                )
             now = _utcnow()
             # B6: the unverified drafts this re-extraction drops are tombstoned
             # explicitly, so a peer converges even when it never sees the
@@ -1672,7 +1664,8 @@ class IngestionWorker:
             ids = [doc["id"] for doc in waiting_docs]
             placeholders = ", ".join("?" * len(ids))
             page_rows = conn.execute(
-                "SELECT document_id, page_num, extracted_text FROM document_pages"
+                "SELECT document_id, page_num, image_relpath, extracted_text"
+                " FROM document_pages"
                 f" WHERE document_id IN ({placeholders}) ORDER BY document_id, page_num",
                 ids,
             ).fetchall()
@@ -1702,11 +1695,17 @@ class IngestionWorker:
         has_any = bool(usable_tiers)
         has_vision = any(t.supports_vision for t in usable_tiers)
         ready_ids: list[str] = []
+        blocked_by_vision = False
         for doc in waiting_docs:
-            needs_vision = _document_needs_vision(doc, pages_by_doc[doc["id"]])
-            if needs_vision and has_vision:
-                ready_ids.append(doc["id"])
-            elif not needs_vision and has_any:
+            pages = pages_by_doc[doc["id"]]
+            if not _document_needs_vision(doc, pages):
+                if has_any:
+                    ready_ids.append(doc["id"])
+            elif not has_vision:
+                blocked_by_vision = True
+            elif pages and not _page_images_missing(
+                self.data_dir, member_id, doc["id"], pages
+            ):
                 ready_ids.append(doc["id"])
 
         ready = len(ready_ids)
@@ -1714,7 +1713,7 @@ class IngestionWorker:
         model: str | None = None
         if ready < waiting:
             if has_any:
-                reason = "needs_vision"
+                reason = "needs_vision" if blocked_by_vision else "files_pending"
             elif (
                 fallback_probe is not None
                 and fallback_probe.get("status") == "online"

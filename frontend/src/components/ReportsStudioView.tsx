@@ -1648,9 +1648,11 @@ function AnalysisWaitingBanner({
       ? waiting === 1
         ? 'It is a photo or scanned page, which needs a server that can read pictures.'
         : 'They are photos or scanned pages, which need a server that can read pictures.'
-      : reason === 'model_missing'
-        ? `The AI server is running, but the model ${model ?? ''} is not installed on it.`
-        : 'No AI server is reachable. You can still read the reports.'
+      : reason === 'files_pending'
+        ? 'The files are still on another device. They arrive when it is unlocked on the same network.'
+        : reason === 'model_missing'
+          ? `The AI server is running, but the model ${model ?? ''} is not installed on it.`
+          : 'No AI server is reachable. You can still read the reports.'
   return (
     <div className="kd-card mb-4 p-4 text-sm" role="status">
       <p className="font-semibold">
@@ -1667,6 +1669,14 @@ function AnalysisWaitingBanner({
               {waiting - ready === 1
                 ? 'The other one is a photo or scanned page, which needs a server that can read pictures.'
                 : 'The others are photos or scanned pages, which need a server that can read pictures.'}
+            </>
+          )}
+          {ready < waiting && reason === 'files_pending' && (
+            <>
+              {' '}
+              {waiting - ready === 1
+                ? 'The files of the other one are still on another device.'
+                : 'The files of the others are still on another device.'}
             </>
           )}
         </p>
