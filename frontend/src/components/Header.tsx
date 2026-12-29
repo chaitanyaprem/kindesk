@@ -95,7 +95,7 @@ export function Header({
         {/* Family member pill switcher */}
         <nav
           aria-label="Family members"
-          className="order-3 -mx-1 flex w-full items-center gap-1 overflow-x-auto px-1 pb-1 sm:order-none sm:mx-0 sm:w-auto sm:flex-1 sm:justify-center sm:pb-0"
+          className="order-3 -mx-1 flex w-full items-center gap-1 overflow-x-auto px-1 pb-1 sm:order-none sm:mx-0 sm:w-auto sm:flex-1 sm:justify-center-safe sm:pb-0"
         >
           {members.map((m) => {
             const active = m.id === activeMemberId
