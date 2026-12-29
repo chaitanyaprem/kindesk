@@ -8,6 +8,7 @@ KinDesk keeps a household's medical records on your own computers, inside Logos 
 - **Works without an AI server.** Reports are saved and readable, and can be analysed later.
 - **Locking the vault clears an open browser tab.**
 - **Pairing is more reliable.** A new device now gets everything added before it was paired. In v0.4.0 it could miss those records until Basecamp was restarted. Pairing also no longer gets stuck when the new device answers first.
+- **Edits made after a restore sync again.** In v0.4.0 the first edits after a restore could stay on that device without any warning.
 - The Basecamp panel shows a newer backup from another device straight away, and hides a pairing code once it has been used.
 
 ## Upgrade or install
@@ -17,6 +18,7 @@ Follow the [install guide](https://github.com/chaitanyaprem/kindesk/blob/kindesk
 - Devices sync when they are on the same network and unlocked. Syncing across different networks needs the Logos Delivery module on both devices. We have not tested that, and files don't travel that way.
 - Every paired device keeps a full copy of all files.
 - Restoring a Logos Storage backup on a different device is slow, and can fail when it contains reports or scans. Use a backup file instead.
+- Restoring a backup changes only that device. Changes made since the backup don't come back from your other devices, so the devices can show different records.
 - Pairing codes are typed. There is no QR code yet.
 - There is no way to recover a lost recovery phrase.
 
