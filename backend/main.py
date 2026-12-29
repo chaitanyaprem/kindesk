@@ -32,6 +32,7 @@ from .routers import members as members_routes
 from .routers import scenarios as scenarios_routes
 from .routers import system as system_routes
 from .routers import timeline as timeline_routes
+from .sync_fold import enable_sync_capture
 from .vault import init_vault
 
 
@@ -126,6 +127,8 @@ async def engine_lifespan(settings: Settings, state_target: EngineRuntime) -> As
         except Exception:  # noqa: BLE001 — recovery hygiene is best-effort
             _LOGGER.warning("startup file-incoming sweep failed", exc_info=True)
         seed_guidelines_fts(conn)
+        if settings.logos_mode:
+            enable_sync_capture(conn)
         # This device's own AI server choice, if one was saved in Settings.
         state_target.llm_router.apply_ai_server(load_ai_server(conn))
     finally:
@@ -191,7 +194,8 @@ def create_app(
     else:
         _LOGGER.warning(
             "TrustedHostMiddleware is inactive (allowed_hosts=%r) — the Host header is "
-            "not validated, so DNS rebinding can reach this API.",
+            "not validated, so DNS rebinding can reach this API. Set KINDESK_ALLOWED_HOSTS "
+            "to the names you open KinDesk with to turn it on.",
             allowed_hosts,
         )
 

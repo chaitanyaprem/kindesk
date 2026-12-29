@@ -455,8 +455,9 @@ def test_system_status_exposes_phi_free_logos_block_in_both_modes(tmp_path: Path
             assert created.status_code == 201, created.text
 
             after = _ok(client.get("/api/system/status"))["logos"]
-            assert after["sync_events_count"] > before["sync_events_count"]
-            assert after["latest_sync_seq"] > before["latest_sync_seq"]
+            # Without Logos nothing syncs, so nothing is recorded.
+            assert (after["sync_events_count"] > 0) is expect_mode
+            assert (after["latest_sync_seq"] > 0) is expect_mode
             assert after["deferred_events_count"] == 0
             assert after["tombstones_count"] == 0
             assert after["blob_refs_count"] == 0

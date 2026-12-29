@@ -20,6 +20,7 @@ from backend.sync_fold import (
     collect_descendant_sync_uids,
     emit_local_hard_delete,
     emit_local_upsert,
+    enable_sync_capture,
 )
 from backend.vault import init_vault
 
@@ -51,11 +52,19 @@ def _settings(tmp_path: Path, name: str, **overrides) -> Settings:
     return Settings(**kwargs)
 
 
-def _live_vault(tmp_path: Path, name: str, **overrides) -> Settings:
+def _live_vault(
+    tmp_path: Path, name: str, *, sync: bool = True, **overrides
+) -> Settings:
     """A materialized, empty, synthetic vault (0700 dirs + schema)."""
     settings = _settings(tmp_path, name, **overrides)
     init_vault(Path(settings.data_dir))
     init_db(settings.db_path)
+    if sync:
+        conn = get_connection(settings.db_path)
+        try:
+            enable_sync_capture(conn)
+        finally:
+            conn.close()
     return settings
 
 
@@ -959,3 +968,110 @@ def test_sync_events_max_bytes_counts_utf8_bytes_for_multibyte_text(
     assert [event["event_id"] for event in collected] == [
         event["event_id"] for event in full
     ]
+
+
+# ---------------------------------------------------------------------------
+# A KinDesk that never syncs records nothing
+# ---------------------------------------------------------------------------
+
+_SYNC_LOG_TABLES = (
+    "sync_events",
+    "sync_field_clocks",
+    "sync_tombstones",
+    "sync_extraction_runs",
+    "sync_extraction_rows",
+)
+
+
+def _count(settings: Settings, table: str) -> int:
+    conn = get_connection(settings.db_path)
+    try:
+        return conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+    finally:
+        conn.close()
+
+
+def test_a_vault_that_never_syncs_records_no_changes(tmp_path: Path) -> None:
+    settings = _live_vault(tmp_path, "vault-plain", sync=False)
+    browser = _browser(settings)
+    try:
+        member = _ok(browser.post("/api/members", json={"name": "Synthetic One"}), 201)["id"]
+        base = f"/api/members/{member}"
+        med = _ok(browser.post(f"{base}/medications", json={"name": "Samplemed"}), 201)
+        _ok(browser.patch(f"{base}/medications/{med['id']}", json={"dose": "5 mg"}))
+        _ok(browser.delete(f"{base}/medications/{med['id']}"))
+        _ok(browser.post(f"{base}/allergies", json={"substance": "Synthetic pollen"}), 201)
+        gone = _ok(browser.post("/api/members", json={"name": "Synthetic Two"}), 201)["id"]
+        _ok(browser.delete(f"/api/members/{gone}"))
+    finally:
+        browser.__exit__(None, None, None)
+
+    for table in _SYNC_LOG_TABLES:
+        assert _count(settings, table) == 0, table
+    # Rows still get their permanent id, so sync can start later.
+    conn = get_connection(settings.db_path)
+    try:
+        assert conn.execute("SELECT sync_uid FROM allergies").fetchone()[0]
+    finally:
+        conn.close()
+
+
+def test_sync_started_later_carries_old_rows_and_edits_made_while_off(
+    tmp_path: Path,
+) -> None:
+    plain = _live_vault(tmp_path, "vault-a", sync=False)
+    logos = _settings(tmp_path, "vault-a", logos_mode=True)
+
+    def edit(settings: Settings, work) -> None:
+        client = TestClient(create_app(settings), base_url="http://127.0.0.1:8770")
+        with client:
+            _ok(client.post("/api/auth/login", json={"passphrase": TEST_PASSPHRASE}))
+            work(client)
+
+    ids: dict = {}
+
+    def before_sync(client) -> None:
+        ids["member"] = _ok(
+            client.post("/api/members", json={"name": "Synthetic One"}), 201
+        )["id"]
+        base = f"/api/members/{ids['member']}"
+        ids["med"] = _ok(
+            client.post(f"{base}/medications", json={"name": "Samplemed", "dose": "5 mg"}), 201
+        )["id"]
+        ids["old"] = _ok(
+            client.post(f"{base}/allergies", json={"substance": "Synthetic pollen"}), 201
+        )["id"]
+
+    def change(dose: str):
+        def work(client) -> None:
+            base = f"/api/members/{ids['member']}"
+            _ok(client.patch(f"{base}/medications/{ids['med']}", json={"dose": dose}))
+
+        return work
+
+    def delete_old(client) -> None:
+        _ok(client.delete(f"/api/members/{ids['member']}/allergies/{ids['old']}"))
+
+    edit(plain, before_sync)
+    assert _count(plain, "sync_events") == 0
+
+    # Logos mode starts: the core asks for genesis, and a peer gets everything.
+    edit(logos, change("10 mg"))
+    ctl = _control(logos)
+    _ok(ctl.post("/sync/genesis", headers=AUTH))
+    peer = _live_vault(tmp_path, "vault-b", sync=False)
+    _apply(_control(peer), _pull_all(ctl))
+    assert _state(peer) == _state(logos)
+    assert _state(peer)["tables"]["medications"]
+    assert _state(peer)["tables"]["allergies"]
+
+    # The same vault opened without Logos keeps recording, so nothing is lost.
+    edit(plain, change("20 mg"))
+    edit(plain, delete_old)
+    edit(logos, change("30 mg"))
+    ctl = _control(logos)
+    _ok(ctl.post("/sync/genesis", headers=AUTH))
+    _apply(_control(peer), _pull_all(ctl))
+    assert _state(peer) == _state(logos)
+    assert not _state(peer)["tables"]["allergies"]
+    assert "30 mg" in json.dumps(_state(peer)["tables"]["medications"])

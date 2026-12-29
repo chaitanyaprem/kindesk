@@ -2635,7 +2635,7 @@ def test_reextract_from_not_analyzed_completes(app, settings, passphrase):
 
 def test_not_analyzed_status_syncs_to_second_vault(app, settings, passphrase, tmp_path):
     from backend.db import get_connection, init_db
-    from backend.sync_fold import apply_sync_events, list_sync_events
+    from backend.sync_fold import apply_sync_events, enable_sync_capture, list_sync_events
     from backend.vault import init_vault
 
     router, _ = make_failover_router(
@@ -2649,6 +2649,9 @@ def test_not_analyzed_status_syncs_to_second_vault(app, settings, passphrase, tm
     app.state.llm_router = router
     app.state.ingestion_worker.llm_router = router
     with TestClient(app) as client:
+        conn = get_connection(settings.db_path)
+        enable_sync_capture(conn)
+        conn.close()
         assert client.post("/api/auth/login", json={"passphrase": passphrase}).status_code == 200
         member_id = create_member(client)
         resp = upload(

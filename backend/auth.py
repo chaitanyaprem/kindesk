@@ -134,8 +134,13 @@ class SameOriginMutationMiddleware(BaseHTTPMiddleware):
 
 def _mutation_is_same_origin(request: Request) -> bool:
     fetch_site = request.headers.get("sec-fetch-site")
-    if fetch_site is not None and fetch_site.strip().lower() not in _ALLOWED_FETCH_SITES:
-        return False
+    if fetch_site is not None:
+        site = fetch_site.strip().lower()
+        if site == "same-origin":
+            # Set by the browser itself, so it holds even when a proxy rewrote Host.
+            return True
+        if site not in _ALLOWED_FETCH_SITES:
+            return False
 
     origin = request.headers.get("origin")
     if origin is None:

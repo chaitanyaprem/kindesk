@@ -14,7 +14,6 @@ MIN_PASSPHRASE_LENGTH = 8
 # pydantic's full boolean truthy set — anything narrower would let ``KINDESK_LOGOS_MODE=t``
 # (or ``y``) through while still reading a stray ``.env``.
 _TRUTHY_VALUES = frozenset({"1", "t", "true", "y", "yes", "on"})
-_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 _DOTENV_SUPPRESSION_ENV = ("KINDESK_DISABLE_DOTENV", "KINDESK_LOGOS_MODE")
 _DOTENV_SUPPRESSION_FIELDS = ("disable_dotenv", "logos_mode")
 
@@ -126,7 +125,8 @@ class Settings(BaseSettings):
         configured = [entry.strip() for entry in self.allowed_hosts.split(",") if entry.strip()]
         if configured:
             return ["*"] if "*" in configured else configured
-        if self.logos_mode or self.host in _LOOPBACK_HOSTS:
+        if self.logos_mode:
             return ["localhost", "127.0.0.1", "[::1]"]
-        # Default 0.0.0.0 LAN/VPN installs keep working unless the operator opts in.
+        # KINDESK_HOST says nothing about the public name: a proxy in front of a
+        # loopback install forwards its own. Self-hosters opt in instead.
         return []

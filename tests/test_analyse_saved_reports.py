@@ -838,6 +838,7 @@ def _pull(source_db, target_db, target_dir, after: int) -> int:
 
 def test_analysis_on_one_device_reaches_the_other(app, settings, passphrase, tmp_path):
     from backend.db import get_connection, init_db
+    from backend.sync_fold import enable_sync_capture
     from backend.vault import init_vault
 
     other = tmp_path / "other-device"
@@ -857,6 +858,9 @@ def test_analysis_on_one_device_reaches_the_other(app, settings, passphrase, tmp
     router = FakeAnalysisRouter(probes={"primary": {"status": "online"}})
     wire(app, router)
     with TestClient(app) as client:
+        conn = get_connection(settings.db_path)
+        enable_sync_capture(conn)
+        conn.close()
         login(client, passphrase)
         member_id = create_member(client)
         doc_id = upload_waiting(client, member_id)

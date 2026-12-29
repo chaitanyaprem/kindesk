@@ -210,11 +210,8 @@ def test_effective_host_and_allowed_hosts() -> None:
         "127.0.0.1",
         "[::1]",
     ]
-    assert Settings(host="127.0.0.1").effective_allowed_hosts == [
-        "localhost",
-        "127.0.0.1",
-        "[::1]",
-    ]
+    # Behind a proxy a loopback install still receives the public name.
+    assert Settings(host="127.0.0.1").effective_allowed_hosts == []
     assert Settings(allowed_hosts=" kindesk.lan , 127.0.0.1 ,").effective_allowed_hosts == [
         "kindesk.lan",
         "127.0.0.1",
@@ -270,6 +267,21 @@ def test_default_lan_install_keeps_no_host_filter(tmp_path: Path) -> None:
     settings = _make_settings(tmp_path)
     with TestClient(create_app(settings)) as client:
         assert client.get("/api/health", headers={"Host": "evil.example"}).status_code == 200
+
+
+@pytest.mark.parametrize("host", ["0.0.0.0", "127.0.0.1"])
+def test_self_hosted_sign_in_works_behind_a_proxy(tmp_path: Path, host: str) -> None:
+    settings = _make_settings(tmp_path, host=host)
+    public = {"Origin": "https://kindesk.example", "Sec-Fetch-Site": "same-origin"}
+    with TestClient(create_app(settings)) as client:
+        # Caddy and Tailscale forward the public Host; nginx rewrites it by default.
+        for forwarded in ("kindesk.example", "127.0.0.1:8770"):
+            resp = client.post(
+                "/api/auth/login",
+                json={"passphrase": settings.auth_passphrase},
+                headers={**public, "Host": forwarded},
+            )
+            assert resp.status_code == 200, forwarded
 
 
 # ---------------------------------------------------------------------------

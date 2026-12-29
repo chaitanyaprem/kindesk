@@ -676,9 +676,12 @@ async def test_router_http_client_does_not_follow_redirects(settings):
 
 def test_ai_server_choice_stays_on_this_device(settings, passphrase):
     from backend.db import get_connection
-    from backend.sync_fold import list_sync_events
+    from backend.sync_fold import enable_sync_capture, list_sync_events
 
     with TestClient(create_app(settings)) as client:
+        conn = get_connection(settings.db_path)
+        enable_sync_capture(conn)
+        conn.close()
         login(client, passphrase)
         create_member(client)
         body = {"url": "http://10.0.0.20:11434", "model": "synthetic", "vision": True}

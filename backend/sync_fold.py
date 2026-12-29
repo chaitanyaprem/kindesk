@@ -77,6 +77,8 @@ __all__ = [
     "compare_clocks",
     "backfill_sync_uids",
     "canonical_json",
+    "enable_sync_capture",
+    "sync_in_use",
     "is_demo_entity",
     "emit_genesis_events",
     "apply_sync_events",
@@ -237,6 +239,7 @@ _HLC_RE = re.compile(r"^(\d{16})-(\d{6})-([A-Za-z0-9_.:-]{1,64})$")
 
 _DEVICE_ID_KEY = "device_id"
 _LAST_HLC_KEY = "last_hlc"
+_CAPTURE_KEY = "capture"
 
 
 def format_hlc(wall_ms: int, counter: int, device_id: str) -> str:
@@ -301,6 +304,32 @@ def ensure_device_id(conn: sqlite3.Connection, *, commit: bool = True) -> str:
     if commit:
         conn.commit()
     return _get_meta(conn, _DEVICE_ID_KEY) or ""
+
+
+def enable_sync_capture(conn: sqlite3.Connection, *, commit: bool = True) -> None:
+    """Start recording local changes in this vault. It stays on for good."""
+    conn.execute(
+        "INSERT OR IGNORE INTO sync_meta(key, value) VALUES (?, '1')", (_CAPTURE_KEY,)
+    )
+    if commit:
+        conn.commit()
+
+
+def sync_in_use(conn: sqlite3.Connection) -> bool:
+    """True once this vault has run in Logos mode or holds sync history.
+
+    A KinDesk that never syncs records nothing, so its vault does not keep a second
+    copy of every record. When sync starts, ``emit_genesis_events`` adds the rows
+    that already exist; from then on a missed change would never reach a peer.
+    """
+    return (
+        conn.execute(
+            "SELECT EXISTS(SELECT 1 FROM sync_meta WHERE key = ?)"
+            " OR EXISTS(SELECT 1 FROM sync_events)",
+            (_CAPTURE_KEY,),
+        ).fetchone()[0]
+        == 1
+    )
 
 
 def hlc_tick(conn: sqlite3.Connection, *, commit: bool = True) -> str:
@@ -2192,6 +2221,7 @@ def apply_sync_events(
     allow_demo: bool = False,
 ) -> dict:
     """Fold a batch of events into the vault. Never raises for a bad event."""
+    enable_sync_capture(conn)
     fold = _Fold(conn, Path(data_dir) if data_dir is not None else None, allow_demo)
     now_ms = int(time.time() * 1000)
     had_hard_delete = False
@@ -2363,6 +2393,7 @@ def _genesis_payload(
 
 def emit_genesis_events(conn: sqlite3.Connection, *, include_demo: bool = False) -> int:
     """Emit one idempotent genesis event per existing row. Returns new events."""
+    enable_sync_capture(conn)
     backfill_sync_uids(conn)
     device = ensure_device_id(conn)
     emitted = 0
@@ -2877,7 +2908,7 @@ def emit_local_upsert(
     meta, row, uid = _row_with_uid(conn, table, local_pk, commit=False)
     if meta is None or row is None or uid is None:
         return None
-    if is_demo_entity(conn, table, row):
+    if is_demo_entity(conn, table, row) or not sync_in_use(conn):
         return None
     payload = _genesis_payload(conn, meta, row)
     if extraction_run_id:
@@ -2915,7 +2946,7 @@ def emit_local_patch(
     meta, row, uid = _row_with_uid(conn, table, local_pk, commit=False)
     if meta is None or row is None or uid is None:
         return None
-    if not meta.patchable or is_demo_entity(conn, table, row):
+    if not meta.patchable or is_demo_entity(conn, table, row) or not sync_in_use(conn):
         return None
     wanted = {str(name) for name in changed_fields or ()}
     wanted.add("updated_at")  # a local write always stamps it
@@ -2951,6 +2982,8 @@ def emit_local_delete(
     """Emit an ``entity.delete`` tombstone for a row the caller already removed."""
     if not sync_uid or table not in TABLE_META or is_demo:
         return None
+    if not sync_in_use(conn):
+        return None
     event_id, hlc = _emit(conn, "entity.delete", {"table": table, "sync_uid": sync_uid})
     _put_tombstone(conn, table, sync_uid, hlc, event_id, 0)
     if commit:
@@ -2974,6 +3007,8 @@ def emit_local_hard_delete(
     log behind a swallowed exception.
     """
     if not sync_uid or table not in ("members", "documents") or is_demo:
+        return None
+    if not sync_in_use(conn):
         return None
     payload = {"table": table, "sync_uid": sync_uid}
     event_id, hlc = _emit(conn, "hard_delete", payload)
@@ -3024,7 +3059,7 @@ def emit_local_link_upsert(
 ) -> str | None:
     """Emit a ``link.upsert`` for a freshly attached document."""
     join = JOIN_META.get(join_table)
-    if join is None:
+    if join is None or not sync_in_use(conn):
         return None
     parent_uid, document_uid = resolve_link_uids(
         conn, join_table, parent_local_id, document_local_id
@@ -3066,7 +3101,7 @@ def emit_local_link_delete(
 ) -> str | None:
     """Emit a ``link.delete`` for a detached document."""
     join = JOIN_META.get(join_table)
-    if join is None or is_demo:
+    if join is None or is_demo or not sync_in_use(conn):
         return None
     if not parent_sync_uid or not document_sync_uid:
         return None
@@ -3109,7 +3144,7 @@ def emit_local_extraction_completed(
     )
     if not document_uid or not extraction_run_id:
         return None
-    if _document_is_demo(conn, document_local_id):
+    if _document_is_demo(conn, document_local_id) or not sync_in_use(conn):
         return None
     payload = {
         "document_sync_uid": document_uid,
