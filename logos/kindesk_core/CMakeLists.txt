@@ -271,6 +271,7 @@ set(KINDESK_PAIRING_TESTS
   test_revoked_joiner_refused
   test_parser_rejects_without_crash
   test_controller_end_to_end_and_sync
+  test_lost_done_is_resent_without_the_screen
   test_lock_mid_pairing_wipes_session
   test_code_starting_with_kdp_parses_bare
   test_host_confirm_before_sas_refused
