@@ -238,7 +238,7 @@ function SearchHitList({
 const STAGE_LABEL: Record<string, string> = {
   queued: 'Queued in your local vault',
   recovering: 'Recovering interrupted job',
-  extracting: 'MedGemma 2 is reading the pages',
+  extracting: 'Your AI server is reading the pages',
   normalizing: 'Normalizing biomarkers (LOINC · UCUM)',
   done: 'Done',
   failed: 'Extraction failed',
@@ -3148,8 +3148,7 @@ export function ReportsStudioView(props: Props) {
                   />
                 </div>
                 <p className="mt-2 text-xs text-ink3">
-                  MedGemma 2 extracts everything locally — the panel will refresh automatically
-                  when it finishes.
+                  This page refreshes by itself when it finishes.
                 </p>
               </div>
             )}
@@ -3519,12 +3518,12 @@ export function ReportsStudioView(props: Props) {
                   }}
                 >
                   <p className="text-[11px] font-semibold uppercase tracking-[0.18em] text-sage">
-                    Plain-English Visual Walkthrough (MedGemma 2)
+                    Plain-English Visual Walkthrough
                   </p>
                   <p className="mt-2 text-[15px] leading-relaxed">
                     {doc.summary ??
                       (IN_PROGRESS[doc.status]
-                        ? 'MedGemma 2 is examining the image locally…'
+                        ? 'Your AI server is examining the image…'
                         : 'No walkthrough available for this scan.')}
                   </p>
                 </div>
@@ -3548,7 +3547,7 @@ export function ReportsStudioView(props: Props) {
                 {doc.reasoning_trace && (
                   <details key={doc.id} className="kd-card p-0">
                     <summary className="cursor-pointer select-none p-5 text-sm font-medium">
-                      MedGemma 2 step-by-step reasoning trace (&lt;|think|&gt;)
+                      Step-by-step reasoning trace (&lt;|think|&gt;)
                     </summary>
                     <pre className="overflow-x-auto whitespace-pre-wrap border-t border-line p-5 font-mono text-[11px] leading-relaxed text-ink3">
                       {doc.reasoning_trace}

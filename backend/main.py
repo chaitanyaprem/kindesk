@@ -13,6 +13,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from .ai_server import load_ai_server
 from .auth import HandoffTokenStore, SameOriginMutationMiddleware, SecurityHeadersMiddleware
 from .backup import sweep_stale_snapshots
 from .config import DEFAULT_AUTH_PASSPHRASE, MIN_PASSPHRASE_LENGTH, Settings
@@ -125,6 +126,8 @@ async def engine_lifespan(settings: Settings, state_target: EngineRuntime) -> As
         except Exception:  # noqa: BLE001 — recovery hygiene is best-effort
             _LOGGER.warning("startup file-incoming sweep failed", exc_info=True)
         seed_guidelines_fts(conn)
+        # This device's own AI server choice, if one was saved in Settings.
+        state_target.llm_router.apply_ai_server(load_ai_server(conn))
     finally:
         conn.close()
     state_target.started_at = time.monotonic()

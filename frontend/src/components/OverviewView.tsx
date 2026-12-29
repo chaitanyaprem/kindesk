@@ -462,7 +462,7 @@ export function OverviewView(props: Props) {
         ) : (
           <p className="kd-card mt-3 p-5 text-sm text-ink2">
             No lab results saved yet for {first}. Drop a lab PDF or prescription above and
-            MedGemma 2 will extract the biomarkers right here — entirely locally.
+            your AI server will extract the biomarkers right here.
           </p>
         )}
       </section>

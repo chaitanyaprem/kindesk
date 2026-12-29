@@ -5,6 +5,8 @@
  */
 
 import type {
+  AiServerConfig,
+  AiServerTestResult,
   Allergy,
   AnalysisOverview,
   AllergyCreateBody,
@@ -593,6 +595,17 @@ export const documentEventsUrl = (memberId: string, docId: string) =>
 // ---------------------------------------------------------------------------
 
 export const getSystemStatus = () => request<SystemStatus>('/api/system/status')
+
+export const getAiServer = () => request<AiServerConfig>('/api/system/ai-server')
+
+export const testAiServer = (url: string) =>
+  request<AiServerTestResult>('/api/system/ai-server/test', jsonInit('POST', { url }))
+
+export const saveAiServer = (body: { url: string; model: string; vision: boolean }) =>
+  request<AiServerConfig>('/api/system/ai-server', jsonInit('PUT', body))
+
+export const clearAiServer = () =>
+  request<AiServerConfig>('/api/system/ai-server', { method: 'DELETE' })
 
 export const resetDemoFamily = () =>
   request<DemoResetResult>('/api/system/demo/reset', { method: 'POST' })

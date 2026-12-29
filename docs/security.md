@@ -27,6 +27,13 @@ against, what it deliberately does not, and how to deploy it safely.
 development; the app logs a warning when it is combined with a non-loopback host. Never enable
 it on an exposed deployment.
 
+**AI server address rule.** The in-app AI server setting only accepts `http`/`https` URLs whose
+host resolves exclusively to loopback, RFC 1918 private ranges, IPv6 ULA (`fc00::/7`), or
+Tailscale (`100.64.0.0/10`); IPv4-mapped IPv6 addresses are unwrapped first, and link-local,
+unspecified, multicast, and public addresses are refused. The check is repeated before every use
+of a setting-defined primary tier (`private_only`), so a hostname that later resolves elsewhere
+is treated as an unreachable server. Environment-configured tiers are not checked.
+
 ## 3. Data at rest
 
 - The vault is **plaintext SQLite** plus uploaded files under `KINDESK_DATA_DIR`.

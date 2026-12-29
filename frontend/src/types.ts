@@ -898,6 +898,20 @@ export interface SystemStatus {
   logos?: LogosStatus
 }
 
+export interface AiServerConfig {
+  custom: boolean
+  url: string
+  model: string
+  vision: boolean
+}
+
+export interface AiServerTestResult {
+  ok: boolean
+  url?: string
+  models?: string[]
+  error?: string
+}
+
 // ---------------------------------------------------------------------------
 // Demo family (routers/system.py demo endpoints)
 // ---------------------------------------------------------------------------

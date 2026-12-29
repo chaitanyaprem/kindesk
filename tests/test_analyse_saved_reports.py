@@ -443,6 +443,34 @@ def test_fallback_missing_model_reports_model_missing_and_409(
         assert status["document"]["status"] == "not_analyzed"
 
 
+def test_own_server_without_the_chosen_model_reports_model_missing(
+    app, settings, passphrase
+):
+    own = LLMTier(
+        name="primary",
+        label="Your AI server",
+        base_url="http://10.0.0.9:9000/v1",
+        model="not-installed",
+        connect_timeout=1.0,
+        private_only=True,
+    )
+    router = FakeAnalysisRouter(
+        tiers=[own, make_tier("fallback", supports_vision=False)],
+        probes={"primary": {"status": "online", "model_available": False}},
+    )
+    wire(app, router)
+    with TestClient(app) as client:
+        login(client, passphrase)
+        member_id = create_member(client)
+        upload_waiting(client, member_id)
+        assert client.get(f"/api/members/{member_id}/analysis").json() == {
+            "waiting": 1,
+            "ready": 0,
+            "reason": "model_missing",
+            "model": "not-installed",
+        }
+
+
 def test_no_server_online_reports_no_server_and_409(app, settings, passphrase):
     router = FakeAnalysisRouter(probes={})
     wire(app, router)

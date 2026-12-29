@@ -61,6 +61,7 @@ These rules override convenience. A change that breaks one of them is not mergea
 | --- | --- |
 | `backend/main.py` | App factory, lifespan (vault + schema + guideline seed + worker), CSP middleware, single-port SPA serving with traversal guard |
 | `backend/config.py` | `Settings` — every `KINDESK_*` environment variable |
+| `backend/ai_server.py` | Per-device AI server setting (`app_settings`), URL normalization, private-network address check |
 | `backend/vault.py` | `umask(0o077)`, `0700` dirs, `0600` private file writes, member file dirs |
 | `backend/db.py` | Schema, migrations, connections (WAL + foreign keys), FTS5 sync, condition/document linkage helpers |
 | `backend/auth.py` | Passphrase check, signed `HttpOnly` session cookie, `require_auth`, `SecurityHeadersMiddleware` |
@@ -77,11 +78,11 @@ These rules override convenience. A change that breaks one of them is not mergea
 | `backend/demo_seed.py` | 100% synthetic demo family (reset / clear) |
 | `backend/routers/` | HTTP surface: `auth`, `members`, `documents`, `dicom`, `scenarios`, `labs`, `clinical`, `chat`, `timeline`, `system` |
 | `frontend/src/App.tsx` | History-API routing (`/`, `/timeline`, `/reports`, `/labs`, `/profile`, `/ask`, `/print-brief/:memberId`) |
-| `frontend/src/components/` | Views: `OverviewView`, `TimelineView`, `ReportsStudioView`, `LabsView`, `ClinicalProfileView`, `AskKinDeskView`, `PrintBriefView`, `DicomViewport`, plus `LoginGate`, `Header`, `NavBar`, `SettingsModal`, `MemberModal`, `UploadModal`, `Crest` |
+| `frontend/src/components/` | Views: `OverviewView`, `TimelineView`, `ReportsStudioView`, `LabsView`, `ClinicalProfileView`, `AskKinDeskView`, `PrintBriefView`, `DicomViewport`, plus `LoginGate`, `Header`, `NavBar`, `SettingsModal`, `AiServerSettings`, `MemberModal`, `UploadModal`, `Crest` |
 | `frontend/src/lib/` | `api.ts` (typed fetch + SSE helpers), `format.ts`, `theme.ts` |
 | `scripts/kindesk.service.template` | systemd **user** unit template (`UMask=0077`, private `TMPDIR`) |
 | `scripts/run_e2e_smoke.py` | Live E2E smoke against a running server — synthetic data only |
-| `tests/` | Offline pytest suite (`conftest.py` + 17 test modules) |
+| `tests/` | Offline pytest suite (`conftest.py` + 18 test modules) |
 
 ## 4. Development, Test & Build Commands
 
@@ -89,7 +90,7 @@ These rules override convenience. A change that breaks one of them is not mergea
 # Backend deps (editable install; add [dev] to run tests)
 python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
 
-# Backend tests — 386 tests, fully offline, synthetic data only
+# Backend tests — 434 tests, fully offline, synthetic data only
 .venv/bin/pytest -q
 
 # Frontend build (TypeScript project build + Vite bundle -> frontend/dist)

@@ -184,7 +184,7 @@ export function PrintBriefView({ memberId, onBack }: Props) {
               <div className="text-right text-[11px] leading-relaxed text-[#6F7873]">
                 <p className="font-semibold text-[#2D6A5B]">Generated Locally</p>
                 <p>{fmtDate(brief.generated_date)}</p>
-                <p>100% local · MedGemma 2</p>
+                <p>Made with KinDesk on your own devices</p>
               </div>
             </header>
 
