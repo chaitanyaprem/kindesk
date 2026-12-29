@@ -3067,6 +3067,15 @@ AutoSyncOutcome HouseholdController::autoSyncTick(SyncStats& stats_out,
     std::string poll_error;
     const std::size_t polled_before = transport_->pollIncoming(&poll_error);
 
+    // A device that has just joined stops polling `pairingStatus` as soon as it
+    // is done. If the other device missed that answer it repeats the invite, and
+    // only this worker is left to answer again (at most kPairingMaxDoneResends).
+    if (pairing_joiner_ != nullptr) {
+        std::vector<std::vector<std::uint8_t>> pairing_frames;
+        (void)drivePairingLocked(steadyNowMs(), pairing_frames);
+        publishPairingFramesLocked(pairing_frames);
+    }
+
     // A frame whose apply stage failed transiently (the engine was unreachable)
     // is retried before `pullAndBroadcastLocalChanges`, which itself fails closed
     // while the engine is down. A fresh enqueue makes this pass eligible; the

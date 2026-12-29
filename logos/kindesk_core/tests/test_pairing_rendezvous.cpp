@@ -18,6 +18,7 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "crypto.hpp"
@@ -742,6 +743,65 @@ void test_controller_end_to_end_and_sync() {
 
 // --------------------------------------------------- 12. lock wipes session --
 
+/// The new device's screen stops polling once it says "Paired", so a lost DONE
+/// must be answered again by its background sync worker, not by `pairingStatus`.
+void test_lost_done_is_resent_without_the_screen() {
+    TempDir scratch("/tmp/kd-a4-lost-done-XXXXXX");
+    REQUIRE(!scratch.path().empty());
+    kindesk::InMemoryMessagingBus bus;
+    auto transport_a = bus.attachPeer("peer-a");
+    auto transport_b = bus.attachPeer("peer-b");
+    LocalDirStorageAdapter storage(scratch.path() + "/storage");
+    const auto make_config = [&](const std::string& name) {
+        HouseholdControllerConfig config;
+        config.state_dir = scratch.path() + "/state-" + name;
+        config.kdf_iterations = kindesk::kMinPassphraseKdfIterations;
+        config.session_idle_timeout_ms = 3'600'000;
+        return config;
+    };
+    HouseholdController controller_a(make_config("a"), nullptr, &storage, transport_a.get());
+    HouseholdController controller_b(make_config("b"), nullptr, &storage, transport_b.get());
+    std::string token_a;
+    std::string token_b;
+    std::string recovery_phrase;
+    std::string wrap_a;
+    std::string error;
+    REQUIRE(controller_a.initializeHousehold(kPassphrase, token_a, recovery_phrase, wrap_a, error));
+    kindesk::wipeString(recovery_phrase);
+    REQUIRE(controller_b.prepareJoinerIdentity(kPassphrase, token_b, error));
+    std::string code;
+    std::string link;
+    std::uint64_t expires_in = 0;
+    REQUIRE(controller_a.startPairingHost(token_a, code, link, expires_in, error));
+    REQUIRE(controller_b.joinPairingByCode(token_b, code, error));
+    PairingStatus status_a;
+    PairingStatus status_b;
+    for (int i = 0; i < 50 && !(status_a.state == "sas_shown" && status_b.state == "sas_shown");
+         ++i) {
+        REQUIRE(controller_a.pairingStatus(token_a, status_a, error));
+        REQUIRE(controller_b.pairingStatus(token_b, status_b, error));
+    }
+    REQUIRE(controller_b.confirmPairingSas(token_b, true, error));
+    REQUIRE(controller_a.confirmPairingSas(token_a, true, error));
+    REQUIRE(controller_a.pairingStatus(token_a, status_a, error));
+    REQUIRE(status_a.state == "invite_sent");
+
+    bus.setPeerOnline("peer-a", false);  // the DONE goes nowhere
+    REQUIRE(controller_b.pairingStatus(token_b, status_b, error));
+    REQUIRE(status_b.state == "done");
+    bus.setPeerOnline("peer-a", true);
+    REQUIRE(controller_a.pairingStatus(token_a, status_a, error));
+    CHECK(status_a.state == "invite_sent");
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(kindesk::kPairingRetransmitMs + 100));
+    REQUIRE(controller_a.pairingStatus(token_a, status_a, error));  // repeats the invite
+    kindesk::SyncStats stats;
+    bool online = false;
+    (void)controller_b.autoSyncTick(stats, online, error);
+    REQUIRE(controller_a.pairingStatus(token_a, status_a, error));
+    CHECK(status_a.state == "done");
+}
+
 void test_lock_mid_pairing_wipes_session() {
     TempDir scratch("/tmp/kd-a4-pairing-lock-XXXXXX");
     REQUIRE(!scratch.path().empty());
@@ -914,6 +974,8 @@ const TestCase kTests[] = {
     {"test_revoked_joiner_refused", &test_revoked_joiner_refused},
     {"test_parser_rejects_without_crash", &test_parser_rejects_without_crash},
     {"test_controller_end_to_end_and_sync", &test_controller_end_to_end_and_sync},
+    {"test_lost_done_is_resent_without_the_screen",
+     &test_lost_done_is_resent_without_the_screen},
     {"test_lock_mid_pairing_wipes_session", &test_lock_mid_pairing_wipes_session},
     {"test_code_starting_with_kdp_parses_bare", &test_code_starting_with_kdp_parses_bare},
     {"test_host_confirm_before_sas_refused", &test_host_confirm_before_sas_refused},

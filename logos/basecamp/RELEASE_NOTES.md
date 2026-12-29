@@ -7,6 +7,7 @@ KinDesk keeps a household's medical records on your own computers, inside Logos 
 - **Save a backup file.** One encrypted file that, with your recovery phrase, restores everything on a new computer.
 - **Works without an AI server.** Reports are saved and readable, and can be analysed later.
 - **Locking the vault clears an open browser tab.**
+- **Pairing is more reliable.** A new device now gets everything added before it was paired. In v0.4.0 it could miss those records until Basecamp was restarted. Pairing also no longer gets stuck when the new device answers first.
 - The Basecamp panel shows a newer backup from another device straight away, and hides a pairing code once it has been used.
 
 ## Upgrade or install
