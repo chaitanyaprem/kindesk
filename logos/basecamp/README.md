@@ -114,8 +114,8 @@ Scan studies over 200 MB are not copied until you open them on the other device 
 
 ### Back up and restore
 
-17. In **Encrypted Backup & Restore**, click **Save Backup File**. It goes to your Downloads folder. Copy it to another computer or a USB drive. A paired device may ask for your recovery phrase first.
-18. To try a restore, delete a report in the browser. Then expand **Restore from Backup**, choose **From a file**, pick the file, paste the 24 words, and click **Restore from Backup** twice. **This replaces everything in KinDesk on that device with the backup.**
+17. In **Encrypted Backup & Restore**, click **Save Backup File**. It goes to your Downloads folder. Copy it to another computer or a USB drive. A paired device asks for your recovery phrase the first time: paste it and click **Save with phrase**.
+18. To try a restore, delete a report in the browser. Then expand **Restore from Backup**, choose **From a file**, pick the file, paste the 24 words, click **Restore from Backup**, and confirm with **Replace everything**. **This replaces everything in KinDesk on that device with the backup.** Your other devices keep their own records and may show different ones.
 19. Click **Start Engine** and open the browser again. The report is back.
 
 On a new computer, install KinDesk, create a household there, and restore the file in the same way with the **old** recovery phrase.

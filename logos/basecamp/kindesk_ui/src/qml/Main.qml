@@ -606,6 +606,10 @@ Item {
             root.lastNote = "Unlock the session first"
             return
         }
+        if (root.saveNeedsPhrase && savePhraseInput.text.trim().length === 0) {
+            root.lastNote = "Enter your 24-word recovery phrase first"
+            return
+        }
         var phrase = root.saveNeedsPhrase ? savePhraseInput.text : ""
         savePhraseInput.text = ""
         var gen = root.sessionGen
@@ -1897,7 +1901,7 @@ Item {
                             height: 34
                             radius: 6
                             color: saveBackupFileArea.pressed ? "#1f6f4a" : "#2f9e6b"
-                            opacity: root.busy || root.lockBusy || !root.unlocked ? 0.45 : 1
+                            opacity: root.busy || root.lockBusy || !root.unlocked || root.saveNeedsPhrase ? 0.45 : 1
                             Text {
                                 id: labelSaveBackupFile
                                 anchors.centerIn: parent
@@ -1908,7 +1912,7 @@ Item {
                             MouseArea {
                                 id: saveBackupFileArea
                                 anchors.fill: parent
-                                enabled: !root.busy && !root.lockBusy && root.unlocked
+                                enabled: !root.busy && !root.lockBusy && root.unlocked && !root.saveNeedsPhrase
                                 onClicked: root.saveBackupFile()
                             }
                         }
@@ -1968,7 +1972,7 @@ Item {
                     Text {
                         width: parent.width
                         visible: root.saveNeedsPhrase
-                        text: "Enter your 24-word recovery phrase, then choose Save Backup File again."
+                        text: "This device needs your 24-word recovery phrase once, because it joined the household instead of creating it."
                         color: "#e0b15a"
                         wrapMode: Text.WordWrap
                         textFormat: Text.PlainText
@@ -1989,6 +1993,55 @@ Item {
                             selectByMouse: true
                             echoMode: TextInput.Password
                             font.pixelSize: 13
+                        }
+                    }
+                    Row {
+                        visible: root.saveNeedsPhrase
+                        spacing: 8
+                        Rectangle {
+                            width: saveWithPhraseLabel.implicitWidth + 22
+                            height: 34
+                            radius: 6
+                            color: saveWithPhraseArea.pressed ? "#1f6f4a" : "#2f9e6b"
+                            opacity: root.busy || root.lockBusy || !root.unlocked ? 0.45 : 1
+                            Text {
+                                id: saveWithPhraseLabel
+                                anchors.centerIn: parent
+                                text: "Save with phrase"
+                                color: "#f4f7f5"
+                                textFormat: Text.PlainText
+                            }
+                            MouseArea {
+                                id: saveWithPhraseArea
+                                anchors.fill: parent
+                                enabled: !root.busy && !root.lockBusy && root.unlocked
+                                onClicked: {
+                                    root.saveBackupFile()
+                                }
+                            }
+                        }
+                        Rectangle {
+                            width: cancelSaveLabel.implicitWidth + 22
+                            height: 34
+                            radius: 6
+                            color: cancelSaveArea.pressed ? "#1f6f4a" : "#244235"
+                            Text {
+                                id: cancelSaveLabel
+                                anchors.centerIn: parent
+                                text: "Cancel"
+                                color: "#f4f7f5"
+                                textFormat: Text.PlainText
+                            }
+                            MouseArea {
+                                id: cancelSaveArea
+                                anchors.fill: parent
+                                enabled: !root.busy && !root.lockBusy
+                                onClicked: {
+                                    savePhraseInput.text = ""
+                                    root.saveNeedsPhrase = false
+                                    root.lastNote = "Backup cancelled"
+                                }
+                            }
                         }
                     }
                     Text {
@@ -2280,7 +2333,66 @@ Item {
                             wrapMode: Text.WordWrap
                             textFormat: Text.PlainText
                         }
+                        Text {
+                            width: parent.width
+                            visible: root.confirmWipeArmed
+                            text: "Replace everything in KinDesk on this device with this backup? Changes made since the backup will be gone from this device. Your other devices keep their own records and may show different ones."
+                            color: "#f4f7f5"
+                            font.bold: true
+                            wrapMode: Text.WordWrap
+                            textFormat: Text.PlainText
+                        }
                         Row {
+                            visible: root.confirmWipeArmed
+                            spacing: 8
+                            Rectangle {
+                                width: confirmRestoreLabel.implicitWidth + 22
+                                height: 34
+                                radius: 6
+                                color: confirmRestoreArea.pressed ? "#7a3b34" : "#a4503f"
+                                opacity: root.busy || root.lockBusy || !root.unlocked ? 0.45 : 1
+                                Text {
+                                    id: confirmRestoreLabel
+                                    anchors.centerIn: parent
+                                    text: "Replace everything"
+                                    color: "#f4f7f5"
+                                    textFormat: Text.PlainText
+                                }
+                                MouseArea {
+                                    id: confirmRestoreArea
+                                    anchors.fill: parent
+                                    enabled: !root.busy && !root.lockBusy && root.unlocked
+                                    onClicked: {
+                                        root.confirmWipeArmed = false
+                                        root.restoreNow()
+                                    }
+                                }
+                            }
+                            Rectangle {
+                                width: cancelRestoreLabel.implicitWidth + 22
+                                height: 34
+                                radius: 6
+                                color: cancelRestoreArea.pressed ? "#1f6f4a" : "#244235"
+                                Text {
+                                    id: cancelRestoreLabel
+                                    anchors.centerIn: parent
+                                    text: "Cancel"
+                                    color: "#f4f7f5"
+                                    textFormat: Text.PlainText
+                                }
+                                MouseArea {
+                                    id: cancelRestoreArea
+                                    anchors.fill: parent
+                                    enabled: !root.busy && !root.lockBusy
+                                    onClicked: {
+                                        root.confirmWipeArmed = false
+                                        root.lastNote = "Restore cancelled. Nothing was changed."
+                                    }
+                                }
+                            }
+                        }
+                        Row {
+                            visible: !root.confirmWipeArmed
                             spacing: 8
                             Rectangle {
                                 width: labelRestore.implicitWidth + 22
@@ -2291,8 +2403,7 @@ Item {
                                 Text {
                                     id: labelRestore
                                     anchors.centerIn: parent
-                                    text: root.restoreInFlight ? "Restoring encrypted backup\u2026"
-                                            : (root.confirmWipeArmed ? "Click again to replace local vault" : "Restore from Backup")
+                                    text: root.restoreInFlight ? "Restoring encrypted backup\u2026" : "Restore from Backup"
                                     color: "#f4f7f5"
                                     textFormat: Text.PlainText
                                 }
@@ -2302,13 +2413,16 @@ Item {
                                     enabled: !root.busy && !root.lockBusy && root.unlocked
                                     onClicked: {
                                         if (root.restoreInFlight) return
-                                        if (!root.confirmWipeArmed) {
-                                            root.confirmWipeArmed = true
-                                            root.lastNote = "Click again to replace this device's local vault with the encrypted backup"
+                                        if (root.restoreFromFileMode && filePathInput.text.trim().length === 0) {
+                                            root.lastNote = "Choose a backup file first"
                                             return
                                         }
-                                        root.confirmWipeArmed = false
-                                        root.restoreNow()
+                                        if (phraseInput.text.trim().length === 0) {
+                                            root.lastNote = "Enter your 24-word recovery phrase first"
+                                            return
+                                        }
+                                        root.confirmWipeArmed = true
+                                        root.lastNote = "Confirm the restore, or cancel"
                                     }
                                 }
                             }
