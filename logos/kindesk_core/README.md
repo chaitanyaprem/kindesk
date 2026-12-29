@@ -1,11 +1,12 @@
-# kindesk_core — Phase-0 Logos launcher & supervisor
+# kindesk_core library
 
 C++20 Logos **core** module that owns the lifecycle of the KinDesk Python engine
 (`python -m backend.launcher`) and talks to it over the private 0600 unix control
 socket defined by `backend/control.py`.
 
-Phase 0 is deliberately tiny: start, stop, status, and a one-time browser login
-handoff. Nothing here reads, returns, or caches vault contents.
+It also holds the household keys, pairing, sync and encrypted backups.
+[`docs/basecamp.md`](../../docs/basecamp.md) describes the whole design. This page covers building
+and testing, and the engine supervisor in detail.
 
 ## Build & test
 
@@ -17,8 +18,7 @@ cmake --build /tmp/kindesk_core_build -j
 ctest --test-dir /tmp/kindesk_core_build --output-on-failure
 ```
 
-No external C++ dependencies: system `cmake` (3.16+) and a C++20 compiler are
-enough. `KINDESK_PYTHON_BIN` and `KINDESK_REPO_ROOT` default to this checkout
+You need `cmake` (3.16+), a C++20 compiler and the OpenSSL 3 headers. `KINDESK_PYTHON_BIN` and `KINDESK_REPO_ROOT` default to this checkout
 (`<repo>/.venv/bin/python`, `<repo>`), and both can be overridden at run time
 with the matching environment variables. `test_real_engine_lifecycle_e2e` starts
 the **real** engine and fails loudly when neither is configured.
@@ -35,7 +35,8 @@ the **real** engine and fails loudly when neither is configured.
 `kindesk_core_lib` is built with `POSITION_INDEPENDENT_CODE ON`, so it links
 into a Logos host shared object.
 
-Registered `ctest` tests (all synthetic, all in throwaway `mkdtemp` vaults):
+The supervisor tests (all synthetic, all in throwaway `mkdtemp` vaults). `ctest -N` lists the
+others, which cover crypto, pairing, sync, files and backups:
 
 | Test | Covers |
 | --- | --- |

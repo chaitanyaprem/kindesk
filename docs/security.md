@@ -62,6 +62,10 @@ is treated as an unreachable server. Environment-configured tiers are not checke
 - **Revoking all sessions.** The signing key is derived from `KINDESK_SESSION_SECRET`, or from
   the passphrase when that is empty. Rotate the secret (or the passphrase) and restart: every
   existing cookie immediately becomes invalid.
+- **Cross-site requests are refused.** A change request that the browser marks as coming from another
+  site gets a `403`. If the browser sends no such mark, its `Origin` must match `Host`.
+- **Host check (optional).** `KINDESK_ALLOWED_HOSTS` limits the names KinDesk answers to, which
+  blocks DNS rebinding. It is off by default when self-hosting and always on in Basecamp.
 - **API docs off by default.** `/docs`, `/redoc`, and `/openapi.json` are absent unless
   `KINDESK_ENABLE_API_DOCS=true`; keep it `false` in production.
 
@@ -116,9 +120,24 @@ Document text is untrusted input, and models are not security boundaries.
   and `X-Frame-Options: DENY`.
 - **Zero external assets**: no CDNs, no web fonts, no `dangerouslySetInnerHTML`. Search
   snippets are rendered with safe `<mark>` elements, never raw HTML.
+- **Nothing from `/api/*` is stored by the browser** (`Cache-Control: no-store`).
 - The SPA fallback resolves static files inside `frontend/dist` only, with a traversal guard.
 
-## 9. Residual risks (honest list)
+## 9. Logos Basecamp edition
+
+This applies only when KinDesk runs inside Logos Basecamp. Details: [`basecamp.md`](basecamp.md).
+
+- Sync messages, file transfers and backups are encrypted before they leave the device. The
+  records on each device are still plaintext, as in section 3.
+- Every paired device holds a full copy. Removing a device stops future updates; it can't erase
+  what that device already has.
+- The 24-word recovery phrase opens every backup, and nobody can replace it if it is lost.
+- Compare the 6-digit number when pairing. It protects you if someone else has seen the code.
+- Once a vault has been used with Logos, its database also keeps a history of changes, with earlier
+  values. Deleting a member or document removes their history too.
+- Other people on the network can see that devices are talking and how much, but not what.
+
+## 10. Residual risks (honest list)
 
 - Anyone with the household passphrase has full access to every member's records — by design,
   for a single-household appliance.
@@ -131,7 +150,7 @@ Document text is untrusted input, and models are not security boundaries.
 - Session cookies are bearer tokens: steal one and you are logged in until it expires or the
   signing secret rotates.
 
-## 10. Reporting a vulnerability
+## 11. Reporting a vulnerability
 
 See [`SECURITY.md`](../SECURITY.md). **Never** attach real medical reports, lab PDFs,
 screenshots of patient data, or any personal health information to a report.

@@ -6,7 +6,7 @@ single source of truth for contributors and AI coding agents. `CLAUDE.md` import
 
 Deeper references: [`docs/architecture.md`](docs/architecture.md),
 [`docs/deploy.md`](docs/deploy.md), [`docs/llm-setup.md`](docs/llm-setup.md),
-[`docs/security.md`](docs/security.md), [`CONTRIBUTING.md`](CONTRIBUTING.md),
+[`docs/security.md`](docs/security.md), [`docs/basecamp.md`](docs/basecamp.md), [`CONTRIBUTING.md`](CONTRIBUTING.md),
 [`SECURITY.md`](SECURITY.md).
 
 ---
@@ -76,13 +76,18 @@ These rules override convenience. A change that breaks one of them is not mergea
 | `backend/guidelines.py` | Curated educational guideline summaries, FTS5 seed + BM25 search |
 | `backend/vaccines.py` | IAP / UIP pediatric and adult immunization schedules, status engine |
 | `backend/demo_seed.py` | 100% synthetic demo family (reset / clear) |
+| `backend/sync_fold.py` | Logos sync: records local changes (only once `sync_in_use()`), merges changes from other devices |
+| `backend/file_sync.py` | Logos sync: file pieces, missing-file state, safe path building |
+| `backend/backup.py` | Consistent snapshots for encrypted backups |
+| `backend/launcher.py`, `backend/control.py` | Logos mode only: browser server + `0600` unix-socket control app |
+| `logos/` | Logos Basecamp edition: C++ core, QML screen, packages, installer. See [`docs/basecamp.md`](docs/basecamp.md) |
 | `backend/routers/` | HTTP surface: `auth`, `members`, `documents`, `dicom`, `scenarios`, `labs`, `clinical`, `chat`, `timeline`, `system` |
 | `frontend/src/App.tsx` | History-API routing (`/`, `/timeline`, `/reports`, `/labs`, `/profile`, `/ask`, `/print-brief/:memberId`) |
 | `frontend/src/components/` | Views: `OverviewView`, `TimelineView`, `ReportsStudioView`, `LabsView`, `ClinicalProfileView`, `AskKinDeskView`, `PrintBriefView`, `DicomViewport`, plus `LoginGate`, `Header`, `NavBar`, `SettingsModal`, `AiServerSettings`, `MemberModal`, `UploadModal`, `Crest` |
 | `frontend/src/lib/` | `api.ts` (typed fetch + SSE helpers), `format.ts`, `theme.ts` |
 | `scripts/kindesk.service.template` | systemd **user** unit template (`UMask=0077`, private `TMPDIR`) |
 | `scripts/run_e2e_smoke.py` | Live E2E smoke against a running server — synthetic data only |
-| `tests/` | Offline pytest suite (`conftest.py` + 18 test modules) |
+| `tests/` | Offline pytest suite (`conftest.py` + 24 test modules) |
 
 ## 4. Development, Test & Build Commands
 
@@ -90,7 +95,7 @@ These rules override convenience. A change that breaks one of them is not mergea
 # Backend deps (editable install; add [dev] to run tests)
 python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
 
-# Backend tests — 434 tests, fully offline, synthetic data only
+# Backend tests — 571 tests, fully offline, synthetic data only
 .venv/bin/pytest -q
 
 # Frontend build (TypeScript project build + Vite bundle -> frontend/dist)

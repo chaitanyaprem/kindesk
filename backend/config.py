@@ -31,7 +31,7 @@ def _dotenv_suppressed(init_kwargs: dict[str, Any]) -> bool:
 
     The Logos core passes configuration explicitly and runs with a controlled CWD,
     so a stray ``.env`` there must never be able to override the engine's settings
-    (docs/logos/logos-architecture-proposal.md §5).
+    (docs/basecamp.md §2).
 
     ``os.environ`` is scanned case-insensitively because pydantic-settings looks env
     vars up case-insensitively too — ``kindesk_logos_mode=true`` suppresses the

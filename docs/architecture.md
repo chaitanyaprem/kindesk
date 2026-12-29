@@ -72,6 +72,7 @@ columns added after a release are applied by `PRAGMA table_info(...)` + `ALTER T
 | `dicom_studies` | DICOM study metadata per document |
 | `dicom_series` | Series metadata (modality, description, instance counts) |
 | `dicom_instances` | Per-instance metadata and on-disk pixel paths |
+| `sync_*`, `blob_refs`, `file_fetch_approvals` | Change history and file state for the Logos Basecamp edition; empty in a KinDesk that never syncs. See [`basecamp.md`](basecamp.md) |
 | `guidelines_fts` | FTS5 virtual table of curated educational guideline summaries |
 | `documents_fts` | FTS5 virtual table over document text, kept in sync on upload, unlock, extraction, patch, delete, and member deletion |
 
@@ -242,9 +243,9 @@ Supporting components: `LoginGate`, `Header`, `NavBar`, `SettingsModal`, `AiServ
 
 ## 9. Tests
 
-`tests/` holds the offline suite (434 tests at the time of writing) covering vault permissions
+`tests/` holds the offline suite (571 tests at the time of writing) covering vault permissions
 and auth, the router and ingestion pipeline, AI server settings, safety/calculators/chat, SPA
 serving, DICOM, TIFF uploads, document workflow, lab trends, FTS5 search, clinical entities,
-scenarios, timeline, conditions, and vaccinations. Every test builds its own throwaway vault with synthetic data;
+scenarios, timeline, conditions, vaccinations, and Logos sync. Every test builds its own throwaway vault with synthetic data;
 `scripts/run_e2e_smoke.py` exercises a **running** server and must also be pointed at a
 throwaway `KINDESK_DATA_DIR`.

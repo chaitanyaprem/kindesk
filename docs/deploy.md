@@ -116,12 +116,30 @@ Tailscale provisions a valid certificate on your tailnet, so phones and laptops 
 over HTTPS without exposing anything publicly. **Do not** use `tailscale funnel` — that
 publishes the vault to the internet.
 
-### Either way
+### nginx
+
+nginx replaces the `Host` header by default. Pass it on, or signing in and saving can fail with
+"cross-origin mutation blocked":
+
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:8770;
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_buffering off;          # ingestion progress + chat tokens
+    client_max_body_size 2g;      # DICOM zips
+}
+```
+
+### Whichever you use
 
 - Set `KINDESK_COOKIE_SECURE=true` so the session cookie carries the `Secure` flag.
 - Keep `--proxy-headers` on `uvicorn` so client IPs (used by login backoff) and scheme
   detection are correct.
 - Keep `KINDESK_ENABLE_API_DOCS=false`.
+- Optional: set `KINDESK_ALLOWED_HOSTS` to the names you open KinDesk with, so requests for any
+  other name are refused.
 
 ## 5. Backup & restore (WAL-safe)
 

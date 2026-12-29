@@ -3,7 +3,7 @@
 Stock uvicorn binds one socket per process, so the Logos engine entry point runs two
 ``uvicorn.Server`` instances against a single :func:`backend.main.engine_lifespan`:
 the browser app on ``127.0.0.1`` (under Logos) and the PHI-free control app on a
-unix socket no other user can open (docs/logos/logos-architecture-proposal.md §2, §5).
+unix socket no other user can open (docs/basecamp.md §2).
 
 Hardening invariants implemented here:
 
