@@ -2563,6 +2563,14 @@ bool HouseholdController::restoreFromBackupFile(
                                     error_out);
 }
 
+bool HouseholdController::prepareForVaultReplacement(std::string& error_out) {
+    std::lock_guard<std::mutex> guard(mu_);
+    // The restored database numbers its events from an older point, so the saved
+    // read position would skip new edits. Reading from the start again is safe:
+    // events the store already holds are not sent twice.
+    return store_ == nullptr || store_->setLastPulledSeq(0, &error_out);
+}
+
 bool HouseholdController::syncPullAndBroadcast(const std::string& session_token,
                                                SyncStats& stats_out, std::string& error_out) {
     std::lock_guard<std::mutex> guard(mu_);

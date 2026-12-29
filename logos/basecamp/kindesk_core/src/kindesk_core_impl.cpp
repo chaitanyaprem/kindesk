@@ -3096,7 +3096,8 @@ std::string KinDeskCoreImpl::restoreLiveVaultLocked(
         (void)removeTree(staged_dir, 0, true, cleanup_error);
         return failJson("the engine could not be stopped; the vault was not changed");
     }
-    if (!kindesk::replaceDirectory(staged_dir, host_->vault_dir, error)) {
+    if (!host_->controller->prepareForVaultReplacement(error) ||
+        !kindesk::replaceDirectory(staged_dir, host_->vault_dir, error)) {
         (void)removeTree(staged_dir, 0, true, cleanup_error);
         return failJson(host_->redactError(error));
     }

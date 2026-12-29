@@ -4109,6 +4109,89 @@ void test_kdk1_adopter_can_immediately_create_backup_and_restore() {
     kindesk::wipeString(token_fresh);
 }
 
+// A restore puts an older database under the same sync store. Edits made after it
+// reuse sequence numbers the store has already read past, so without a reset
+// they would never leave the device.
+void test_edits_after_a_restore_still_sync() {
+    const std::string python = resolveConfigured("KINDESK_PYTHON_BIN", KINDESK_PYTHON_BIN);
+    const std::string repo = resolveConfigured("KINDESK_REPO_ROOT", KINDESK_REPO_ROOT);
+    if (python.empty() || repo.empty()) {
+        reportFailure(__FILE__, __LINE__, "KINDESK_PYTHON_BIN / KINDESK_REPO_ROOT are unset");
+        return;
+    }
+    TempDir scratch("/tmp/kd-restore-sync-XXXXXX");
+    REQUIRE(!scratch.path().empty());
+    const std::string vault = scratch.path() + "/vault";
+    const std::string helper = scratch.path() + "/gate_helper.py";
+    REQUIRE(writePrivateFile(helper, bytesOf(kGateHelperScript)));
+
+    std::string error;
+    std::string output;
+    kindesk::EngineConfig engine_config;
+    engine_config.python_executable = python;
+    engine_config.working_dir = repo;
+    engine_config.data_dir = vault;
+    engine_config.uds_path = vault + "/run/control.sock";
+    REQUIRE(pickFreeLoopbackPort(&engine_config.port));
+    engine_config.auth_passphrase = kSyntheticPassphrase;
+    engine_config.startup_timeout_ms = 60000;
+    engine_config.shutdown_timeout_ms = 20000;
+    kindesk::EngineSupervisor supervisor(engine_config);
+    struct StopGuard {
+        kindesk::EngineSupervisor& supervisor;
+        ~StopGuard() { supervisor.stop(); }
+    } stop_guard{supervisor};
+
+    kindesk::InMemoryMessagingBus bus;
+    auto transport = bus.attachPeer("peer-a");
+    LocalDirStorageAdapter storage(scratch.path() + "/storage");
+    HouseholdControllerConfig config;
+    config.state_dir = scratch.path() + "/state";
+    config.kdf_iterations = kindesk::kMinPassphraseKdfIterations;
+    config.session_idle_timeout_ms = 3'600'000;
+    HouseholdController controller(config, &supervisor, &storage, transport.get());
+    std::string token;
+    std::string recovery_phrase;
+    std::string wrap;
+    REQUIRE(controller.initializeHousehold(kSyntheticPassphrase, token, recovery_phrase, wrap,
+                                           error));
+
+    const auto edit = [&] {
+        return runCommand(python, {helper, "emit_epoch2", vault}, repo, &output, &error);
+    };
+    const std::string db = vault + "/kindesk.db";
+    const std::string old_db = scratch.path() + "/old.db";
+
+    REQUIRE(supervisor.start(error));
+    REQUIRE(runCommand(python, {helper, "seed", vault}, repo, &output, &error));
+    REQUIRE(edit());
+    kindesk::SyncStats before;
+    REQUIRE(controller.syncPullAndBroadcast(token, before, error));
+    REQUIRE(supervisor.stop());
+    REQUIRE(std::filesystem::copy_file(db, old_db));
+
+    REQUIRE(supervisor.start(error));
+    REQUIRE(edit() && edit() && edit());
+    kindesk::SyncStats later;
+    REQUIRE(controller.syncPullAndBroadcast(token, later, error));
+    CHECK(later.broadcast == 3);
+    REQUIRE(supervisor.stop());
+
+    std::filesystem::remove(db + "-wal");
+    std::filesystem::remove(db + "-shm");
+    REQUIRE(std::filesystem::copy_file(old_db, db,
+                                       std::filesystem::copy_options::overwrite_existing));
+    REQUIRE(controller.prepareForVaultReplacement(error));
+    REQUIRE(supervisor.start(error));
+    REQUIRE(edit());
+    kindesk::SyncStats after;
+    REQUIRE(controller.syncPullAndBroadcast(token, after, error));
+    CHECK(after.broadcast == 1);
+
+    kindesk::wipeString(recovery_phrase);
+    kindesk::wipeString(token);
+}
+
 // ---------- 14b. Spec 1D M1: large roster offloads KDP2 to Storage ----------
 
 void test_kdk1_large_revocation_roster_5000_digests_offloads_to_storage() {
@@ -4763,6 +4846,7 @@ const TestCase kTests[] = {
      &test_logos_live_bridges_end_to_end_kdk1_and_offload},
     {"test_kdk1_compromised_peer_cannot_forge_rotation_or_revocation",
      &test_kdk1_compromised_peer_cannot_forge_rotation_or_revocation},
+    {"test_edits_after_a_restore_still_sync", &test_edits_after_a_restore_still_sync},
     {"test_kdk1_adopter_can_immediately_create_backup_and_restore",
      &test_kdk1_adopter_can_immediately_create_backup_and_restore},
     {"test_kdk1_large_revocation_roster_5000_digests_offloads_to_storage",

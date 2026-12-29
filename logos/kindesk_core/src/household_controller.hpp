@@ -274,6 +274,10 @@ public:
                                const std::string& target_dir, RestoreResult& result_out,
                                std::string& error_out);
 
+    /// Call with the engine stopped, just before a restored vault replaces the
+    /// live one. Without it, edits made after the restore are never sent.
+    bool prepareForVaultReplacement(std::string& error_out);
+
     /// Pulls local changes from the engine and broadcasts them.
     bool syncPullAndBroadcast(const std::string& session_token, SyncStats& stats_out,
                               std::string& error_out);
