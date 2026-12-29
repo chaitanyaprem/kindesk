@@ -480,6 +480,48 @@ async def reextract_document(member_id: str, doc_id: str, request: Request):
     return result
 
 
+@router.get("/api/members/{member_id}/analysis")
+async def analysis_overview(member_id: str, request: Request):
+    conn = _db(request)
+    try:
+        _require_member(conn, member_id)
+    finally:
+        conn.close()
+    worker = _worker(request)
+    return await worker.analysis_overview(member_id)
+
+
+@router.post("/api/members/{member_id}/analysis")
+async def analyse_saved_reports(member_id: str, request: Request):
+    conn = _db(request)
+    try:
+        _require_member(conn, member_id)
+    finally:
+        conn.close()
+    worker = _worker(request)
+    overview, ready_ids = await worker._analysis_plan(member_id)
+    if not ready_ids:
+        raise HTTPException(
+            status_code=409,
+            detail="No saved report can be analysed right now",
+        )
+    queued = 0
+    for doc_id in ready_ids:
+        try:
+            await worker.reextract_document(doc_id, member_id)
+            queued += 1
+        except (LookupError, ValueError):
+            continue
+    remaining = overview["waiting"] - queued
+    fresh = {
+        "waiting": remaining,
+        "ready": overview["ready"] - queued,
+        "reason": overview["reason"] if remaining > 0 else None,
+        "model": overview["model"] if remaining > 0 else None,
+    }
+    return {"queued": queued, "overview": fresh}
+
+
 # ---------------------------------------------------------------------------
 # List / detail / delete / status
 # ---------------------------------------------------------------------------

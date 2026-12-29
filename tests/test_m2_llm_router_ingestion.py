@@ -452,7 +452,7 @@ async def test_failover_on_secondary_404_model_not_found(settings):
     assert "404" in (router.last_failover_reason or "")
 
 
-async def test_vision_requirement_prefers_vision_tiers_then_degrades(settings):
+async def test_vision_requirement_uses_only_vision_tiers(settings):
     # Primary connect error -> secondary (vision) succeeds; fallback untouched.
     script = [httpx.ConnectError("down"), FakeResponse(200, _OK_PAYLOAD)]
     router, clients = make_failover_router(settings, script)
@@ -462,17 +462,19 @@ async def test_vision_requirement_prefers_vision_tiers_then_degrades(settings):
     assert result["tier"] == "secondary"
     assert len(clients) == 2  # degraded fallback never needed
 
-    # All vision tiers down -> text-only fallback still serves (degraded).
+    # All vision tiers unreachable -> no text-only fallback request; unavailable.
     script = [
         httpx.ConnectError("p"),
-        httpx.ReadTimeout("s"),
+        httpx.ConnectError("s"),
         FakeResponse(200, _OK_PAYLOAD),
     ]
-    router, _ = make_failover_router(settings, script)
-    result = await router.chat_completion(
-        [{"role": "user", "content": "hi"}], require_vision=True
-    )
-    assert result["tier"] == "fallback"
+    router, clients = make_failover_router(settings, script)
+    with pytest.raises(LLMUnavailableError):
+        await router.chat_completion(
+            [{"role": "user", "content": "hi"}], require_vision=True
+        )
+    assert len(clients) == 2
+    assert all("fallback" not in c.calls[0]["url"] for c in clients)
 
 
 async def test_chat_completion_unavailable_only_when_no_tier_answers(settings):

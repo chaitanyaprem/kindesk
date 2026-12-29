@@ -359,9 +359,11 @@ class LLMRouter:
         are excluded from non-chat requests (document extraction / parsing) so
         parsing stays on vision/extraction tiers.
 
-        With ``require_vision`` the vision-capable tiers are tried first; if all
-        of them fail, non-vision tiers remain available as a degraded fallback
-        (the router never dead-ends — callers surface degraded results).
+        With ``require_vision`` and ``for_chat=False`` (document extraction)
+        only vision-capable tiers are returned — text-only tiers never receive
+        a degraded request that silently omits images. Chat requests
+        (``for_chat=True``) keep the degraded ordering: vision tiers first,
+        then text-only tiers.
         """
         pool = (
             list(self.tiers)
@@ -371,6 +373,8 @@ class LLMRouter:
         if not require_vision:
             return pool
         vision = [t for t in pool if t.supports_vision]
+        if not for_chat:
+            return vision
         rest = [t for t in pool if not t.supports_vision]
         return vision + rest
 
@@ -658,11 +662,19 @@ class LLMRouter:
                         "models_count": 0,
                         "url": tier.base_url,
                         "model": tier.model,
+                        "model_available": None,
                         "error": f"HTTP {resp.status_code}",
                     }
                 data = resp.json()
                 models = data.get("data") if isinstance(data, dict) else None
                 count = len(models) if isinstance(models, list) else 0
+                model_available: bool | None = None
+                if isinstance(models, list):
+                    model_available = any(
+                        isinstance(m, dict)
+                        and _same_model_name(tier.model, m.get("id"))
+                        for m in models
+                    )
                 return {
                     "tier": tier.name,
                     "label": tier.label,
@@ -671,6 +683,7 @@ class LLMRouter:
                     "models_count": count,
                     "url": tier.base_url,
                     "model": tier.model,
+                    "model_available": model_available,
                     "error": None,
                 }
             except Exception as exc:  # any transport failure => offline
@@ -683,6 +696,7 @@ class LLMRouter:
                     "models_count": 0,
                     "url": tier.base_url,
                     "model": tier.model,
+                    "model_available": None,
                     "error": f"{type(exc).__name__}: {exc}",
                 }
             finally:
@@ -691,6 +705,15 @@ class LLMRouter:
                     await aclose()
 
         return list(await asyncio.gather(*(_probe(t) for t in self.tiers)))
+
+
+def _same_model_name(configured: str, listed: object) -> bool:
+    """Match model ids, treating X and X:latest as the same model."""
+    if not isinstance(listed, str):
+        return False
+    if configured == listed:
+        return True
+    return configured + ":latest" == listed or listed + ":latest" == configured
 
 
 def _merge_tool_call_deltas(acc: list[dict], delta: dict) -> list[dict]:
