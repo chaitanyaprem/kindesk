@@ -444,6 +444,12 @@ bool loadPaths(const std::string& module_path, std::string& python, std::string&
     if (have_python) {
         python = env_python;
         repo = env_repo;
+    } else if (!module_path.empty() &&
+               ::access((module_path + "/app/backend/launcher.py").c_str(), R_OK) == 0) {
+        // The released package carries the whole app. It wins over host-paths.txt,
+        // which may still point at the checkout of an older version.
+        repo = module_path + "/app";
+        python = repo + "/python/bin/python3.12";
     } else {
         std::string user_host_paths;
         if (!defaultUserHostPathsFile(user_host_paths, error)) {

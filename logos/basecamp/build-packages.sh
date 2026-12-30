@@ -4,6 +4,11 @@
 #
 #   build-packages.sh <system> <out-dir>
 #
+# The kindesk_core package also carries the app itself (see build_app.py), so
+# people need nothing but Basecamp. Set KINDESK_WITHOUT_APP=1 to leave it out
+# when working on KinDesk: the engine then runs from your checkout.
+# Needs Python 3.12 with pip (HOST_PYTHON, default python3.12) and frontend/dist.
+#
 # loam_core and lan_mesh (sync over the local network) come from the
 # loam-basecamp commit that flake.nix pins as loam_core_src, so the packages
 # always match the interface kindesk_core was built against.
@@ -21,6 +26,28 @@ if [[ -z "$LOAM" || "$LOAM" == *$'\n'* ]]; then
   exit 1
 fi
 
+build() {
+  "$NIX" --extra-experimental-features 'nix-command flakes' build --no-link --print-out-paths "$1"
+}
+
+# add_app <package>: put the app next to the plugin, in app/.
+add_app() {
+  local lgx variant main work
+  case "$SYSTEM" in
+    x86_64-linux) variant=linux-amd64 main=kindesk_core_plugin.so ;;
+    aarch64-linux) variant=linux-arm64 main=kindesk_core_plugin.so ;;
+    aarch64-darwin) variant=darwin-arm64 main=kindesk_core_plugin.dylib ;;
+  esac
+  lgx="$(build ".#packages.$SYSTEM.lgx")/bin/lgx"
+  work="$(mktemp -d)"
+  mkdir "$work/variant"
+  # The root assets stay in the package, so take only the files of this platform.
+  tar -xzf "$1" -C "$work/variant" --strip-components 2 "variants/$variant"
+  "${HOST_PYTHON:-python3.12}" build_app.py "$SYSTEM" "$work/variant/app"
+  "$lgx" add "$1" --variant "$variant" --files "$work/variant" --main "$main" --yes
+  "$lgx" verify "$1"
+}
+
 for entry in \
   "kindesk_core=.#packages.$SYSTEM.kindesk_core" \
   "kindesk_ui=.#packages.$SYSTEM.kindesk_ui" \
@@ -28,7 +55,7 @@ for entry in \
   "lan_mesh=$LOAM?dir=lan_mesh#packages.$SYSTEM.lgx-portable"; do
   module="${entry%%=*}"
   echo "building $module ($SYSTEM)"
-  out="$("$NIX" --extra-experimental-features 'nix-command flakes' build --no-link --print-out-paths "${entry#*=}")"
+  out="$(build "${entry#*=}")"
   lgx="$(find "$out" -name '*.lgx' -print -quit)"
   if [[ -z "$lgx" ]]; then
     echo "no .lgx under the $module build" >&2
@@ -40,4 +67,7 @@ for entry in \
     exit 1
   fi
   install -m 644 "$lgx" "$DIST/$module-$version-$SYSTEM.lgx"
+  if [[ "$module" == kindesk_core && -z "${KINDESK_WITHOUT_APP:-}" ]]; then
+    add_app "$DIST/$module-$version-$SYSTEM.lgx"
+  fi
 done

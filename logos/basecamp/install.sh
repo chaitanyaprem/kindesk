@@ -106,7 +106,7 @@ else
     echo "Nix not found. Install Nix, or use KINDESK_RELEASE=<tag> to install prebuilt packages." >&2
     exit 1
   fi
-  NIX="$NIX" ./build-packages.sh "$SYSTEM" "$OUT"
+  KINDESK_WITHOUT_APP=1 NIX="$NIX" ./build-packages.sh "$SYSTEM" "$OUT"
   collect_packages "$OUT"
 fi
 
