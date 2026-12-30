@@ -26,6 +26,7 @@ You need **Logos Basecamp 0.4** on an Apple Silicon Mac or on Linux (`x86_64` or
    ![Package Manager search results with the kindesk_core and KinDesk rows](../../docs/images/basecamp-package-manager.png)
 
    - To save about 500 MB, untick the **Optional Packages**. KinDesk syncs on your home network without them. Untick **Delivery** first, then **Storage**, **RLN** and **membership**: RLN and membership only get a tick box once Delivery is off. The list is short, so scroll inside it, and stop when nothing is ticked. If you leave them ticked, installing just takes longer.
+   - **On a Mac, untick keycard if it is in the list.** Some repositories offer it for Linux only, and the install then fails. KinDesk does not use it.
    - Basecamp warns that KinDesk is not from a publisher you trust, because the packages are not signed. Click **Install anyway** if you trust this repository.
 
    <img src="../../docs/images/basecamp-optional-packages.png" width="420" alt="Install dialog with the optional packages still ticked and the Install anyway button">
@@ -108,6 +109,7 @@ On a new computer, install KinDesk, create a household there, and restore the fi
 - **Tile shows "Connecting to KinDesk background service...":** wait a moment for the bundled backend to load; if it stays there, quit Basecamp completely (on macOS use **Quit**, not just closing the window) and reopen it.
 - **Linux, Open KinDesk in Browser fails:** install `xdg-utils` and click the button again.
 - **B says "No device answered":** check the code and that both devices are on the same network. Check the firewall ports under [Install](#install), then start again with a new code.
+- **Install Failed, "keycard: Package does not contain variant for platform: darwin-arm64":** another repository you added offers `keycard` for Linux only. Click **Install** again, scroll down inside **Optional Packages**, untick **keycard**, and click **Install anyway**. If you can't find it in the list, switch off **Logos Apps — vpavlin** under **Settings → Package Repositories** while you install.
 - **The Transport line does not say Loam:** wait half a minute after unlocking. If it stays that way, check that `loam_core` and `lan_mesh` are installed in the Package Manager, then quit Basecamp and reopen it.
 - **A report stays on "Waiting for files":** unlock the device where you added it, and check that both are on the same network. **Sync & Devices** shows how many files are waiting.
 - **"This recovery phrase doesn't match this backup":** use the phrase of the household that made the backup, not the one on this computer.
