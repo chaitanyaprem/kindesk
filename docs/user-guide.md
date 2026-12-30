@@ -2,7 +2,7 @@
 
 How to use KinDesk day to day. It covers both ways of running it:
 
-- **In Logos Basecamp**, on a Mac or Linux computer. You
+- **In Logos Basecamp**, on an Apple Silicon Mac or a Linux computer. You
   [install it from Basecamp's Package Manager](../logos/basecamp/README.md#install), with no terminal.
 - **Self-hosted**, on a home server you open in a browser. To set it up, see the
   [README](../README.md#quick-start-fresh-clone) and [`deploy.md`](deploy.md).
@@ -52,8 +52,9 @@ there is nothing to pair or sync.
    names at the top; everything below them belongs to the person you picked.
 3. **Add a report.** Open **Reports & Scans** and click **Add Lab PDF**. If the PDF has a password, KinDesk asks
    for it, uses it once and does not save it.
-4. **Check the values.** If an AI server is connected, KinDesk reads the values and marks them *Needs review*.
-   Compare each one with the page, then click it to correct or verify it.
+4. **Check the values.** If an AI server is connected, KinDesk reads the values. Compare each one
+   with the page, then click it to correct or verify it. Checked values show **✓ Verified**. Items it adds to
+   **Clinical Profile** say *Needs review* until you confirm them.
 5. **Add medications and allergies.** Use **Clinical Profile**.
 
 ## What each page is for
@@ -80,8 +81,8 @@ On **Overview**, click **Save 1-Page Brief**, then **Print / Save PDF**. Check i
 
 ### Update medications, allergies and conditions
 
-Edit and delete them in **Clinical Profile**. You can also type new ones into the profile form, but changing or
-removing an item in that form does not change the entry in Clinical Profile. When someone stops taking a
+Edit and delete them in **Clinical Profile**. You can also type new ones into the profile form. Changing an item in
+that form adds a second entry, and removing one there leaves the entry in Clinical Profile. When someone stops taking a
 medication, use **Mark stopped** instead of deleting it, so it stays in the history.
 
 ### Connect an AI server
@@ -100,8 +101,9 @@ AI answers and values can be wrong. Check them against the original document.
 
 ## Lock KinDesk
 
-- **Basecamp:** click **Lock Vault** in the tile. It also locks itself after 15 minutes without use.
-- **Self-hosted:** click **Log out** at the top right. Otherwise that browser can stay signed in for up to
+- **Basecamp:** click **Lock Vault** in the tile. It also locks itself after 15 minutes without use. Logging out or
+  closing the browser page does not lock it.
+- **Self-hosted:** click **Log out** (the arrow at the top right). Otherwise that browser can stay signed in for up to
   30 days, so always log out on a shared computer.
 
 ## Back up
@@ -126,9 +128,9 @@ The two kinds don't sync with each other yet.
 | What you see | What to do |
 | --- | --- |
 | "KinDesk is locked" in the browser | Unlock it in the Basecamp tile, then open it from there. |
-| The browser page doesn't load | **Basecamp:** unlock, then click **Start Engine**. **Self-hosted:** ask whoever runs the server to check it. |
-| "Too many failed login attempts" | Wait a few minutes, then try again. |
-| **Saved, not analysed** | No AI server was available. The report is safe; analyse it later. |
+| The browser page doesn't load | **Basecamp:** click **Unlock & Open** in the tile. If it is already unlocked, click **Start Engine**, then **Open KinDesk in Browser**. **Self-hosted:** ask whoever runs the server to check it. |
+| "Too many failed login attempts" or "Locked out" | Wait 5 minutes, then try again. |
+| **Saved, not analysed** | No AI server that can read this file was available. Photos and scanned pages need a model that can read pictures. The report is safe; analyse it later. |
 | A change from another computer is missing | Check that both are unlocked and on the same network, then refresh the page. |
 | You forgot the passphrase | **Self-hosted:** the person who runs the server can change it. **Basecamp:** it can't be reset. Your records are still on any other paired device, and in any backup, which you can open with the recovery phrase. |
 

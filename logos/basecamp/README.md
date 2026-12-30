@@ -12,19 +12,19 @@ KinDesk runs inside **Logos Basecamp**: a household passphrase and a 24-word rec
 
 You need **Logos Basecamp 0.4** on an Apple Silicon Mac or on Linux (`x86_64` or `aarch64`), from the [logos-basecamp releases](https://github.com/logos-co/logos-basecamp/releases/latest). On Windows, use the Linux version in WSL. You don't need a terminal or any other software.
 
-1. In Basecamp, open **Manage Packages** and click **Manage Repositories**.
+1. On Basecamp's Welcome page, click **Manage Packages**. The **Package Manager** opens. Click **Manage Repositories**.
 2. Paste this address under **Add a repository** and click **Add**:
 
    ```
    https://apps.cprem.xyz/basecamp/logos-repo.json
    ```
 
-3. Go back to the packages, search for **KinDesk**, and click **Install** next to it. The three packages it needs come with it: `kindesk_core`, `loam_core` and `lan_mesh`.
-   - Basecamp warns that the packages are not signed. Click **Install anyway** if you trust this repository.
-   - You can untick the optional packages. They are large, and KinDesk syncs on your home network without them.
+3. Go back to the Package Manager, search for **KinDesk**, and click **Install** next to it. The three packages it needs come with it: `kindesk_core`, `loam_core` and `lan_mesh`.
+   - Under **Optional Packages** you can untick everything. These packages are large, and KinDesk syncs on your home network without them.
+   - Basecamp warns that KinDesk is not from a publisher you trust, because the packages are not signed. Click **Install anyway** if you trust this repository.
 4. Click the **KinDesk** tile (green shield with a leaf) in the sidebar.
 
-**To update,** open **Manage Packages** again and install the newer version of KinDesk. Your household is kept. Update all your devices.
+**To update,** open the Package Manager, click **Reload**, and click **Upgrade** next to **KinDesk**. Your household is kept. Update all your devices.
 
 **For two devices,** let them find each other. They must be on the same network, and it must let devices talk to each other; guest Wi-Fi often doesn't.
 - **macOS:** if you are asked whether to accept incoming connections or to allow access to the local network, click **Allow**.
@@ -43,7 +43,7 @@ To build the packages yourself or run KinDesk from its source, see [How it works
 
 **New to KinDesk?** Read the short [user guide](../../docs/user-guide.md) first: it explains what the Basecamp tile and the browser page are each for. The steps below are a full test of every feature.
 
-Sample files are in [`samples/`](samples): a lab report, a picture, and a DICOM scan. They are invented; please use them instead of anything real.
+First download the three sample files from [`samples/`](samples): open each one and click the download button. They are an invented lab report, picture and DICOM scan; please use them instead of anything real.
 
 ### Set up
 
@@ -58,7 +58,7 @@ To look around first, open Settings (the gear) and click **Reset Demo Family**. 
 
 5. Click **Add** at the top and create a member with a made-up name.
 6. Open **Reports & Scans**, click **Add Lab PDF** and choose `sample-lab-report.pdf`. The report opens page by page.
-   - **With an AI server:** KinDesk reads the values. Check each one against the page and mark it verified; until then it says *Needs review*. To use a server on another computer, open Settings (the gear), go to **AI server**, enter its address and model, and click **Test connection**, then **Save**. See [LLM setup](../../docs/llm-setup.md). On a computer without a fast graphics card this can take ten minutes or more.
+   - **With an AI server:** KinDesk reads the values. Compare each one with the page, then click it to correct or verify it. Checked values show **✓ Verified**. To use a server on another computer, open Settings (the gear), go to **AI server**, enter its address and model, tick **This model can read pictures** if it can, and click **Test connection**, then **Save**. See [LLM setup](../../docs/llm-setup.md). On a computer without a fast graphics card this can take ten minutes or more.
    - **Without one:** the report says **Saved, not analysed**. You can still read and download it. When a server is available, **Reports & Scans** offers to analyse everything that is waiting, or open one report and click **Analyse now**.
 7. Add `sample-scan.png` with **Add Medical Scan**, and `sample-dicom-study.zip` with **Add DICOM Study**. Scroll through the slices.
 8. In **Clinical Profile**, add a medication and a vital sign.
@@ -84,7 +84,7 @@ Scan studies over 200 MB are not copied until you open them on the other device 
 18. To try a restore, delete a report in the browser. Then expand **Restore from Backup**, choose **From a file**, pick the file, paste the 24 words, click **Restore from Backup**, and confirm with **Replace everything**. **This replaces everything in KinDesk on that device with the backup.** Your other devices keep their own records and may show different ones.
 19. Click **Start Engine** and open the browser again. The report is back.
 
-On a new computer, install KinDesk, create a household there, and restore the file in the same way with the **old** recovery phrase.
+On a new computer, install KinDesk, create a household there, and restore the file in the same way with the **old** recovery phrase. Keep the new recovery phrase too: backups you make on the new computer need that one.
 
 **Back up to Logos Storage** is still there as a second option. Restoring it on a different device is slow and can fail when it contains reports or scans, so use a backup file for those.
 
@@ -96,11 +96,11 @@ On a new computer, install KinDesk, create a household there, and restore the fi
 
 ## Troubleshooting
 
-- **Tile will not open, or Basecamp says files changed after install:** remove KinDesk and `kindesk_core` in **Manage Packages**, install KinDesk again, and reopen Basecamp. Your household is kept.
-- **Tile shows "Connecting to KinDesk background service...":** wait a moment for the bundled backend to load; if it stays there, quit Basecamp completely and reopen it.
+- **Tile will not open, or Basecamp says files changed after install:** in the Package Manager, uninstall **KinDesk** and then `kindesk_core` with the bin next to each, install **KinDesk** again, and reopen Basecamp. Your household is kept.
+- **Tile shows "Connecting to KinDesk background service...":** wait a moment for the bundled backend to load; if it stays there, quit Basecamp completely (on macOS use **Quit**, not just closing the window) and reopen it.
 - **Linux, Open KinDesk in Browser fails:** install `xdg-utils` and click the button again.
 - **B says "No device answered":** check the code and that both devices are on the same network. Check the firewall ports under [Install](#install), then start again with a new code.
-- **The Transport line does not say Loam:** wait half a minute after unlocking. If it stays that way, check that `loam_core` and `lan_mesh` are installed in **Manage Packages**, then quit Basecamp and reopen it.
+- **The Transport line does not say Loam:** wait half a minute after unlocking. If it stays that way, check that `loam_core` and `lan_mesh` are installed in the Package Manager, then quit Basecamp and reopen it.
 - **A report stays on "Waiting for files":** unlock the device where you added it, and check that both are on the same network. **Sync & Devices** shows how many files are waiting.
 - **"This recovery phrase doesn't match this backup":** use the phrase of the household that made the backup, not the one on this computer.
 - **A restore from Logos Storage says the backup is not available yet:** keep the device that made it open and unlocked, and click **Retry**. Your vault has not been changed. A backup file is more reliable.

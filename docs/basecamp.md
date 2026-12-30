@@ -104,7 +104,9 @@ packages for macOS and Linux and publishes them as a pre-release
 
 ## 9. Run from source
 
-The released `kindesk_core` package carries the whole app. To run your own copy instead:
+The released `kindesk_core` package carries the whole app. To run your own copy instead, you need Python 3.12 or
+newer, Node 20 or newer, `pnpm` (or `npx pnpm@9`) and Nix. In WSL, keep the checkout on the Linux filesystem, not
+under `/mnt/c`.
 
 ```bash
 git clone https://github.com/chaitanyaprem/kindesk.git && cd kindesk
@@ -118,3 +120,8 @@ app inside, and installs them. It also writes a private `host-paths.txt` in your
 KinDesk to run the app from this checkout, so keep the checkout where it is. Set `KINDESK_LGX_DIR=<dir>` to install
 packages you already have. A package with the app inside always uses its own copy; set both `KINDESK_PYTHON_BIN` and
 `KINDESK_REPO_ROOT` to override that.
+
+To build the packages as released, with the app inside, run
+`logos/basecamp/build-packages.sh <system> <out-dir>` after building the web page. `<system>` is `x86_64-linux`,
+`aarch64-linux` or `aarch64-darwin`. This needs Python 3.12 exactly, with pip; set `HOST_PYTHON` if it isn't called
+`python3.12`.
