@@ -110,7 +110,8 @@ TMPDIR="$(pwd)/data/tmp" .venv/bin/uvicorn backend.main:app \
   --host 127.0.0.1 --port 8770 --proxy-headers
 ```
 
-Open <http://127.0.0.1:8770> and log in with your passphrase. `TMPDIR` keeps multipart upload
+Open <http://127.0.0.1:8770> and log in with your passphrase. New here? See the
+[user guide](docs/user-guide.md). `TMPDIR` keeps multipart upload
 spills inside the `0700` vault instead of a world-readable system temp directory.
 
 Use `--host 0.0.0.0` **only** on a trusted LAN/VPN, or put a TLS reverse proxy in front — see
@@ -200,6 +201,7 @@ printed. Exit code `0` means every check passed.
 
 | Document | What it covers |
 | --- | --- |
+| [`docs/user-guide.md`](docs/user-guide.md) | **Start here to use KinDesk:** first steps, what each page is for, common tasks |
 | [`docs/architecture.md`](docs/architecture.md) | System design, vault schema, router, ingestion, chat, UI |
 | [`docs/deploy.md`](docs/deploy.md) | systemd user unit, reverse proxy + HTTPS, WAL-safe backup & restore |
 | [`docs/llm-setup.md`](docs/llm-setup.md) | Tier setup (vLLM / llama.cpp / Ollama), VRAM sizing, health checks |

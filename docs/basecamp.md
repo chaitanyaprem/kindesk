@@ -1,6 +1,6 @@
 # KinDesk in Logos Basecamp: how it works
 
-This page describes the Basecamp edition as built in v0.4.4, for contributors. To install and use
+This page describes how the Basecamp edition works, for contributors. To install and use
 it, see [`logos/basecamp/README.md`](../logos/basecamp/README.md).
 
 Self-hosted KinDesk needs none of this. The Logos parts start only under `KINDESK_LOGOS_MODE`,
@@ -101,3 +101,27 @@ cmake --build build/core -j && ctest --test-dir build/core -j4 --output-on-failu
 Some C++ tests start the real engine from `.venv`. Pushing a `kindesk-basecamp-v*` tag builds the
 packages for macOS and Linux and publishes them as a pre-release
 (`.github/workflows/basecamp-packages.yml`).
+
+## 9. Run from source
+
+The released `kindesk_core` package carries the whole app. To run your own copy instead, you need Python 3.12 or
+newer, Node 20 or newer, `pnpm` (or `npx pnpm@9`) and Nix. In WSL, keep the checkout on the Linux filesystem, not
+under `/mnt/c`.
+
+```bash
+git clone https://github.com/chaitanyaprem/kindesk.git && cd kindesk
+python3 -m venv .venv && .venv/bin/pip install -e .
+(cd frontend && pnpm install && pnpm build)
+logos/basecamp/install.sh
+```
+
+Open Basecamp once and quit it before the last step. `install.sh` builds the packages with Nix, without the
+app inside, and installs them. It also writes a private `host-paths.txt` in your user config folder, which tells
+KinDesk to run the app from this checkout, so keep the checkout where it is. Set `KINDESK_LGX_DIR=<dir>` to install
+packages you already have. A package with the app inside always uses its own copy; set both `KINDESK_PYTHON_BIN` and
+`KINDESK_REPO_ROOT` to override that.
+
+To build the packages as released, with the app inside, run
+`logos/basecamp/build-packages.sh <system> <out-dir>` after building the web page. `<system>` is `x86_64-linux`,
+`aarch64-linux` or `aarch64-darwin`. This needs Python 3.12 exactly, with pip; set `HOST_PYTHON` if it isn't called
+`python3.12`.
