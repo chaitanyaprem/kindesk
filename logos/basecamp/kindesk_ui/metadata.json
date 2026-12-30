@@ -1,7 +1,7 @@
 {
   "name": "kindesk_ui",
   "display_name": "KinDesk",
-  "version": "0.4.4",
+  "version": "0.5.0",
   "type": "ui_qml",
   "interface": "universal",
   "category": "general",
@@ -11,7 +11,7 @@
   "backend": "module",
   "view": "qml/Main.qml",
   "icon": "icon.png",
-  "dependencies": ["kindesk_core"],
+  "dependencies": [{ "name": "kindesk_core", "version": ">=0.5.0" }],
   "provides": [],
   "uses": [],
   "codegen": {

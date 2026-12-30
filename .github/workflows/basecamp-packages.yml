@@ -16,6 +16,8 @@ on:
     paths:
       - "logos/basecamp/**"
       - "logos/kindesk_core/**"
+      - "backend/**"
+      - "frontend/**"
       - ".github/workflows/basecamp-packages.yml"
   workflow_dispatch:
 
@@ -41,6 +43,18 @@ jobs:
           extra_nix_config: |
             extra-substituters = https://cache.nix.logos.co/public
             extra-trusted-public-keys = public:Z1wyVBEx8PHbXujYB52Mysv9Rd8rWIhyQ3bQyef9yy4=
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Build the web page
+        working-directory: frontend
+        run: pnpm install --frozen-lockfile && pnpm build
       - name: Build packages
         shell: bash
         working-directory: logos/basecamp

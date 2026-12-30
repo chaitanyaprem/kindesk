@@ -86,24 +86,39 @@ def _emit_new_rows(conn, table: str, doc_id: str) -> None:
         emit_local_upsert(conn, table, row["pk"])
 
 
-def _emit_study_events(conn, doc_id: str) -> None:
-    """Capture the study tree: header rows once, then only the new children."""
-    for table in ("documents", "dicom_studies"):
-        meta = TABLE_META[table]
-        uid = ensure_row_sync_uid(conn, table, doc_id, commit=False)
+def _study_rows(conn, doc_id: str) -> dict:
+    """The study's document, header and series as they are now, by (table, key)."""
+    rows: dict = {}
+    for table, column in (
+        ("documents", "id"),
+        ("dicom_studies", "document_id"),
+        ("dicom_series", "document_id"),
+    ):
+        pk = TABLE_META[table].pk_col
+        for row in conn.execute(f"SELECT * FROM {table} WHERE {column} = ?", (doc_id,)):
+            rows[(table, row[pk])] = dict(row)
+    return rows
+
+
+def _emit_study_events(conn, doc_id: str, before: dict | None = None) -> None:
+    """Capture the study tree: new rows in full, known rows by what changed.
+
+    A scan is uploaded in steps, and each step fills in more of the document, the
+    header and the series. ``before`` is ``_study_rows`` from the start of the step.
+    Only real changes are sent: a column repeated with its old value would beat a
+    newer edit from another device.
+    """
+    for (table, pk), row in _study_rows(conn, doc_id).items():
+        uid = ensure_row_sync_uid(conn, table, pk, commit=False)
         if not uid:
             continue
         if not _row_already_captured(conn, table, str(uid)):
-            emit_local_upsert(conn, table, doc_id)
-        elif table == "dicom_studies":
-            # Counts move on every batch: patch them instead of re-emitting rows.
-            emit_local_patch(
-                conn,
-                "dicom_studies",
-                doc_id,
-                ("series_count", "instance_count", "total_bytes", "updated_at"),
-            )
-    _emit_new_rows(conn, "dicom_series", doc_id)
+            emit_local_upsert(conn, table, pk)
+            continue
+        old = (before or {}).get((table, pk), row)
+        changed = {name for name, value in row.items() if value != old[name]} - {"updated_at"}
+        if changed:
+            emit_local_patch(conn, table, pk, changed)
     _emit_new_rows(conn, "dicom_instances", doc_id)
     conn.commit()
 
@@ -728,6 +743,7 @@ async def upload_dicom_instances(
     try:
         _require_member(conn, member_id)
         _require_dicom_doc(conn, member_id, doc_id)
+        before = _study_rows(conn, doc_id)
     finally:
         conn.close()
 
@@ -773,7 +789,7 @@ async def upload_dicom_instances(
             " (SELECT COUNT(*) FROM dicom_instances WHERE document_id = ?) AS total_instances",
             (doc_id, doc_id),
         ).fetchone()
-        _emit_study_events(conn, doc_id)
+        _emit_study_events(conn, doc_id, before)
         return {
             "document_id": doc_id,
             "added": added,
@@ -799,6 +815,7 @@ def finalize_dicom_study(
     try:
         member = _require_member(conn, member_id)
         _require_dicom_doc(conn, member_id, doc_id)
+        before = _study_rows(conn, doc_id)
         try:
             payload = _finalize_study_db(
                 conn,
@@ -817,7 +834,7 @@ def finalize_dicom_study(
         _emit_owned_scenario_links(
             conn, member_id, doc_id, body.scenario_ids if body else None
         )
-        _emit_study_events(conn, doc_id)
+        _emit_study_events(conn, doc_id, before)
         return payload
     finally:
         conn.close()

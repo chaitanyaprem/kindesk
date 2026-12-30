@@ -35,7 +35,7 @@ from backend.file_sync import (
 )
 from backend.ingestion import MAX_UPLOAD_BYTES
 from backend.main import build_runtime, create_app
-from backend.sync_fold import generate_uuid7
+from backend.sync_fold import canonical_synced_state, generate_uuid7
 from backend.vault import ensure_member_files_dir, init_vault, write_private_bytes
 
 TEST_PASSPHRASE = "synthetic-test-passphrase"
@@ -372,6 +372,65 @@ def _insert_unverified_biomarker(
         return int(cur.lastrowid)
     finally:
         conn.close()
+
+
+# ---------------------------------------------------------------------------
+# 0. A scan uploaded the way the web page does it: start, slices, finish
+# ---------------------------------------------------------------------------
+
+
+def test_a_scan_uploaded_in_steps_is_the_same_on_the_other_device(tmp_path: Path) -> None:
+    settings_a = _live_vault(tmp_path, "vault-a", logos_mode=True)
+    settings_b = _live_vault(tmp_path, "vault-b", logos_mode=True)
+    ctl_a, ctl_b = _control(settings_a), _control(settings_b)
+    browser_a, browser_b = _browser(settings_a), _browser(settings_b)
+
+    def state(settings: Settings) -> dict:
+        conn = get_connection(settings.db_path)
+        try:
+            return canonical_synced_state(conn)
+        finally:
+            conn.close()
+
+    try:
+        a_member = _ok(browser_a.post("/api/members", json={"name": "Asha Sample"}), 201)["id"]
+        studies = f"/api/members/{a_member}/dicom/studies"
+        study = _ok(browser_a.post(studies, json={}), 201)["document_id"]
+
+        def add_slices(count: int) -> None:
+            files = [("files", ("scan.zip", _make_dicom_zip(count), "application/zip"))]
+            _ok(browser_a.post(f"{studies}/{study}/instances", files=files))
+
+        add_slices(3)
+        _sync_two(ctl_a, ctl_b)  # auto-sync does not wait for the upload to finish
+        _ok(browser_a.post(f"{studies}/{study}/finalize", json={}))
+        _sync_two(ctl_a, ctl_b)
+        assert state(settings_a) == state(settings_b)
+
+        _, b_member = _member_map(browser_a, browser_b)
+        _, b_map = _doc_map(browser_a, browser_b, a_member, b_member)
+        a_url = f"/api/members/{a_member}/documents/{study}"
+        a_doc = _ok(browser_a.get(a_url))["document"]
+        b_url = f"/api/members/{b_member}/documents/{b_map[a_doc['sync_uid']]}"
+        b_doc = _ok(browser_b.get(b_url))["document"]
+        assert (b_doc["status"], b_doc["page_count"]) == ("completed", 3)
+
+        # More slices are added on A while B renames the scan: both must survive.
+        _ok(browser_b.patch(b_url, json={"title": "Renamed on B", "notes": "Note from B"}))
+        add_slices(2)
+        _ok(browser_a.post(f"{studies}/{study}/finalize", json={}))
+        _sync_two(ctl_a, ctl_b)
+        _sync_two(ctl_b, ctl_a)
+        for browser, url in ((browser_a, a_url), (browser_b, b_url)):
+            doc = _ok(browser.get(url))["document"]
+            assert (doc["title"], doc["notes"]) == ("Renamed on B", "Note from B")
+            assert doc["page_count"] == 5
+        assert state(settings_a) == state(settings_b)
+    finally:
+        for client in (browser_a, browser_b):
+            client.__exit__(None, None, None)
+        for client in (ctl_a, ctl_b):
+            client.close()
 
 
 # ---------------------------------------------------------------------------

@@ -408,6 +408,10 @@ export function UploadModal({ memberId, initialKind, onClose, onUploaded }: Prop
   function addFiles(incoming: FileList | File[] | null | undefined) {
     const files = Array.from(incoming ?? [])
     if (files.length === 0) return
+    if (items.length === 0 && files.every(isDicomCandidateFile)) {
+      stageDicomSelection(files, null)
+      return
+    }
     const accepted: File[] = []
     const rejected: string[] = []
     for (const f of files) {
@@ -835,7 +839,7 @@ export function UploadModal({ memberId, initialKind, onClose, onUploaded }: Prop
                 <input
                   id="um-file"
                   type="file"
-                  accept={ACCEPT}
+                  accept={`${ACCEPT},.zip,.dcm`}
                   multiple
                   className="hidden"
                   onChange={(e) => {

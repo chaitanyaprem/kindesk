@@ -55,6 +55,8 @@
         kindesk_core = core.packages.${system}."lgx-portable";
         kindesk_ui = ui.packages.${system}."lgx-portable";
         default = core.packages.${system}."lgx-portable";
+        # The package tool the builder itself uses; build-packages.sh adds the app with it.
+        lgx = logos-module-builder.inputs.nix-bundle-lgx.inputs.logos-package.packages.${system}.lgx;
       });
     };
 }

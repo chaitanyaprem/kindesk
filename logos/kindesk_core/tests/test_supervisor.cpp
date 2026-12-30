@@ -1228,10 +1228,14 @@ void test_env_allowlist_ignores_poisoned_parent() {
     EnvOverride poison_port("KINDESK_PORT", "1");
     EnvOverride poison_token("KINDESK_CONTROL_TOKEN", "poisoned-control-token");
     EnvOverride poison_passphrase("KINDESK_AUTH_PASSPHRASE", "poisoned-passphrase-value");
+    // Reach a source checkout, but never the packaged app with its own libraries.
+    EnvOverride host_libraries("LD_LIBRARY_PATH", "/tmp/kindesk-host-libraries");
+    EnvOverride host_venv("VIRTUAL_ENV", "/tmp/kindesk-host-venv");
 
     std::uint16_t port = 0;
     REQUIRE(pickFreeLoopbackPort(&port));
-    const EngineConfig config = fakeEngineConfig(script, scratch.path(), port);
+    EngineConfig config = fakeEngineConfig(script, scratch.path(), port);
+    config.bundled_python = true;
 
     EngineSupervisor supervisor(config);
     std::string error;
@@ -1252,6 +1256,8 @@ void test_env_allowlist_ignores_poisoned_parent() {
         std::string value;
         CHECK(!envValue(entries, "KINDESK_AUTH_DISABLED", &value));
         CHECK(!envValue(entries, "PYTHONPATH", &value));
+        CHECK(!envValue(entries, "LD_LIBRARY_PATH", &value));
+        CHECK(!envValue(entries, "VIRTUAL_ENV", &value));
 
         CHECK(envValue(entries, "KINDESK_DATA_DIR", &value));
         CHECK(value == config.data_dir);

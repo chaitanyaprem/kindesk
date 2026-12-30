@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -873,6 +874,10 @@ bool EngineSupervisor::startLocked(std::string& error_out) {
 
     EnvBuilder env;
     for (const char* name : kInheritedEnvAllowlist) {
+        const std::string_view key(name);
+        if (config_.bundled_python && (key == "LD_LIBRARY_PATH" || key == "VIRTUAL_ENV")) {
+            continue;
+        }
         env.inherit(name);
     }
     env.set("TMPDIR", joinPath(config_.data_dir, "tmp"));
@@ -885,6 +890,8 @@ bool EngineSupervisor::startLocked(std::string& error_out) {
     env.set("KINDESK_AUTH_PASSPHRASE", config_.auth_passphrase);
     env.set("PYTHONNOUSERSITE", "1");
     env.set("PYTHONUNBUFFERED", "1");
+    // The app may run from Basecamp's module folder, whose files must not change.
+    env.set("PYTHONDONTWRITEBYTECODE", "1");
     std::vector<char*> envp = env.pointers();
 
     const std::string& python = config_.python_executable;
