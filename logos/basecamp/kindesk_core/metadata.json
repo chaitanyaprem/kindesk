@@ -7,8 +7,11 @@
   "description": "KinDesk engine supervisor, encrypted backups, and multi-device sync core",
   "author": "KinDesk",
   "main": "kindesk_core_plugin",
-  "dependencies": [],
-  "optional_dependencies": ["loam_core", "delivery_module", "storage_module", "lan_mesh"],
+  "dependencies": [
+    { "name": "loam_core", "version": ">=0.10.0" },
+    { "name": "lan_mesh", "version": ">=0.1.0" }
+  ],
+  "optional_dependencies": ["delivery_module", "storage_module"],
   "dependency_overrides": {
     "loam_core": {
       "input": "loam_core_src",

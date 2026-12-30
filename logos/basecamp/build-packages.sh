@@ -61,7 +61,7 @@ for entry in \
     echo "no .lgx under the $module build" >&2
     exit 1
   fi
-  version="$(tar -xzOf "$lgx" manifest.json | sed -nE 's/^ *"version": *"([^"]+)".*/\1/p')"
+  version="$(tar -xzOf "$lgx" manifest.json | python3 -c 'import json, sys; print(json.load(sys.stdin)["version"])')"
   if [[ -z "$version" ]]; then
     echo "no version in the $module manifest" >&2
     exit 1
