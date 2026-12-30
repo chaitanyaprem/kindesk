@@ -38,6 +38,8 @@ about running KinDesk yourself.
 
 ## Key features
 
+![KinDesk Overview page showing key lab results for the made-up demo family](docs/images/overview.png)
+
 **Household vault**
 
 - Multi-member local vault with per-member scoping on every route.

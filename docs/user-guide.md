@@ -23,6 +23,8 @@ KinDesk has two parts:
 | **The KinDesk tile in Basecamp** | The key and control panel. Create or unlock your household, add devices, make backups, lock up. Your records never appear here. |
 | **The page in your browser** | The app itself. Add family members, reports and medications here. |
 
+![The KinDesk tile in Basecamp, locked, with a passphrase box and an Unlock & Open button](images/basecamp-tile.png)
+
 **The first time:**
 
 1. Open the **KinDesk** tile in Basecamp.
@@ -67,6 +69,20 @@ there is nothing to pair or sync.
 | **Lab Trends** | See how one test result has changed over time. |
 | **Clinical Profile** | Keep medications, allergies, conditions, vitals and vaccinations up to date. |
 | **Ask KinDesk** | Ask questions about the selected person's records. Needs an AI server. |
+
+These pictures show the made-up demo family.
+
+**Overview**
+
+![Overview page with key lab results for a made-up person](images/overview.png)
+
+**Reports & Scans**
+
+![Reports and Scans page with a made-up blood report open](images/reports.png)
+
+**Lab Trends**
+
+![Lab Trends page with a chart of one made-up test result over time](images/lab-trends.png)
 
 ## Common tasks
 
