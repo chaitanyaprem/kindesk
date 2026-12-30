@@ -127,7 +127,7 @@ The two kinds don't sync with each other yet.
 | --- | --- |
 | "KinDesk is locked" in the browser | Unlock it in the Basecamp tile, then open it from there. |
 | The browser page doesn't load | **Basecamp:** unlock, then click **Start Engine**. **Self-hosted:** ask whoever runs the server to check it. |
-| "Too many attempts" when signing in | Wait a few minutes, then try again. |
+| "Too many failed login attempts" | Wait a few minutes, then try again. |
 | **Saved, not analysed** | No AI server was available. The report is safe; analyse it later. |
 | A change from another computer is missing | Check that both are unlocked and on the same network, then refresh the page. |
 | You forgot the passphrase | **Self-hosted:** the person who runs the server can change it. **Basecamp:** it can't be reset. Your records are still on any other paired device, and in any backup, which you can open with the recovery phrase. |
