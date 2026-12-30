@@ -2,6 +2,10 @@ KinDesk keeps a household's medical records on your own computers, inside Logos 
 
 > **Made-up data only.** Do not add real people or real medical records. KinDesk has not had an independent security review, and it is not a medical device.
 
+## Fixed in v0.4.4
+- **Medications, allergies and conditions typed into the member form show up in Clinical Profile as soon as you save.** Before, they appeared only after a restart, and not at all if the member already had another item of that kind. Items an earlier version left out are not added by the upgrade: add those in Clinical Profile.
+- **An item you both typed into the form and added in Clinical Profile stays deleted.** It came back once after a restart. Upgrade all your devices to get this.
+
 ## Fixed in v0.4.3
 - **Medications, allergies and conditions typed into the member form now sync.** Each device kept its own copy, so an edit or a delete on one device never reached the others. Upgrade all your devices to get this.
 - **Deleted items stay deleted.** The last medication, allergy or condition typed into the member form came back after a restart.
@@ -15,7 +19,7 @@ KinDesk keeps a household's medical records on your own computers, inside Logos 
 - **The browser shows the new version straight after an upgrade.** It could keep showing the old one until you refreshed the page.
 
 ## Upgrade or install
-Follow the [install guide](https://github.com/chaitanyaprem/kindesk/blob/kindesk-basecamp-v0.4.3/logos/basecamp/README.md). To upgrade, run `git fetch --tags && git checkout kindesk-basecamp-v0.4.3` in your checkout, then repeat the build and install steps. Your household is kept. Upgrade all your devices: files only sync between devices on v0.4.1 or later. You need Logos Basecamp 0.4 on an Apple Silicon Mac or on Linux (x86_64 or ARM64).
+Follow the [install guide](https://github.com/chaitanyaprem/kindesk/blob/kindesk-basecamp-v0.4.4/logos/basecamp/README.md). To upgrade, run `git fetch --tags && git checkout kindesk-basecamp-v0.4.4` in your checkout, then repeat the build and install steps. Your household is kept. Upgrade all your devices: files only sync between devices on v0.4.1 or later. You need Logos Basecamp 0.4 on an Apple Silicon Mac or on Linux (x86_64 or ARM64).
 
 ## Known limits
 - Devices sync when they are on the same network and unlocked. Syncing across different networks needs the Logos Delivery module on both devices. We have not tested that, and files don't travel that way.

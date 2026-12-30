@@ -20,6 +20,7 @@ from ..db import (
     update_member,
 )
 from ..sync_fold import (
+    add_typed_list_items,
     collect_descendant_sync_uids,
     emit_local_hard_delete,
     emit_local_patch,
@@ -115,6 +116,7 @@ def create_member_route(body: MemberCreate, request: Request) -> dict:
             conditions=body.conditions,
         )
         emit_local_upsert(conn, "members", member_id)
+        add_typed_list_items(conn, member_id)
         conn.commit()
         return member
     finally:
@@ -146,6 +148,7 @@ def patch_member_route(member_id: str, body: MemberPatch, request: Request) -> d
         _validate_birth_year(updates["birth_year"])
     conn = _db(request)
     try:
+        before = get_member(conn, member_id)
         member = update_member(conn, member_id, updates)
         if member is not None:
             changed = {
@@ -154,6 +157,7 @@ def patch_member_route(member_id: str, body: MemberPatch, request: Request) -> d
                 if key in _UPDATABLE_COLUMNS
             }
             emit_local_patch(conn, "members", member_id, changed)
+            add_typed_list_items(conn, member_id, before)
             conn.commit()
     finally:
         conn.close()

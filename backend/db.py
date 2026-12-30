@@ -784,6 +784,19 @@ _LEGACY_CLINICAL_LISTS = (
 )
 
 
+def mark_typed_lists_handled(conn: sqlite3.Connection, member_id: str) -> None:
+    """Remember every name now in the member's lists, so a start never re-adds it."""
+    member = conn.execute("SELECT * FROM members WHERE id = ?", (member_id,)).fetchone()
+    done = json.loads(member["lists_done_json"] or "{}")
+    for column, table, _field in _LEGACY_CLINICAL_LISTS:
+        names = {str(value).strip().lower() for value in json.loads(member[column] or "[]")}
+        done[table] = sorted((set(done.get(table, [])) | names) - {""})
+    conn.execute(
+        "UPDATE members SET lists_done_json = ? WHERE id = ?",
+        (json.dumps({table: names for table, names in done.items() if names}), member_id),
+    )
+
+
 def _migrate_legacy_clinical_lists(conn: sqlite3.Connection) -> int:
     """Copy non-empty ``members.*_json`` strings into the P4 clinical tables.
 
@@ -792,6 +805,9 @@ def _migrate_legacy_clinical_lists(conn: sqlite3.Connection) -> int:
     Profile UI is never resurrected from the old free-text column. Within one
     legacy list, names are de-duplicated case-insensitively, which also keeps
     repeated ``init_db()`` calls from ever inserting a duplicate.
+
+    Saving the member form adds the rows itself (``sync_fold.add_typed_list_items``);
+    this covers lists saved by an older version.
 
     ``members.lists_done_json`` remembers, on this device only, the names already
     handled. Without it a member whose last row was deleted would get it back at
