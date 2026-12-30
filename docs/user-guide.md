@@ -2,8 +2,8 @@
 
 How to use KinDesk day to day. It covers both ways of running it:
 
-- **In Logos Basecamp**, on a Mac or Linux computer. To install it, see the
-  [Basecamp install guide](../logos/basecamp/README.md).
+- **In Logos Basecamp**, on a Mac or Linux computer. You
+  [install it from Basecamp's Package Manager](../logos/basecamp/README.md#install), with no terminal.
 - **Self-hosted**, on a home server you open in a browser. To set it up, see the
   [README](../README.md#quick-start-fresh-clone) and [`deploy.md`](deploy.md).
 

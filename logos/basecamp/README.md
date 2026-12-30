@@ -4,74 +4,38 @@ KinDesk is a local app for keeping a household's medical records on your own com
 
 > **Synthetic data only:** use the built-in fictional demo family (**Aarav & Priya**) and made-up names. Do not add real people or upload real reports, photos, or scans. Use a throwaway passphrase, not one you use anywhere else.
 
-This build (v0.4.4) runs KinDesk inside **Logos Basecamp**: a household passphrase and a 24-word recovery phrase, the app itself in your browser, encrypted backups, and two or more devices that stay in sync.
-
-New in v0.4.4: medications, allergies and conditions typed into the member form show up straight away and stay deleted when you delete them. See the [release notes](RELEASE_NOTES.md).
-
-New in v0.4.2:
-- **Choose your AI server in Settings.** It can run on this computer or on another one on your own network.
-- **Analyse saved reports later.** Once an AI server is available, analyse one report or all that are waiting.
-
-The installer adds four packages: `kindesk_core`, `kindesk_ui`, and two modules from [Loam](https://github.com/vpavlin/loam-basecamp), `loam_core` and `lan_mesh`, which carry the sync traffic. The Loam packages are built from [a fork](https://github.com/chaitanyaprem/loam-basecamp) while [the local-network change](https://github.com/vpavlin/loam-basecamp/pull/11) is under review. They are MIT/Apache-2.0 licensed; see [`third_party/loam`](third_party/loam).
-
----
-
-## Prerequisites
-
-- **Logos Basecamp 0.4**: the AppImage (Linux) or Apple Silicon `.dmg` from [logos-basecamp releases](https://github.com/logos-co/logos-basecamp/releases/latest).
-- **Python 3.12+**, **Node 20+**, and **pnpm** (`npx pnpm@9` works if pnpm is not installed).
-- **Nix** only if you want to build the packages yourself instead of using a release.
-
-**Platforms:**
-- **macOS:** Apple Silicon only (Basecamp has no Intel Mac build).
-- **Linux:** `x86_64` or `aarch64`.
-- **Windows:** use WSL with the Linux AppImage, and keep the checkout on the Linux filesystem (`~/src/kindesk`, not `/mnt/c`).
+KinDesk runs inside **Logos Basecamp**: a household passphrase and a 24-word recovery phrase, the app itself in your browser, encrypted backups, and two or more devices that stay in sync. What changed in each version is in the [release notes](RELEASE_NOTES.md).
 
 ---
 
 ## Install
 
-1. **Clone the release and build the app.** The engine runs from this checkout, so keep it where it is after installing.
+You need **Logos Basecamp 0.4** on an Apple Silicon Mac or on Linux (`x86_64` or `aarch64`), from the [logos-basecamp releases](https://github.com/logos-co/logos-basecamp/releases/latest). On Windows, use the Linux version in WSL. You don't need a terminal or any other software.
 
-   ```bash
-   git clone -b kindesk-basecamp-v0.4.4 https://github.com/chaitanyaprem/kindesk.git
-   cd kindesk
-   python3 -m venv .venv
-   .venv/bin/pip install -e .
-   cd frontend && pnpm install && pnpm build && cd ..
+1. In Basecamp, open **Manage Packages** and click **Manage Repositories**.
+2. Paste this address under **Add a repository** and click **Add**:
+
+   ```
+   https://apps.cprem.xyz/basecamp/logos-repo.json
    ```
 
-   If `pnpm` fails straight away, run `npx pnpm@9 install` and `npx pnpm@9 build` inside `frontend/`.
+3. Go back to the packages, search for **KinDesk**, and click **Install** next to it. The three packages it needs come with it: `kindesk_core`, `loam_core` and `lan_mesh`.
+   - Basecamp warns that the packages are not signed. Click **Install anyway** if you trust this repository.
+   - You can untick the optional packages. They are large, and KinDesk syncs on your home network without them.
+4. Click the **KinDesk** tile (green shield with a leaf) in the sidebar.
 
-2. **Open Logos Basecamp once, then quit it completely.** This creates Basecamp's data directory.
+**To update,** open **Manage Packages** again and install the newer version of KinDesk. Your household is kept. Update all your devices.
 
-3. **Install the packages:**
+**For two devices,** let them find each other. They must be on the same network, and it must let devices talk to each other; guest Wi-Fi often doesn't.
+- **macOS:** if you are asked whether to accept incoming connections or to allow access to the local network, click **Allow**.
+- **Linux with a firewall:** open UDP port 7393 and TCP port 7394 to your own network. With `ufw`, replacing the address range with yours:
 
-   ```bash
-   KINDESK_RELEASE=kindesk-basecamp-v0.4.4 logos/basecamp/install.sh
-   ```
+  ```bash
+  sudo ufw allow from 10.0.0.0/24 to any port 7393 proto udp
+  sudo ufw allow from 10.0.0.0/24 to any port 7394 proto tcp
+  ```
 
-   The script downloads the packages for your platform from the [GitHub release](https://github.com/chaitanyaprem/kindesk/releases/tag/kindesk-basecamp-v0.4.4), checks them against `SHA256SUMS`, and unpacks them into Basecamp. Nix and `lgpm` are not needed. It also writes a private local-only `host-paths.txt` outside the hashed module directory — under the user config dir (`~/Library/Application Support/KinDesk/host-paths.txt` on macOS, `${XDG_CONFIG_HOME:-~/.config}/kindesk/host-paths.txt` on Linux) — pointing at this checkout and its `.venv`. Installed `.lgx` files and their `manifest.json` stay byte-for-byte unmodified.
-
-   If you already have a newer `loam_core` or `lan_mesh`, for example from another app, the installer keeps it. An older one is replaced.
-
-   Upgrading from v0.2.0 also removes the old standalone `kindesk_ui_backend` module directory, which is now bundled in `kindesk_ui`.
-
-   Other ways to get the packages:
-   - `KINDESK_LGX_DIR=<dir>`: install `.lgx` files you already have, such as a CI artifact.
-   - Neither variable set: build the packages here with Nix.
-   - `KINDESK_MODULES_DIR` and `KINDESK_PLUGINS_DIR` override where they are installed.
-
-4. **Restart Basecamp:** quit it completely (on macOS use **Quit**, not just closing the window) and open it again.
-
-5. **Let your devices find each other** (only needed for two devices). They must be on the same network, and it must let devices talk to each other; guest Wi-Fi often doesn't.
-   - **macOS:** if you are asked whether to accept incoming connections or to allow access to the local network, click **Allow**.
-   - **Linux with a firewall:** open UDP port 7393 and TCP port 7394 to your own network. With `ufw`, replacing the address range with yours:
-
-     ```bash
-     sudo ufw allow from 10.0.0.0/24 to any port 7393 proto udp
-     sudo ufw allow from 10.0.0.0/24 to any port 7394 proto tcp
-     ```
+To build the packages yourself or run KinDesk from its source, see [How it works](../../docs/basecamp.md#9-run-from-source). `loam_core` and `lan_mesh` come from [Loam](https://github.com/vpavlin/loam-basecamp) (MIT/Apache-2.0; see [`third_party/loam`](third_party/loam)), built from [a fork](https://github.com/chaitanyaprem/loam-basecamp) while [the local-network change](https://github.com/vpavlin/loam-basecamp/pull/11) is under review.
 
 ---
 
@@ -132,11 +96,11 @@ On a new computer, install KinDesk, create a household there, and restore the fi
 
 ## Troubleshooting
 
-- **Tile will not open, or Basecamp says files changed after install:** quit Basecamp, run `install.sh` again, and reopen Basecamp.
+- **Tile will not open, or Basecamp says files changed after install:** remove KinDesk and `kindesk_core` in **Manage Packages**, install KinDesk again, and reopen Basecamp. Your household is kept.
 - **Tile shows "Connecting to KinDesk background service...":** wait a moment for the bundled backend to load; if it stays there, quit Basecamp completely and reopen it.
 - **Linux, Open KinDesk in Browser fails:** install `xdg-utils` and click the button again.
-- **B says "No device answered":** check the code and that both devices are on the same network. Check the firewall ports in install step 5, then start again with a new code.
-- **The Transport line does not say Loam:** wait half a minute after unlocking. If it stays that way, quit Basecamp, run `install.sh` again, and reopen it.
+- **B says "No device answered":** check the code and that both devices are on the same network. Check the firewall ports under [Install](#install), then start again with a new code.
+- **The Transport line does not say Loam:** wait half a minute after unlocking. If it stays that way, check that `loam_core` and `lan_mesh` are installed in **Manage Packages**, then quit Basecamp and reopen it.
 - **A report stays on "Waiting for files":** unlock the device where you added it, and check that both are on the same network. **Sync & Devices** shows how many files are waiting.
 - **"This recovery phrase doesn't match this backup":** use the phrase of the household that made the backup, not the one on this computer.
 - **A restore from Logos Storage says the backup is not available yet:** keep the device that made it open and unlocked, and click **Retry**. Your vault has not been changed. A backup file is more reliable.
@@ -149,6 +113,6 @@ On a new computer, install KinDesk, create a household there, and restore the fi
 - Your OS and architecture (macOS Apple Silicon, Linux x86_64 or ARM, Windows + WSL)
 - Basecamp version
 - Which numbered steps (1–20) worked and where anything failed
-- Exact error text from the note at the bottom of the KinDesk screen or from the terminal
+- Exact error text from the note at the bottom of the KinDesk screen
 - A screenshot of the KinDesk screen (and the browser if anything looked wrong). **Crop out the 24-word phrase if it is visible.**
 - Anything confusing, including labels that assumed you already knew KinDesk
