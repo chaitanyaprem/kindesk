@@ -60,7 +60,7 @@ UNUSED_PYTHON = re.compile(
 )
 # "layout" holds PyMuPDF's page-layout models (50 MB); KinDesk never asks for a layout.
 UNUSED_LIBRARY = shutil.ignore_patterns(
-    "tests", "test", "__pycache__", "mupdf-devel", "test_files", "layout", "pymupdf4llm"
+    "tests", "test", "__pycache__", "mupdf-devel", "test_files", "layout"
 )
 
 
@@ -94,11 +94,11 @@ def install_libraries(system: str, site_packages: Path) -> None:
             check=True,
         )
         for entry in Path(tmp).iterdir():
-            if entry.name == "bin":
+            if entry.name in ("bin", "pymupdf4llm"):
                 continue
             if entry.is_dir():
                 shutil.copytree(
-                    entry, site_packages / entry.name, symlinks=True, ignore=UNUSED_LIBRARY
+                    entry, site_packages / entry.name, ignore=UNUSED_LIBRARY
                 )
             else:
                 shutil.copy2(entry, site_packages / entry.name)
@@ -122,6 +122,8 @@ def main() -> None:
     shutil.copytree(REPO / "backend", out / "backend", ignore=shutil.ignore_patterns("__pycache__"))
     shutil.copytree(dist, out / "frontend" / "dist")
     shutil.copy2(REPO / "LICENSE", out / "LICENSE")
+    # Update the versions and source links in it together with app-requirements.txt.
+    shutil.copytree(HERE / "third_party" / "app", out / "third_party")
 
     # Basecamp checks that installed files do not change, so Python must not write
     # its cache there. Ship the cache; it is the same on every platform.

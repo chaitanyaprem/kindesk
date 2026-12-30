@@ -36,6 +36,9 @@ struct EngineConfig {
     std::string python_executable;
     /// Controlled working directory for the child (the KinDesk repo root).
     std::string working_dir;
+    /// The interpreter ships with its own libraries: do not let the host's
+    /// LD_LIBRARY_PATH or an active virtualenv get in front of them.
+    bool bundled_python = false;
     /// Vault root. Created (and forced) to mode 0700.
     std::string data_dir;
     /// Control socket path. Empty means `<data_dir>/run/control.sock`.

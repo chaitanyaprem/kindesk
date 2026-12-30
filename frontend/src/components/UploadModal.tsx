@@ -839,7 +839,7 @@ export function UploadModal({ memberId, initialKind, onClose, onUploaded }: Prop
                 <input
                   id="um-file"
                   type="file"
-                  accept={ACCEPT}
+                  accept={`${ACCEPT},.zip,.dcm`}
                   multiple
                   className="hidden"
                   onChange={(e) => {

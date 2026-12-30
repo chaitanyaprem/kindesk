@@ -26,20 +26,23 @@ if [[ -z "$LOAM" || "$LOAM" == *$'\n'* ]]; then
   exit 1
 fi
 
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+
 build() {
   "$NIX" --extra-experimental-features 'nix-command flakes' build --no-link --print-out-paths "$1"
 }
 
 # add_app <package>: put the app next to the plugin, in app/.
 add_app() {
-  local lgx variant main work
+  local lgx variant main work="$WORK"
   case "$SYSTEM" in
     x86_64-linux) variant=linux-amd64 main=kindesk_core_plugin.so ;;
     aarch64-linux) variant=linux-arm64 main=kindesk_core_plugin.so ;;
     aarch64-darwin) variant=darwin-arm64 main=kindesk_core_plugin.dylib ;;
+    *) echo "unsupported system: $SYSTEM" >&2; return 1 ;;
   esac
   lgx="$(build ".#packages.$SYSTEM.lgx")/bin/lgx"
-  work="$(mktemp -d)"
   mkdir "$work/variant"
   # The root assets stay in the package, so take only the files of this platform.
   tar -xzf "$1" -C "$work/variant" --strip-components 2 "variants/$variant"

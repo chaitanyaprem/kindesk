@@ -2405,6 +2405,7 @@ bool KinDeskCoreImpl::configureEngineLocked(const std::string& passphrase, std::
     kindesk::EngineConfig config;
     config.python_executable = host_->python;
     config.working_dir = host_->repo;
+    config.bundled_python = host_->repo == modulePath() + "/app";
     config.data_dir = host_->vault_dir;
     config.uds_path = host_->uds_path;
     config.port = enginePort();
@@ -2427,6 +2428,7 @@ void KinDeskCoreImpl::clearEnginePassphraseLocked() {
     kindesk::EngineConfig config;
     config.python_executable = host_->python;
     config.working_dir = host_->repo;
+    config.bundled_python = host_->repo == modulePath() + "/app";
     config.data_dir = host_->vault_dir;
     config.uds_path = host_->uds_path;
     config.port = enginePort();

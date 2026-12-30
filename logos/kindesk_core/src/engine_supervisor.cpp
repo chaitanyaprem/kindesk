@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -873,6 +874,10 @@ bool EngineSupervisor::startLocked(std::string& error_out) {
 
     EnvBuilder env;
     for (const char* name : kInheritedEnvAllowlist) {
+        const std::string_view key(name);
+        if (config_.bundled_python && (key == "LD_LIBRARY_PATH" || key == "VIRTUAL_ENV")) {
+            continue;
+        }
         env.inherit(name);
     }
     env.set("TMPDIR", joinPath(config_.data_dir, "tmp"));
