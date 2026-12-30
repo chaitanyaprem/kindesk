@@ -25,11 +25,7 @@ You need **Logos Basecamp 0.4** on an Apple Silicon Mac or on Linux (`x86_64` or
 
    ![Package Manager search results with the kindesk_core and KinDesk rows](../../docs/images/basecamp-package-manager.png)
 
-   - To save about 500 MB, untick the **Optional Packages**. KinDesk syncs on your home network without them. Untick **Delivery** first, then **Storage**, **RLN** and **membership**: RLN and membership only get a tick box once Delivery is off. The list is short, so scroll inside it, and stop when nothing is ticked. If you leave them ticked, installing just takes longer.
    - Basecamp warns that KinDesk is not from a publisher you trust, because the packages are not signed. Click **Install anyway** if you trust this repository.
-
-   <img src="../../docs/images/basecamp-optional-packages.png" width="420" alt="Install dialog with the optional packages still ticked and the Install anyway button">
-
 4. Click the **KinDesk** tile (green shield with a leaf) in the sidebar.
 
 **To update,** open the Package Manager and click **Upgrade** next to **KinDesk**, then **Upgrade anyway**. If it isn't offered yet, click **Reload** first; in a narrow window it is in the **⋮** menu. Your household is kept. Update all your devices.
@@ -108,6 +104,7 @@ On a new computer, install KinDesk, create a household there, and restore the fi
 - **Tile shows "Connecting to KinDesk background service...":** wait a moment for the bundled backend to load; if it stays there, quit Basecamp completely (on macOS use **Quit**, not just closing the window) and reopen it.
 - **Linux, Open KinDesk in Browser fails:** install `xdg-utils` and click the button again.
 - **B says "No device answered":** check the code and that both devices are on the same network. Check the firewall ports under [Install](#install), then start again with a new code.
+- **Install Failed, "keycard: Package does not contain variant for platform: darwin-arm64":** Basecamp is using an old copy of the package list. Click **Reload** in the Package Manager and install again. If **keycard** is still under **Optional Packages**, untick it; KinDesk does not use it.
 - **The Transport line does not say Loam:** wait half a minute after unlocking. If it stays that way, check that `loam_core` and `lan_mesh` are installed in the Package Manager, then quit Basecamp and reopen it.
 - **A report stays on "Waiting for files":** unlock the device where you added it, and check that both are on the same network. **Sync & Devices** shows how many files are waiting.
 - **"This recovery phrase doesn't match this backup":** use the phrase of the household that made the backup, not the one on this computer.
