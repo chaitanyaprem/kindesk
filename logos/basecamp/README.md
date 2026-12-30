@@ -20,7 +20,7 @@ You need **Logos Basecamp 0.4** on an Apple Silicon Mac or on Linux (`x86_64` or
    ```
 
 3. Open the **Package Manager** (the box icon above the gear), search for **KinDesk**, and click **Install** next to it. The three packages it needs come with it: `kindesk_core`, `loam_core` and `lan_mesh`.
-   - Under **Optional Packages** you can untick everything. These packages are large, and KinDesk syncs on your home network without them.
+   - To save about 500 MB, untick everything under **Optional Packages**. The list shows only three at a time, so scroll inside it: **Delivery**, **Storage**, **membership** and **RLN** are all ticked at first. KinDesk syncs on your home network without them. If you leave them ticked, installing just takes longer.
    - Basecamp warns that KinDesk is not from a publisher you trust, because the packages are not signed. Click **Install anyway** if you trust this repository.
 4. Click the **KinDesk** tile (green shield with a leaf) in the sidebar.
 
