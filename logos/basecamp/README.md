@@ -77,6 +77,8 @@ The installer adds four packages: `kindesk_core`, `kindesk_ui`, and two modules 
 
 ## Using KinDesk
 
+**New to KinDesk?** Read the short [user guide](../../docs/user-guide.md) first: it explains what the Basecamp tile and the browser page are each for. The steps below are a full test of every feature.
+
 Sample files are in [`samples/`](samples): a lab report, a picture, and a DICOM scan. They are invented; please use them instead of anything real.
 
 ### Set up
