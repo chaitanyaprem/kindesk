@@ -19,9 +19,17 @@ You need **Logos Basecamp 0.4** on an Apple Silicon Mac or on Linux (`x86_64` or
    https://apps.cprem.xyz/basecamp/logos-repo.json
    ```
 
-3. Open the **Package Manager** (the box icon above the gear), search for **KinDesk**, and click **Install** next to it. The three packages it needs come with it: `kindesk_core`, `loam_core` and `lan_mesh`.
-   - To save about 500 MB, untick everything under **Optional Packages**. The list shows only three at a time, so scroll inside it: **Delivery**, **Storage**, **membership** and **RLN** are all ticked at first. KinDesk syncs on your home network without them. If you leave them ticked, installing just takes longer.
+   ![Settings, Package Repositories, with the KinDesk repository address typed in](../../docs/images/basecamp-add-repository.png)
+
+3. Open the **Package Manager** (the box icon above the gear). The list can take up to a minute to load the first time. Search for **KinDesk** and click **Install** on the **KinDesk** row, not the `kindesk_core` one. The three packages it needs come with it: `kindesk_core`, `loam_core` and `lan_mesh`.
+
+   ![Package Manager search results with the kindesk_core and KinDesk rows](../../docs/images/basecamp-package-manager.png)
+
+   - To save about 500 MB, untick the **Optional Packages**. KinDesk syncs on your home network without them. Untick **Delivery** first, then **Storage**, **RLN** and **membership**: RLN and membership only get a tick box once Delivery is off. The list is short, so scroll inside it, and stop when nothing is ticked. If you leave them ticked, installing just takes longer.
    - Basecamp warns that KinDesk is not from a publisher you trust, because the packages are not signed. Click **Install anyway** if you trust this repository.
+
+   <img src="../../docs/images/basecamp-optional-packages.png" width="420" alt="Install dialog with the optional packages still ticked and the Install anyway button">
+
 4. Click the **KinDesk** tile (green shield with a leaf) in the sidebar.
 
 **To update,** open the Package Manager and click **Upgrade** next to **KinDesk**, then **Upgrade anyway**. If it isn't offered yet, click **Reload** first; in a narrow window it is in the **⋮** menu. Your household is kept. Update all your devices.
