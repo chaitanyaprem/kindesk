@@ -375,6 +375,46 @@ def _insert_unverified_biomarker(
 
 
 # ---------------------------------------------------------------------------
+# 0. A scan uploaded the way the web page does it: start, slices, finish
+# ---------------------------------------------------------------------------
+
+
+def test_a_scan_uploaded_in_steps_is_finished_on_the_other_device(tmp_path: Path) -> None:
+    settings_a = _live_vault(tmp_path, "vault-a", logos_mode=True)
+    settings_b = _live_vault(tmp_path, "vault-b", logos_mode=True)
+    ctl_a, ctl_b = _control(settings_a), _control(settings_b)
+    browser_a, browser_b = _browser(settings_a), _browser(settings_b)
+    try:
+        a_member = _ok(browser_a.post("/api/members", json={"name": "Asha Sample"}), 201)["id"]
+        studies = f"/api/members/{a_member}/dicom/studies"
+        study = _ok(browser_a.post(studies, json={}), 201)["document_id"]
+        _ok(
+            browser_a.post(
+                f"{studies}/{study}/instances",
+                files=[("files", ("scan.zip", _make_dicom_zip(3), "application/zip"))],
+            )
+        )
+        _sync_two(ctl_a, ctl_b)  # auto-sync does not wait for the upload to finish
+        _ok(browser_a.post(f"{studies}/{study}/finalize", json={"notes": "Made up"}))
+        _sync_two(ctl_a, ctl_b)
+
+        _, b_member = _member_map(browser_a, browser_b)
+        _, b_map = _doc_map(browser_a, browser_b, a_member, b_member)
+        a_doc = _ok(browser_a.get(f"/api/members/{a_member}/documents/{study}"))["document"]
+        b_study = b_map[a_doc["sync_uid"]]
+        b_doc = _ok(browser_b.get(f"/api/members/{b_member}/documents/{b_study}"))["document"]
+        assert (a_doc["status"], a_doc["page_count"]) == ("completed", 3)
+        for field in ("status", "page_count", "title", "report_date", "summary", "notes", "sha256"):
+            assert b_doc[field] == a_doc[field], field
+        a_study = _ok(browser_a.get(f"{studies}/{study}"))["study"]
+        b_study_row = _ok(browser_b.get(f"/api/members/{b_member}/dicom/studies/{b_study}"))["study"]
+        assert b_study_row["modalities"] == a_study["modalities"] != []
+    finally:
+        for client in (browser_a, browser_b, ctl_a, ctl_b):
+            client.close()
+
+
+# ---------------------------------------------------------------------------
 # 1. Full two-vault file roundtrip
 # ---------------------------------------------------------------------------
 

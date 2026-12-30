@@ -86,8 +86,29 @@ def _emit_new_rows(conn, table: str, doc_id: str) -> None:
         emit_local_upsert(conn, table, row["pk"])
 
 
-def _emit_study_events(conn, doc_id: str) -> None:
-    """Capture the study tree: header rows once, then only the new children."""
+# What _finalize_study_db sets on the document once every slice is in.
+_FINISHED_COLUMNS = (
+    "title",
+    "report_date",
+    "page_count",
+    "extracted_patient_name",
+    "patient_mismatch",
+    "patient_mismatch_note",
+    "summary",
+    "notes",
+    "sha256",
+    "provider_org",
+    "status",
+    "error_message",
+)
+
+
+def _emit_study_events(conn, doc_id: str, *, finished: bool = False) -> None:
+    """Capture the study tree: header rows once, then only the new children.
+
+    ``finished`` also sends what finishing the study changed on its document;
+    otherwise it stays "processing" on every other device.
+    """
     for table in ("documents", "dicom_studies"):
         meta = TABLE_META[table]
         uid = ensure_row_sync_uid(conn, table, doc_id, commit=False)
@@ -95,13 +116,16 @@ def _emit_study_events(conn, doc_id: str) -> None:
             continue
         if not _row_already_captured(conn, table, str(uid)):
             emit_local_upsert(conn, table, doc_id)
+        elif table == "documents":
+            if finished:
+                emit_local_patch(conn, "documents", doc_id, _FINISHED_COLUMNS)
         elif table == "dicom_studies":
             # Counts move on every batch: patch them instead of re-emitting rows.
             emit_local_patch(
                 conn,
                 "dicom_studies",
                 doc_id,
-                ("series_count", "instance_count", "total_bytes", "updated_at"),
+                ("modalities_json", "series_count", "instance_count", "total_bytes"),
             )
     _emit_new_rows(conn, "dicom_series", doc_id)
     _emit_new_rows(conn, "dicom_instances", doc_id)
@@ -817,7 +841,7 @@ def finalize_dicom_study(
         _emit_owned_scenario_links(
             conn, member_id, doc_id, body.scenario_ids if body else None
         )
-        _emit_study_events(conn, doc_id)
+        _emit_study_events(conn, doc_id, finished=True)
         return payload
     finally:
         conn.close()
