@@ -12,19 +12,19 @@ KinDesk runs inside **Logos Basecamp**: a household passphrase and a 24-word rec
 
 You need **Logos Basecamp 0.4** on an Apple Silicon Mac or on Linux (`x86_64` or `aarch64`), from the [logos-basecamp releases](https://github.com/logos-co/logos-basecamp/releases/latest). On Windows, use the Linux version in WSL. You don't need a terminal or any other software.
 
-1. On Basecamp's Welcome page, click **Manage Packages**. The **Package Manager** opens. Click **Manage Repositories**.
+1. In Basecamp, open **Settings** (the gear at the bottom left) and click **Package Repositories**.
 2. Paste this address under **Add a repository** and click **Add**:
 
    ```
    https://apps.cprem.xyz/basecamp/logos-repo.json
    ```
 
-3. Go back to the Package Manager, search for **KinDesk**, and click **Install** next to it. The three packages it needs come with it: `kindesk_core`, `loam_core` and `lan_mesh`.
+3. Open the **Package Manager** (the box icon above the gear), search for **KinDesk**, and click **Install** next to it. The three packages it needs come with it: `kindesk_core`, `loam_core` and `lan_mesh`.
    - Under **Optional Packages** you can untick everything. These packages are large, and KinDesk syncs on your home network without them.
    - Basecamp warns that KinDesk is not from a publisher you trust, because the packages are not signed. Click **Install anyway** if you trust this repository.
 4. Click the **KinDesk** tile (green shield with a leaf) in the sidebar.
 
-**To update,** open the Package Manager, click **Reload**, and click **Upgrade** next to **KinDesk**. Your household is kept. Update all your devices.
+**To update,** open the Package Manager and click **Upgrade** next to **KinDesk**, then **Upgrade anyway**. If it isn't offered yet, click **Reload** first; in a narrow window it is in the **⋮** menu. Your household is kept. Update all your devices.
 
 **For two devices,** let them find each other. They must be on the same network, and it must let devices talk to each other; guest Wi-Fi often doesn't.
 - **macOS:** if you are asked whether to accept incoming connections or to allow access to the local network, click **Allow**.
