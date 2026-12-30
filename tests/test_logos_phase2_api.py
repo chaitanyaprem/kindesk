@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from backend.config import Settings
@@ -1137,7 +1138,15 @@ _AFTER_EDIT = {
 }
 
 
-def test_lists_typed_into_the_member_form_sync_between_devices(tmp_path: Path) -> None:
+@pytest.fixture
+def older_version(monkeypatch):
+    """Up to v0.4.3 saving the form made no rows; each device did it at its next start."""
+    monkeypatch.setattr("backend.routers.members.add_typed_list_items", lambda *_: 0)
+
+
+def test_lists_typed_into_the_member_form_sync_between_devices(
+    tmp_path: Path, older_version
+) -> None:
     a = _settings(tmp_path, "a", logos_mode=True)
     b = _settings(tmp_path, "b", logos_mode=True)
     _start(b)
@@ -1159,7 +1168,7 @@ def test_lists_typed_into_the_member_form_sync_between_devices(tmp_path: Path) -
     assert _state(a) == _state(b)
 
 
-def test_an_edit_survives_a_device_that_starts_later(tmp_path: Path) -> None:
+def test_an_edit_survives_a_device_that_starts_later(tmp_path: Path, older_version) -> None:
     a = _settings(tmp_path, "a", logos_mode=True)
     b = _settings(tmp_path, "b", logos_mode=True)
     _start(b)
@@ -1175,7 +1184,7 @@ def test_an_edit_survives_a_device_that_starts_later(tmp_path: Path) -> None:
 
 
 def test_devices_that_already_made_separate_copies_agree_after_an_update(
-    tmp_path: Path,
+    tmp_path: Path, older_version
 ) -> None:
     """Up to v0.4.2 each device kept its own copy under its own random id."""
     a = _settings(tmp_path, "a", logos_mode=True)
@@ -1196,7 +1205,7 @@ def test_devices_that_already_made_separate_copies_agree_after_an_update(
     assert _start(b, _profile) == _AFTER_EDIT
 
 
-def test_a_restart_records_nothing_twice(tmp_path: Path) -> None:
+def test_a_restart_records_nothing_twice(tmp_path: Path, older_version) -> None:
     a = _settings(tmp_path, "a", logos_mode=True)
     b = _settings(tmp_path, "b", logos_mode=True)
     _start(b)
@@ -1208,3 +1217,89 @@ def test_a_restart_records_nothing_twice(tmp_path: Path) -> None:
         _start(settings)
         _start(settings)
     assert (_count(a, "sync_events"), _count(b, "sync_events")) == before
+
+
+def _member_path(client) -> str:
+    return f"/api/members/{_ok(client.get('/api/members'))[0]['id']}"
+
+
+def _delete_all_items(client) -> None:
+    base = _member_path(client)
+    for table in _LISTS:
+        for row in _ok(client.get(f"{base}/{table}")):
+            _ok(client.delete(f"{base}/{table}/{row['id']}"))
+
+
+def test_items_typed_into_the_form_are_there_at_once_on_every_device(tmp_path: Path) -> None:
+    a = _settings(tmp_path, "a", logos_mode=True)
+    b = _settings(tmp_path, "b", logos_mode=True)
+    _start(b)
+
+    def add(client) -> dict:
+        _add_member_with_lists(client)
+        return _profile(client)
+
+    typed = _start(a, add)
+    assert typed == {table: [(names[0], None)] for table, names in _LISTS.items()}
+    _exchange(a, b)
+    assert _start(b, _profile) == typed
+    before = _count(a, "sync_events"), _count(b, "sync_events")
+    _start(a)
+    _start(b)
+    assert (_count(a, "sync_events"), _count(b, "sync_events")) == before
+
+    _start(b, _delete_all_items)
+    _exchange(a, b)
+    for settings in (a, b):
+        _start(settings)
+        assert not any(_start(settings, _profile).values())
+    _exchange(a, b)
+    assert _state(a) == _state(b)
+
+
+@pytest.mark.parametrize("typed_first", [True, False])
+@pytest.mark.parametrize("old", [True, False])
+def test_an_item_both_typed_and_added_by_hand_stays_deleted_everywhere(
+    tmp_path: Path, monkeypatch, typed_first: bool, old: bool
+) -> None:
+    if old:
+        monkeypatch.setattr("backend.routers.members.add_typed_list_items", lambda *_: 0)
+    a, b, late = (_settings(tmp_path, name, logos_mode=True) for name in ("a", "b", "late"))
+    _start(b)
+
+    def add_both_ways(client) -> None:
+        _ok(client.post("/api/members", json={"name": "Asha Sample"}), 201)
+        base = _member_path(client)
+        steps = [
+            lambda: _ok(client.patch(base, json={"medications": ["Samplemed"]})),
+            lambda: _ok(client.post(f"{base}/medications", json={"name": "Samplemed"}), 201),
+        ]
+        for step in steps if typed_first else reversed(steps):
+            step()
+
+    _start(a, add_both_ways)
+    _exchange(a, b)
+    _start(b, _delete_all_items)
+    _exchange(a, b)
+    # A device that joins only now gets the list and the deletes together.
+    _start(late)
+    _exchange(a, b, late)
+    for settings in (a, b, late):
+        _start(settings)
+        assert _start(settings, _profile)["medications"] == []
+    _exchange(a, b, late)
+    assert _state(a) == _state(b) == _state(late)
+
+
+def test_the_same_item_typed_on_two_devices_is_one_item(tmp_path: Path) -> None:
+    a = _settings(tmp_path, "a", logos_mode=True)
+    b = _settings(tmp_path, "b", logos_mode=True)
+    _start(b)
+    _start(a, lambda c: _ok(c.post("/api/members", json={"name": "Asha Sample"}), 201))
+    _exchange(a, b)
+    for settings in (a, b):
+        _start(settings, lambda c: _ok(c.patch(_member_path(c), json=_LISTS)))
+    _exchange(a, b)
+    assert _start(a, _profile) == _start(b, _profile)
+    assert all(len(rows) == 1 for rows in _start(a, _profile).values())
+    assert _state(a) == _state(b)

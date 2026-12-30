@@ -503,8 +503,43 @@ def test_deleting_the_last_typed_item_survives_a_restart(auth_client, settings):
     changed = auth_client.patch(base, json={"medications": ["Samplemed", "Othermed"]})
     assert changed.status_code == 200
     assert "lists_done_json" not in changed.json()
-    init_db(settings.db_path)
     assert names("medications", "name") == ["Othermed"]
+
+
+def test_items_typed_into_the_form_show_up_when_it_is_saved(auth_client, settings):
+    member_id = create_member(auth_client, medications=["Samplemed", " samplemed ", ""])
+    base = f"/api/members/{member_id}"
+
+    def names() -> list[str]:
+        return sorted(row["name"] for row in auth_client.get(f"{base}/medications").json())
+
+    def save(*items: str) -> None:
+        assert auth_client.patch(base, json={"medications": list(items)}).status_code == 200
+
+    def delete_all() -> None:
+        for row in auth_client.get(f"{base}/medications").json():
+            assert auth_client.delete(f"{base}/medications/{row['id']}").status_code < 300
+
+    assert names() == ["Samplemed"]
+    # A new item is added next to existing ones; one the member already has is not.
+    assert auth_client.post(f"{base}/medications", json={"name": "Handmed"}).status_code == 201
+    save("Samplemed", "handmed", "Othermed")
+    assert names() == ["Handmed", "Othermed", "Samplemed"]
+    # Taking an item out of the form does not delete a record.
+    save("Samplemed", "handmed")
+    assert names() == ["Handmed", "Othermed", "Samplemed"]
+
+    delete_all()
+    init_db(settings.db_path)
+    assert names() == []
+    # The form still lists the deleted items: saving something else keeps them deleted.
+    save("Samplemed", "handmed")
+    assert auth_client.patch(base, json={"name": "Asha Renamed"}).status_code == 200
+    assert names() == []
+    # Taken out and typed again: the household wants it back.
+    save()
+    save("Samplemed")
+    assert names() == ["Samplemed"]
 
 
 def test_an_older_vault_forgets_a_typed_item_once_it_is_deleted(auth_client, settings):

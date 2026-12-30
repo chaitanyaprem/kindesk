@@ -31,6 +31,7 @@ from .db import (
     SYNCED_ENTITY_TABLES,
     delete_document_fts,
     delete_member_documents_fts,
+    mark_typed_lists_handled,
     reconcile_member_document_mismatches,
     sync_document_fts,
 )
@@ -79,6 +80,7 @@ __all__ = [
     "backfill_sync_uids",
     "canonical_json",
     "enable_sync_capture",
+    "add_typed_list_items",
     "record_existing_rows",
     "sync_in_use",
     "is_demo_entity",
@@ -2395,6 +2397,72 @@ def _genesis_payload(
     return {"table": meta.table, "sync_uid": row["sync_uid"], "fields": fields, "refs": refs}
 
 
+def _list_row_uid(member_uid: str, table: str, name: str) -> str:
+    """The same id on every device for an item typed into the member form."""
+    return str(uuid.uuid5(_PROFILE_LIST_NAMESPACE, f"{member_uid}:{table}:{name}"))
+
+
+def _held_before(conn: sqlite3.Connection, member_uid: str, table: str, name: str) -> bool:
+    """True when the history already has an item of this name for this member."""
+    field = {t: f for _column, t, f in _LEGACY_CLINICAL_LISTS}[table]
+    return any(
+        str(row[0]).strip().lower() == name
+        for row in conn.execute(
+            f"SELECT json_extract(payload, '$.fields.{field}') FROM sync_events"
+            " WHERE kind = 'entity.upsert' AND json_extract(payload, '$.table') = ?"
+            " AND json_extract(payload, '$.refs.member_sync_uid') = ?",
+            (table, member_uid),
+        )
+    )
+
+
+def add_typed_list_items(
+    conn: sqlite3.Connection, member_id: str, before: dict | None = None
+) -> int:
+    """Turn items just typed into the member form into rows. Returns new rows.
+
+    Call it right after the member was saved and its event recorded. ``before`` is
+    the member as it was, so an item that was already in the form is left alone:
+    if it has no row, someone deleted it. An item the member already has is skipped.
+    """
+    member = conn.execute("SELECT * FROM members WHERE id = ?", (member_id,)).fetchone()
+    member_uid = str(ensure_row_sync_uid(conn, "members", member_id, commit=False))
+    now = _utcnow()
+    added = 0
+    for column, table, field in _LEGACY_CLINICAL_LISTS:
+        skip = {str(v).strip().lower() for v in (before or {}).get(table) or []}
+        skip |= {
+            str(row[0]).strip().lower()
+            for row in conn.execute(
+                f"SELECT {field} FROM {table} WHERE member_id = ?", (member_id,)
+            )
+        }
+        for value in json.loads(member[column] or "[]"):
+            text = str(value).strip()
+            name = text.lower()
+            if not name or name in skip:
+                continue
+            skip.add(name)
+            uid = _list_row_uid(member_uid, table, name)
+            if (
+                _get_tombstone(conn, table, uid) is not None
+                or conn.execute(
+                    f"SELECT 1 FROM {table} WHERE sync_uid = ?", (uid,)
+                ).fetchone()
+            ):
+                uid = generate_uuid7()  # typed again after a delete or a rename
+            cur = conn.execute(
+                f"INSERT INTO {table} (member_id, sync_uid, {field}, verified, created_at,"
+                " updated_at) VALUES (?, ?, ?, 1, ?, ?)",
+                (member_id, uid, text, now, now),
+            )
+            emit_local_upsert(conn, table, cur.lastrowid)
+            added += 1
+    mark_typed_lists_handled(conn, member_id)
+    conn.commit()
+    return added
+
+
 def _share_profile_list_rows(conn: sqlite3.Connection) -> dict[tuple[str, str], tuple[str, str]]:
     """Make rows from a member's typed lists identical on every device.
 
@@ -2437,17 +2505,16 @@ def _share_profile_list_rows(conn: sqlite3.Connection) -> dict[tuple[str, str], 
                     for user in ("condition_documents", "medications", "scenarios")
                 ):
                     continue  # already linked under its present id
-                shared = str(
-                    uuid.uuid5(_PROFILE_LIST_NAMESPACE, f"{member['sync_uid']}:{table}:{name}")
-                )
+                shared = _list_row_uid(str(member["sync_uid"]), table, name)
                 if (
                     _get_tombstone(conn, table, shared) is not None
+                    or _held_before(conn, str(member["sync_uid"]), table, name)
                     or conn.execute(
                         f"SELECT 1 FROM {table} WHERE sync_uid = ? AND id != ?",
                         (shared, row["id"]),
                     ).fetchone()
                 ):
-                    # Deleted somewhere already, or the shared row is here.
+                    # Deleted somewhere already, or here under the shared or another id.
                     conn.execute(f"DELETE FROM {table} WHERE id = ?", (row["id"],))
                 else:
                     conn.execute(
