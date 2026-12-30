@@ -1,6 +1,6 @@
 # KinDesk in Logos Basecamp: how it works
 
-This page describes the Basecamp edition as built in v0.4.3, for contributors. To install and use
+This page describes the Basecamp edition as built in v0.4.4, for contributors. To install and use
 it, see [`logos/basecamp/README.md`](../logos/basecamp/README.md).
 
 Self-hosted KinDesk needs none of this. The Logos parts start only under `KINDESK_LOGOS_MODE`,
@@ -38,8 +38,9 @@ household locks and the engine stops.
   with Logos** (`sync_in_use()`). From then on it stays on, even if the vault is opened without
   Logos, because a missed change would never reach the other devices. At each
   start in Logos mode, `record_existing_rows()` adds the rows that have no history yet.
-- Medications, allergies and conditions typed into the member form become rows at the next start, on
-  every device. They get the same id everywhere, so the devices share one copy.
+- Medications, allergies and conditions typed into the member form become rows when it is saved. Lists
+  saved by v0.4.3 or earlier become rows at the next start, on every device. Either way they get the
+  same id everywhere, so the devices share one copy.
 - Devices replay each other's events. For each field the newest change wins. A value that a person
   verified never becomes unverified again.
 - Deleting a member or document also removes its earlier events from the log. Other devices do
