@@ -334,3 +334,8 @@
     print-color-adjust: exact;
   }
 }
+
+/* Scrolling inside an open dialog must not move the page behind it. */
+html:has([aria-modal='true']) {
+  overflow: hidden;
+}
