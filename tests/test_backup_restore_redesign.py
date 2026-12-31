@@ -497,6 +497,9 @@ def test_refused_start_is_resolved_by_each_message_way(tmp_path: Path, way: str)
     command = shlex.split(match.group(1))
 
     if way == "cli":
+        # The message names the documented venv; CI installs without one.
+        assert command[0] == ".venv/bin/python"
+        command[0] = sys.executable
         env = dict(os.environ)
         env.update(
             {
