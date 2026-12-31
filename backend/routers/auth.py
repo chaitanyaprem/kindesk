@@ -59,11 +59,21 @@ def auth_status(request: Request) -> dict:
     }
 
 
-@router.post("/login")
-def login(body: LoginRequest, request: Request, response: Response) -> dict:
+def check_passphrase_with_backoff(
+    request: Request,
+    passphrase: str | None,
+    *,
+    wrong_status: int = 401,
+    wrong_detail: str = "invalid passphrase",
+) -> None:
+    """Shared constant-time passphrase check and per-IP failure counter.
+
+    ``auth_disabled`` skips the check. Login uses 401 for a wrong passphrase;
+    restore endpoints pass ``wrong_status=403``.
+    """
     settings = request.app.state.settings
     if settings.auth_disabled:
-        return {"authenticated": True}
+        return
     bucket = _failure_bucket(request)
     if len(bucket) >= _LOGIN_MAX_FAILURES:
         retry_after = max(1, int(_LOGIN_WINDOW_SECONDS - (time.monotonic() - bucket[0])))
@@ -72,10 +82,20 @@ def login(body: LoginRequest, request: Request, response: Response) -> dict:
             detail="too many failed login attempts; try again later",
             headers={"Retry-After": str(retry_after)},
         )
-    if not verify_passphrase(settings, body.passphrase):
+    if not verify_passphrase(settings, passphrase or ""):
         bucket.append(time.monotonic())
-        raise HTTPException(status_code=401, detail="invalid passphrase")
+        raise HTTPException(status_code=wrong_status, detail=wrong_detail)
     bucket.clear()
+
+
+@router.post("/login")
+def login(body: LoginRequest, request: Request, response: Response) -> dict:
+    settings = request.app.state.settings
+    if settings.auth_disabled:
+        return {"authenticated": True}
+    check_passphrase_with_backoff(
+        request, body.passphrase, wrong_status=401, wrong_detail="invalid passphrase"
+    )
     set_session_cookie(response, settings)
     return {"authenticated": True}
 

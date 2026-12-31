@@ -1,6 +1,13 @@
 import type { SystemStatus } from '../types'
 
-export type RouteName = 'overview' | 'timeline' | 'reports' | 'labs' | 'profile' | 'ask'
+export type RouteName =
+  | 'overview'
+  | 'timeline'
+  | 'reports'
+  | 'labs'
+  | 'profile'
+  | 'ask'
+  | 'backups'
 
 interface Props {
   route: RouteName

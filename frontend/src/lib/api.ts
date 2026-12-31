@@ -12,6 +12,12 @@ import type {
   AllergyCreateBody,
   AllergyPatchBody,
   AuthStatus,
+  BackupKeyResult,
+  BackupSchedule,
+  BackupSnapshot,
+  BackupStatus,
+  BackupTargetInput,
+  BackupTargetPatchBody,
   BiomarkerParameterSummary,
   BiomarkerPatchBody,
   BiomarkerRow,
@@ -612,6 +618,108 @@ export const resetDemoFamily = () =>
 
 export const clearDemoData = () =>
   request<DemoClearResult>('/api/system/demo/clear', { method: 'POST' })
+
+// ---------------------------------------------------------------------------
+// Backups (routers/backups.py)
+// ---------------------------------------------------------------------------
+
+export const getBackups = () => request<BackupStatus>('/api/backups')
+
+/** Without a key: makes a new one (replaces an unconfirmed key). */
+export const createBackupKey = (recoveryKey?: string) =>
+  request<BackupKeyResult>(
+    '/api/backups/key',
+    jsonInit('POST', recoveryKey ? { recovery_key: recoveryKey } : {}),
+  )
+
+export const confirmBackupKey = (lastGroup: string) =>
+  request<BackupStatus>('/api/backups/key/confirm', jsonInit('POST', { last_group: lastGroup }))
+
+export const saveBackupSchedule = (schedule: BackupSchedule) =>
+  request<BackupStatus>('/api/backups/schedule', jsonInit('PUT', schedule))
+
+export const listRcloneRemotes = () =>
+  request<{ remotes: string[] }>('/api/backups/rclone-remotes')
+
+export const createBackupDestination = (body: BackupTargetInput) =>
+  request<BackupStatus>('/api/backups/destinations', jsonInit('POST', body))
+
+export const patchBackupDestination = (id: string, body: BackupTargetPatchBody) =>
+  request<BackupStatus>(
+    `/api/backups/destinations/${encodeURIComponent(id)}`,
+    jsonInit('PATCH', body),
+  )
+
+export const deleteBackupDestination = (id: string) =>
+  request<BackupStatus>(`/api/backups/destinations/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  })
+
+export const runBackupNow = (destinationId?: string) =>
+  request<BackupStatus>(
+    '/api/backups/run',
+    jsonInit('POST', destinationId ? { destination_id: destinationId } : {}),
+  )
+
+export const checkBackupDestination = (id: string) =>
+  request<BackupStatus>(`/api/backups/destinations/${encodeURIComponent(id)}/check`, {
+    method: 'POST',
+  })
+
+export const listBackupSnapshots = (id: string) =>
+  request<{ snapshots: BackupSnapshot[] }>(
+    `/api/backups/destinations/${encodeURIComponent(id)}/snapshots`,
+  )
+
+export const prepareBackupRestore = (body: {
+  destination_id: string
+  snapshot_id: string
+  passphrase?: string
+}) => request<BackupStatus>('/api/backups/restore/prepare', jsonInit('POST', body))
+
+export const applyBackupRestore = () =>
+  request<BackupStatus>('/api/backups/restore/apply', { method: 'POST' })
+
+export const cancelBackupRestore = () =>
+  request<BackupStatus>('/api/backups/restore/cancel', { method: 'POST' })
+
+export const dismissBackupRestore = () =>
+  request<BackupStatus>('/api/backups/restore/dismiss', { method: 'POST' })
+
+export const deletePreviousCopies = (passphrase?: string) =>
+  request<BackupStatus>(
+    '/api/backups/restore/delete-previous',
+    jsonInit('POST', passphrase ? { passphrase } : {}),
+  )
+
+/** Health check while KinDesk restarts: never throws, never signs out. */
+export async function checkHealthQuiet(): Promise<boolean> {
+  try {
+    const res = await fetch('/api/health', {
+      credentials: 'include',
+      cache: 'no-store',
+      signal: AbortSignal.timeout(4000),
+    })
+    return res.ok
+  } catch {
+    return false
+  }
+}
+
+/** Raw status read while KinDesk restarts: never throws, never signs out. */
+export async function getBackupsQuiet(): Promise<BackupStatus | null> {
+  try {
+    const res = await fetch('/api/backups', {
+      credentials: 'include',
+      cache: 'no-store',
+      signal: AbortSignal.timeout(5000),
+    })
+    if (!res.ok) return null
+    return (await res.json()) as BackupStatus
+  } catch {
+    return null
+  }
+}
 
 // ---------------------------------------------------------------------------
 // DICOM imaging studies (routers/dicom.py)

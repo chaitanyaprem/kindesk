@@ -66,6 +66,7 @@ about running KinDesk yourself.
 - **108-biomarker** LOINC/UCUM normalizer with unit conversion and sex-aware reference ranges.
 - **HL7 FHIR R4** bundle export per document.
 - **SHA-256** per-member duplicate detection and **SQLite FTS5** full-text document search.
+- **Encrypted built-in backups** to a folder, USB disk, SSH, S3-compatible storage or rclone, off until you set them up (self-hosted only).
 
 **India-first, globally usable.** Emergency numbers 112/108 alongside 911/999, Indian lab
 abbreviations and drug-brand aliases, and IAP / UIP pediatric schedules alongside adult
@@ -205,7 +206,7 @@ printed. Exit code `0` means every check passed.
 | --- | --- |
 | [`docs/user-guide.md`](docs/user-guide.md) | **Start here to use KinDesk:** first steps, what each page is for, common tasks |
 | [`docs/architecture.md`](docs/architecture.md) | System design, vault schema, router, ingestion, chat, UI |
-| [`docs/deploy.md`](docs/deploy.md) | systemd user unit, reverse proxy + HTTPS, WAL-safe backup & restore |
+| [`docs/deploy.md`](docs/deploy.md) | systemd user unit, reverse proxy + HTTPS, built-in encrypted backups and restore |
 | [`docs/llm-setup.md`](docs/llm-setup.md) | Tier setup (vLLM / llama.cpp / Ollama), VRAM sizing, health checks |
 | [`docs/security.md`](docs/security.md) | Threat model, at-rest posture, sessions, prompt-injection boundaries |
 | [`docs/basecamp.md`](docs/basecamp.md) | How the Logos Basecamp edition works: sync, keys, backups |

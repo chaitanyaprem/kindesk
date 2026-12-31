@@ -42,6 +42,15 @@ export function fmtDate(value: string | null | undefined): string {
   return `${d.getDate()} ${MONTHS[d.getMonth()]} ${d.getFullYear()}`
 }
 
+/** ISO timestamp → "3 Apr 2025, 14:05" in local time (or "Never" for null). */
+export function fmtDateTime(value: string | null | undefined): string {
+  if (!value) return 'Never'
+  const d = new Date(value)
+  if (Number.isNaN(d.getTime())) return value
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${d.getDate()} ${MONTHS[d.getMonth()]} ${d.getFullYear()}, ${pad(d.getHours())}:${pad(d.getMinutes())}`
+}
+
 /** Compact lab-value formatting: no trailing .0, keeps significant digits. */
 export function fmtNum(value: number | null | undefined): string {
   if (value === null || value === undefined || Number.isNaN(value)) return '—'

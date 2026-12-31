@@ -43,9 +43,23 @@ is treated as an unreachable server. Environment-configured tiers are not checke
 - **Strongly recommend full-disk encryption** (LUKS, or an encrypted volume for
   `KINDESK_DATA_DIR`). File modes stop other *users*; they do not stop someone with the disk,
   a backup, or root.
-- Backups contain the same data — keep them on encrypted media and treat them as PHI.
+- Built-in backups are encrypted by restic before leaving the machine. Manual backups contain the same data as the live vault, so keep them on encrypted media and treat them as PHI. See the next section.
 - Deleting a member cascades DB rows, removes `data/files/<member_id>/`, and runs
   `PRAGMA wal_checkpoint(TRUNCATE)` so deleted pages do not linger in the WAL.
+
+### Built-in backups and what leaves the machine
+
+Built-in backups exist only in the self-hosted browser app. They are off until someone sets one up. The Basecamp edition has its own backup system.
+
+- Nothing leaves the KinDesk machine for backups until a place is added. After setup, KinDesk sends backup data only to the places you add. It calls the optional heartbeat URL only after a successful pass.
+- restic encrypts the backup before it leaves the machine. The destination can see sizes and times, but not file names or contents.
+- The recovery key, the passwords and keys for each place, and the rclone sign-in are stored on the KinDesk machine in `<data>/backup/` with file mode `0600`. Anyone who can read that account can read them. Protect that account and its disk.
+- Someone who controls the KinDesk machine can delete or change backups it can reach. If you need protection from that, also keep a copy it cannot reach, such as a USB disk you unplug.
+- Deleting a record in KinDesk does not remove it from older backups. Deleted records stay in older backups until those backups expire or are removed.
+- A restore prepared from the page is written to the vault machine as an unencrypted copy so it can be verified before the swap. It is kept for at most 24 hours, and is removed on cancel, on apply, or on start if it was not confirmed. Treat that time as exposing the same health data as the live vault.
+- When a restore is applied, the old vault is kept in a `before-restore-<timestamp>/` folder. It stays in plaintext until someone deletes it with **Delete old copy** or removes it. Treat old copies as PHI.
+- Restore prepare and delete-previous ask for the household passphrase again, except when `KINDESK_AUTH_DISABLED=true`. They use the same constant-time check and per-IP lockout as the login screen. A wrong passphrase returns 403, never 401.
+- Manual backups made with `sqlite3` and `rsync` are not encrypted by KinDesk. Encrypt the destination volume or files yourself.
 
 ## 4. Authentication & sessions
 
@@ -93,7 +107,7 @@ is treated as an unreachable server. Environment-configured tiers are not checke
 - **Uploads are magic-byte gated** — the real file type is sniffed from content, never taken
   from the filename — and stored under UUID names with mode `0600` via atomic writes.
 - **No telemetry.** KinDesk makes no outbound requests except to the model endpoints you
-  configure.
+  configure, to backup places you add, and to the optional heartbeat URL after a successful backup.
 
 ## 7. Prompt injection & model output
 

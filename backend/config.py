@@ -87,6 +87,11 @@ class Settings(BaseSettings):
     fallback_llm_model: str = "gemma4:e4b"
     fallback_connect_timeout: float = 5.0
 
+    # --- Backups (program paths only from environment, never the API) ---
+    restic_path: str = "restic"
+    rclone_path: str = "rclone"
+    rclone_config: str = ""
+
     @classmethod
     def settings_customise_sources(
         cls,

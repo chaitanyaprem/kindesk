@@ -18,6 +18,8 @@ import { AiServerSettings } from './AiServerSettings'
 
 interface Props {
   onClose: () => void
+  /** Closes Settings and opens the Backups page. */
+  onOpenBackups: () => void
   /** Called after demo reset/clear so App reloads members + status. */
   onDataChanged: () => void
 }
@@ -37,7 +39,7 @@ function SectionTitle({ children }: { children: ReactNode }) {
   )
 }
 
-export function SettingsModal({ onClose, onDataChanged }: Props) {
+export function SettingsModal({ onClose, onOpenBackups, onDataChanged }: Props) {
   const [mode, setMode] = useState<ThemeMode>(getThemeMode())
   const [status, setStatus] = useState<SystemStatus | null>(null)
   const [refreshing, setRefreshing] = useState(false)
@@ -94,6 +96,8 @@ export function SettingsModal({ onClose, onDataChanged }: Props) {
   }
 
   const llm = status?.llm ?? null
+  const backupsAvailable =
+    status?.backups?.available === true && status?.logos?.logos_mode !== true
 
   return (
     <div
@@ -255,10 +259,37 @@ export function SettingsModal({ onClose, onDataChanged }: Props) {
             <p className="mt-2.5 flex items-center gap-2 border-t border-line pt-2.5 text-xs text-ink3">
               <ShieldCheck size={13} className="text-sage" />
               Strict CSP <span className="font-mono">connect-src 'self'</span> ·{' '}
-              <strong className="text-sage">0 B cloud uploads</strong>
+              {backupsAvailable ? (
+                <strong className="text-sage">No cloud uploads except backups you set up</strong>
+              ) : (
+                <strong className="text-sage">0 B cloud uploads</strong>
+              )}
             </p>
           </div>
         </section>
+
+        {/* -------------------------------------------------------- Backups */}
+        {backupsAvailable && (
+          <section className="mt-6">
+            <SectionTitle>Backups</SectionTitle>
+            <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line p-3.5 text-sm">
+              <p className={status?.backups?.attention ? 'text-[var(--kd-warn)]' : 'text-ink2'}>
+                {status?.backups?.attention
+                  ? 'Backups need attention'
+                  : status?.backups?.configured
+                    ? 'Backups are on'
+                    : 'Backups are not set up'}
+              </p>
+              <button
+                type="button"
+                className="kd-btn kd-btn-outline px-3 py-1 text-xs"
+                onClick={onOpenBackups}
+              >
+                Open backups
+              </button>
+            </div>
+          </section>
+        )}
 
         {/* ------------------------------------------ Logos Sync Engine */}
         {status?.logos?.logos_mode && (
