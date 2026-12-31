@@ -320,6 +320,11 @@ export default function App() {
     }
   }, [phase, activeMemberId, members.length, dataVersion])
 
+  // Another person's page starts at the top, however far down the last one was.
+  useEffect(() => {
+    window.scrollTo({ top: 0, behavior: 'instant' })
+  }, [activeMemberId])
+
   const selectMember = useCallback(
     (id: string) => {
       // No-op when the member is already active: clicking the active pill or

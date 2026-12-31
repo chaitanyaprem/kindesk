@@ -609,6 +609,7 @@ function ScanViewport({
         <div
           className="fixed inset-0 z-50 flex flex-col bg-black/90 p-4"
           role="dialog"
+          aria-modal="true"
           aria-label="Fullscreen scan view"
         >
           <div className="flex justify-end">
@@ -3579,6 +3580,7 @@ export function ReportsStudioView(props: Props) {
         <div
           className="fixed inset-0 z-50 flex flex-col bg-black/90 p-4"
           role="dialog"
+          aria-modal="true"
           aria-label="Page zoom"
           onClick={() => setLightbox(false)}
         >

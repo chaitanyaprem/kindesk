@@ -125,6 +125,7 @@
 @layer base {
   html {
     scroll-behavior: smooth;
+    scrollbar-gutter: stable;
   }
 
   body {
@@ -332,5 +333,16 @@
   .print-brief-sheet * {
     -webkit-print-color-adjust: exact;
     print-color-adjust: exact;
+  }
+}
+
+/* Scrolling inside an open dialog must not move the page behind it. */
+@media screen {
+  html:has([aria-modal='true']) {
+    overflow: hidden;
+  }
+
+  [aria-modal='true'] {
+    overscroll-behavior: contain;
   }
 }
