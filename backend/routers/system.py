@@ -19,6 +19,7 @@ from ..ai_server import (
     save_ai_server,
 )
 from ..auth import is_authenticated, require_auth
+from ..backup_scheduler import backup_system_flags
 from ..db import get_connection
 from ..demo_seed import clear_demo_data, reset_demo_family
 
@@ -107,6 +108,11 @@ async def system_status(request: Request) -> dict:
         llm["last_failover_reason"] = llm_router.last_failover_reason
         llm["tier_errors"] = dict(llm_router.tier_errors)
 
+    backups_available = bool(getattr(request.app.state, "backups_available", False))
+    if backups_available:
+        backups_configured, backups_attention = backup_system_flags(settings)
+    else:
+        backups_configured, backups_attention = False, False
     return {
         "vault": {
             "path": str(data_dir),
@@ -122,6 +128,11 @@ async def system_status(request: Request) -> dict:
             "authenticated": is_authenticated(request, settings),
         },
         "llm": llm,
+        "backups": {
+            "available": backups_available,
+            "configured": backups_configured,
+            "attention": backups_attention,
+        },
         # Never includes uds_path, control_token, auth_passphrase or any PHI.
         "logos": {
             "logos_mode": bool(settings.logos_mode),

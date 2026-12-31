@@ -69,6 +69,7 @@ there is nothing to pair or sync.
 | **Lab Trends** | See how one test result has changed over time. |
 | **Clinical Profile** | Keep medications, allergies, conditions, vitals and vaccinations up to date. |
 | **Ask KinDesk** | Ask questions about the selected person's records. Needs an AI server. |
+| **Backups** (in Settings) | Set up encrypted backups and see warnings. Self-hosted only. |
 
 These pictures show the made-up demo family.
 
@@ -115,6 +116,20 @@ graphics card, one report can take ten minutes or more. See [LLM setup](llm-setu
 
 AI answers and values can be wrong. Check them against the original document.
 
+## Backups
+
+This part is for self-hosted KinDesk only. The Basecamp edition has its own backup in the tile.
+
+Backups are off until you set them up. Open **Settings** (the gear icon), then click **Open backups**:
+
+1. **Create a recovery key.** Write it down or save it somewhere other than the KinDesk computer, then type the last 4 characters to confirm. Nobody can recover it if it is lost.
+2. **Add a place.** Choose a folder or USB disk, another computer over SSH, S3-compatible storage, or rclone for services such as OneDrive. A USB disk must be plugged in and mounted before you add it.
+3. **Choose a schedule.** The default is daily at 03:00. You can also set how many daily, weekly and monthly backups to keep.
+
+The page shows the last backup, any warning, and the weekly check. It is a one-way backup, not sync. See [Backups and restore](deploy.md#5-backups-and-restore) for setup details.
+
+To restore, open **Show backups** under a place on the **Backups** page and click **Restore** next to a backup. Enter your household passphrase and click **Check this backup**. Wait until it is ready, then click **Restart and restore**. KinDesk restarts and puts the old records in a `before-restore-...` folder. If KinDesk says it cannot restart itself, stop and start it yourself. Changes made after the backup was taken are not in the restored records. They stay in that old folder. Use **Delete old copy** when you no longer need the old records.
+
 ## Lock KinDesk
 
 - **Basecamp:** click **Lock Vault** in the tile. It also locks itself after 15 minutes without use. Logging out or
@@ -127,9 +142,7 @@ AI answers and values can be wrong. Check them against the original document.
 - **Basecamp:** in the tile, click **Save Backup File** and copy the file to another computer or a USB drive.
   You need the 24-word recovery phrase to open it. Restoring replaces everything in KinDesk on that device.
   See [Back up and restore](../logos/basecamp/README.md#back-up-and-restore).
-- **Self-hosted:** there is no backup button. Whoever runs the server should follow
-  [Backup & restore](deploy.md#5-backup--restore-wal-safe). Don't just copy the database file while KinDesk is
-  running.
+- **Self-hosted:** open **Settings**, then **Open backups**, to set up encrypted backups. See [Backups](#backups) and [Backups and restore](deploy.md#5-backups-and-restore). Don't just copy the database file while KinDesk is running.
 
 ## Use more than one computer
 

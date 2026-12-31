@@ -3,12 +3,15 @@ required. Member B can never read, stream, or clear member A's chat (the SQL
 is parameterized by member_id everywhere)."""
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
+from .. import restart
 from ..agent import stream_agent_chat
 from ..auth import require_auth
 from ..db import get_connection, get_member
@@ -47,16 +50,23 @@ async def post_chat(member_id: str, body: ChatBody, request: Request):
         raise HTTPException(status_code=503, detail="llm router unavailable")
 
     async def event_stream():
+        task = restart.register_streaming_task(asyncio.current_task())
         try:
-            async for kind, payload in stream_agent_chat(
-                member_id,
-                body.message,
-                db_path=settings.db_path,
-                llm_router=llm_router,
-            ):
-                yield f"event: {kind}\ndata: {json.dumps(payload, default=str)}\n\n"
-        except Exception as exc:  # last-resort surface; never leak stack traces
-            yield f"event: error\ndata: {json.dumps({'message': str(exc)})}\n\n"
+            try:
+                async with contextlib.aclosing(
+                    stream_agent_chat(
+                        member_id,
+                        body.message,
+                        db_path=settings.db_path,
+                        llm_router=llm_router,
+                    )
+                ) as stream:
+                    async for kind, payload in stream:
+                        yield f"event: {kind}\ndata: {json.dumps(payload, default=str)}\n\n"
+            except Exception as exc:  # last-resort surface; never leak stack traces
+                yield f"event: error\ndata: {json.dumps({'message': str(exc)})}\n\n"
+        finally:
+            restart.unregister_streaming_task(task)
 
     return StreamingResponse(
         event_stream(),

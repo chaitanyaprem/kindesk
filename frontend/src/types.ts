@@ -896,6 +896,132 @@ export interface SystemStatus {
   llm: SystemStatusLlm
   /** Present on every engine; absent only on a pre-Logos backend. */
   logos?: LogosStatus
+  /** Backup feature flags — absent in Basecamp. */
+  backups?: { available: boolean; configured: boolean; attention: boolean }
+}
+
+// ---------------------------------------------------------------------------
+// Backups (routers/backups.py)
+// ---------------------------------------------------------------------------
+
+export type BackupKind = 'local' | 'sftp' | 's3' | 'rclone'
+export type BackupFrequency = 'every_6_hours' | 'daily' | 'weekly'
+export type BackupKeyState = 'none' | 'unconfirmed' | 'ready'
+export type BackupDestinationStatus = 'never' | 'ok' | 'failed' | 'overdue' | 'paused'
+
+export interface BackupSchedule {
+  enabled: boolean
+  frequency: BackupFrequency
+  /** "HH:MM", server local time. */
+  time: string
+  /** 0 = Monday … 6 = Sunday; used only for weekly. */
+  weekday: number
+  keep_daily: number
+  keep_weekly: number
+  keep_monthly: number
+  alert_after_days: number
+}
+
+export interface BackupTargetInput {
+  name: string
+  kind: BackupKind
+  path?: string
+  host?: string
+  user?: string
+  port?: number
+  endpoint?: string
+  bucket?: string
+  prefix?: string
+  region?: string
+  access_key?: string
+  secret_key?: string
+  remote?: string
+  heartbeat_url?: string
+}
+
+export interface BackupTargetPatchBody {
+  name?: string
+  enabled?: boolean
+  heartbeat_url?: string
+  access_key?: string
+  secret_key?: string
+}
+
+export interface BackupDestination {
+  id: string
+  name: string
+  kind: BackupKind
+  enabled: boolean
+  /** Display text, e.g. "/mnt/usb/kindesk", "user@host:/path"; never a secret. */
+  location: string
+  has_heartbeat: boolean
+  status: BackupDestinationStatus
+  /** Last successful scheduled/manual pass, changed or not. */
+  last_checked_at: string | null
+  /** Last time a snapshot was actually made. */
+  last_backup_at: string | null
+  last_verified_at: string | null
+  /** Plain sentence, no paths or secrets. */
+  last_error: string | null
+  last_error_at: string | null
+  next_run_at: string | null
+}
+
+export interface BackupRunning {
+  destination_id: string
+  action: 'backup' | 'check' | 'restore'
+}
+
+export type BackupRestoreState = 'none' | 'preparing' | 'ready' | 'restarting'
+
+export interface BackupRestoreResult {
+  ok: boolean
+  at: string
+  backup_created_at: string | null
+  message: string
+}
+
+export interface BackupRestoreStatus {
+  state: BackupRestoreState
+  destination_name: string | null
+  snapshot_id: string | null
+  backup_created_at: string | null
+  members: number | null
+  documents: number | null
+  /** Last preparation failure, plain sentence; cleared by the next attempt or cancel. */
+  error: string | null
+  /** False → the person must restart KinDesk themselves after confirming. */
+  can_restart: boolean
+  last_result: BackupRestoreResult | null
+  previous_copies: { count: number; newest_at: string | null }
+}
+
+export interface BackupStatus {
+  /** Version text, or null if missing. */
+  tools: { restic: string | null; rclone: string | null }
+  key: BackupKeyState
+  schedule: BackupSchedule
+  destinations: BackupDestination[]
+  running: BackupRunning | null
+  attention: boolean
+  rclone_config_command: string
+  restore: BackupRestoreStatus
+  /** False when KINDESK_AUTH_DISABLED. */
+  passphrase_required: boolean
+}
+
+export interface BackupSnapshot {
+  id: string
+  created_at: string
+  members: number | null
+  documents: number | null
+  /** False when another KinDesk install made it. */
+  this_vault: boolean
+}
+
+export interface BackupKeyResult {
+  /** The text only when newly generated. */
+  recovery_key: string | null
 }
 
 export interface AiServerConfig {

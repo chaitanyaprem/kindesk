@@ -1,6 +1,7 @@
 """KinDesk FastAPI application factory (Linux Edition)."""
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from collections.abc import AsyncIterator
@@ -16,6 +17,10 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from .ai_server import load_ai_server
 from .auth import HandoffTokenStore, SameOriginMutationMiddleware, SecurityHeadersMiddleware
 from .backup import sweep_stale_snapshots
+from . import restart
+from .backup_engine import release_engine_lock
+from .backup_scheduler import BackupScheduler
+from .backup_swap import RestoreStartupRefused, open_vault_for_server
 from .config import DEFAULT_AUTH_PASSPHRASE, MIN_PASSPHRASE_LENGTH, Settings
 from .db import get_connection, init_db
 from .file_sync import sweep_incoming
@@ -24,6 +29,7 @@ from .ingestion import IngestionWorker
 from .llm_router import LLMRouter
 from .routers import chat as chat_routes
 from .routers import auth as auth_routes
+from .routers import backups as backups_routes
 from .routers import clinical as clinical_routes
 from .routers import dicom as dicom_routes
 from .routers import documents as documents_routes
@@ -153,18 +159,47 @@ def create_app(
     engine: the app then binds the runtime's singletons and runs **no** lifespan of
     its own, so the startup sequence never runs twice.
     """
+    owns_runtime = runtime is None
     if runtime is not None:
         settings = runtime.settings
     elif settings is None:
         settings = Settings()
 
-    if runtime is None:
+    backups_available = owns_runtime and not settings.logos_mode
+    scheduler: BackupScheduler | None = BackupScheduler(settings) if backups_available else None
+
+    if owns_runtime:
         runtime = build_runtime(settings)
 
         @asynccontextmanager
         async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-            async with engine_lifespan(settings, runtime):
-                yield
+            lock_fd: int | None = None
+            try:
+                _validate_auth_settings(settings)
+                if backups_available:
+                    try:
+                        lock_fd = await asyncio.to_thread(
+                            open_vault_for_server, settings
+                        )
+                    except RestoreStartupRefused as exc:
+                        raise RuntimeError(str(exc)) from exc
+                try:
+                    async with engine_lifespan(settings, runtime):
+                        if scheduler is not None:
+                            await scheduler.cleanup_startup()
+                            scheduler.start()
+                        try:
+                            yield
+                        finally:
+                            if scheduler is not None:
+                                await scheduler.stop()
+                finally:
+                    if lock_fd is not None:
+                        release_engine_lock(lock_fd)
+                        lock_fd = None
+            finally:
+                if restart.is_restart_requested():
+                    restart.perform_restart()
     else:
         lifespan = None
 
@@ -182,6 +217,8 @@ def create_app(
     app.state.ingestion_worker = runtime.ingestion_worker
     app.state.handoff_store = runtime.handoff_store
     app.state.started_at = runtime.started_at
+    app.state.backups_available = backups_available
+    app.state.backup_scheduler = scheduler
 
     # Middleware is added innermost-first: Starlette wraps the last one added on the
     # outside, so TrustedHost rejects a forged Host with 400 before routing, and
@@ -209,6 +246,8 @@ def create_app(
     app.include_router(chat_routes.router)
     app.include_router(system_routes.router)
     app.include_router(timeline_routes.router)
+    if backups_available:
+        app.include_router(backups_routes.router)
 
     # The Logos control surface lives only on the 0600 UDS app (invariant 4). Register
     # an explicit 404 for /control* on the browser listener so the SPA fallback can

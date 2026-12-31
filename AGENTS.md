@@ -37,6 +37,10 @@ These rules override convenience. A change that breaks one of them is not mergea
   `/openapi.json` are disabled unless `KINDESK_ENABLE_API_DOCS=true`.
 - **AI extraction is unverified by default.** Extracted clinical rows land with
   `verified = 0` ("Needs review") and must be human-verified against the original report.
+- **Backups are opt-in and encrypted before leaving.** Built-in backups are off until set up,
+  are encrypted by restic before leaving the machine, keep configuration and keys under
+  `<data_dir>/backup/` and never in SQLite, take program paths only from environment settings
+  and never the API, and do not exist in Basecamp or shared-runtime apps.
 - **No medical claims.** KinDesk is an educational health organizer — never a diagnostic,
   treatment, or triage tool. Keep non-diagnostic notices intact in prompts and UI.
 
@@ -78,16 +82,25 @@ These rules override convenience. A change that breaks one of them is not mergea
 | `backend/demo_seed.py` | 100% synthetic demo family (reset / clear) |
 | `backend/sync_fold.py` | Logos sync: records local changes (only once `sync_in_use()`), merges changes from other devices |
 | `backend/file_sync.py` | Logos sync: file pieces, missing-file state, safe path building |
-| `backend/backup.py` | Consistent snapshots for encrypted backups |
+| `backend/backup.py` | Consistent SQLite snapshots, private staging helpers and canonical DB dumps |
+| `backend/backup_config.py` | Backup settings, recovery key and per-place state under `<data_dir>/backup/`, destination validation, in-process config lock |
+| `backend/backup_restic.py` | restic/rclone command building, minimal child environment, process groups, sanitized error classes, version cache, engine/run locks |
+| `backend/backup_restore.py` | Backup selection, restore extraction and verification |
+| `backend/backup_swap.py` | Restore marker states (`ready`, `confirmed`, `swapping`), prepared copies, crash-safe swap, recovery planning, start-time vault opening and refusal message |
+| `backend/backup_engine.py` | Staging, backup passes, retention, weekly checks with data subsets, heartbeat, crash leftover cleanup |
+| `backend/backup_scheduler.py` | Asyncio backup and restore-prepare scheduler, local-time slots, retries, overdue and attention flags |
+| `backend/backup_cli.py` | CLI for status, run, list, check, show-key and verified restore with interrupted swap recovery |
 | `backend/launcher.py`, `backend/control.py` | Logos mode only: browser server + `0600` unix-socket control app |
 | `logos/` | Logos Basecamp edition: C++ core, QML screen, packages, installer. See [`docs/basecamp.md`](docs/basecamp.md) |
-| `backend/routers/` | HTTP surface: `auth`, `members`, `documents`, `dicom`, `scenarios`, `labs`, `clinical`, `chat`, `timeline`, `system` |
-| `frontend/src/App.tsx` | History-API routing (`/`, `/timeline`, `/reports`, `/labs`, `/profile`, `/ask`, `/print-brief/:memberId`) |
-| `frontend/src/components/` | Views: `OverviewView`, `TimelineView`, `ReportsStudioView`, `LabsView`, `ClinicalProfileView`, `AskKinDeskView`, `PrintBriefView`, `DicomViewport`, plus `LoginGate`, `Header`, `NavBar`, `SettingsModal`, `AiServerSettings`, `MemberModal`, `UploadModal`, `Crest` |
+| `backend/routers/` | HTTP surface: `auth`, `members`, `documents`, `dicom`, `scenarios`, `labs`, `clinical`, `chat`, `timeline`, `system`, `backups` |
+| `backend/routers/backups.py` | `/api/backups/*` routes including restore prepare, apply, cancel, dismiss and delete-previous (self-hosted browser mode only) |
+| `backend/restart.py` | In-place standalone server restart with `os.execv` after a confirmed restore; declines under tests, workers, reload or `-c` |
+| `frontend/src/App.tsx` | History-API routing (`/`, `/timeline`, `/reports`, `/labs`, `/profile`, `/ask`, `/backups`, `/print-brief/:memberId`) |
+| `frontend/src/components/` | Views: `OverviewView`, `TimelineView`, `ReportsStudioView`, `LabsView`, `ClinicalProfileView`, `AskKinDeskView`, `BackupsView`, `PrintBriefView`, `DicomViewport`, plus `BackupKeyStep`, `BackupAddPlace`, `BackupDestinationCard`, `BackupScheduleForm`, `BackupRestorePanel`, `CommandBox`, `LoginGate`, `Header`, `NavBar`, `SettingsModal`, `AiServerSettings`, `MemberModal`, `UploadModal`, `Crest` |
 | `frontend/src/lib/` | `api.ts` (typed fetch + SSE helpers), `format.ts`, `theme.ts` |
 | `scripts/kindesk.service.template` | systemd **user** unit template (`UMask=0077`, private `TMPDIR`) |
 | `scripts/run_e2e_smoke.py` | Live E2E smoke against a running server — synthetic data only |
-| `tests/` | Offline pytest suite (`conftest.py` + 24 test modules) |
+| `tests/` | Offline pytest suite (`conftest.py`, shared backup helpers and 57 test modules, including backup config, restic, restore page, journal recovery, scheduler, API, CLI, SFTP, rclone, damaged backups, concurrency, cancellation and streaming restart) |
 
 ## 4. Development, Test & Build Commands
 
@@ -95,7 +108,7 @@ These rules override convenience. A change that breaks one of them is not mergea
 # Backend deps (editable install; add [dev] to run tests)
 python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
 
-# Backend tests — 578 tests, fully offline, synthetic data only
+# Backend tests: 920 tests, fully offline, synthetic data only
 .venv/bin/pytest -q
 
 # Frontend build (TypeScript project build + Vite bundle -> frontend/dist)

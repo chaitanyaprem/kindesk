@@ -2,7 +2,8 @@
 
 KinDesk is a single-process, single-port web application. One `uvicorn` process serves the
 JSON/SSE API, the built React 19 SPA, and a local SQLite vault. Nothing leaves the machine
-unless you point a model tier at a remote host yourself.
+unless you point a model tier at a remote host yourself, or set up backups and an optional
+heartbeat URL.
 
 ```
                     ┌──────────────────── Local Linux host ────────────────────┐
@@ -224,6 +225,7 @@ dark/light themes. Routing uses the History API with query-string deep links:
 | `/labs` | `LabsView` — parameter directory + responsive SVG trend charts |
 | `/profile` | `ClinicalProfileView` — medications, allergies, conditions, vitals, vaccinations |
 | `/ask` | `AskKinDeskView` — streaming chat, emergency banner, tool/math cards, reasoning trace |
+| `/backups` | `BackupsView`: encrypted backup setup, places, schedule, checks and restore command (self-hosted only) |
 | `/print-brief/:memberId` | `PrintBriefView` — locked light paper, `@media print` layout |
 
 Supporting components: `LoginGate`, `Header`, `NavBar`, `SettingsModal`, `AiServerSettings`,
@@ -243,9 +245,54 @@ Supporting components: `LoginGate`, `Header`, `NavBar`, `SettingsModal`, `AiServ
 
 ## 9. Tests
 
-`tests/` holds the offline suite (578 tests at the time of writing) covering vault permissions
+`tests/` holds the offline suite (920 tests at the time of writing) covering vault permissions
 and auth, the router and ingestion pipeline, AI server settings, safety/calculators/chat, SPA
 serving, DICOM, TIFF uploads, document workflow, lab trends, FTS5 search, clinical entities,
 scenarios, timeline, conditions, vaccinations, and Logos sync. Every test builds its own throwaway vault with synthetic data;
 `scripts/run_e2e_smoke.py` exercises a **running** server and must also be pointed at a
 throwaway `KINDESK_DATA_DIR`.
+
+## 10. Backups (`backend/backup_*.py`, `backend/routers/backups.py`)
+
+Self-hosted browser mode only. Basecamp and apps built with a shared `runtime` have no backup
+routes, scheduler or vault lock. Backups are off until the user sets up a place.
+
+- `backend/backup_config.py` keeps settings, the recovery key and per-place state under
+  `<data>/backup/` (dirs `0700`, files `0600`). Nothing goes in SQLite, because writing to the
+  vault database would defeat the unchanged check. Loading config does not resolve paths.
+- `backend/backup_engine.py` stages a consistent database snapshot and hard-linked vault files,
+  runs a pass per place from one staging build, skips unchanged data, applies retention, runs
+  weekly checks with `--read-data-subset=N/12`, and cleans crash leftovers.
+- `backend/backup_restic.py` builds argv and a minimal child environment. Program paths come
+  only from `KINDESK_RESTIC_PATH`, `KINDESK_RCLONE_PATH` and `KINDESK_RCLONE_CONFIG`. Secrets
+  never go in argv.
+- `backend/backup_scheduler.py` is one asyncio task per server with an injectable clock. It
+  works out local-time slots, retries, overdue state and attention flags. Changing settings
+  takes effect without a restart.
+- `backend/backup_restore.py` extracts, verifies and selects backups. It also keeps lazy
+  aliases for the restore helpers that moved to `backend/backup_swap.py`.
+- `backend/backup_swap.py` owns the restore marker `<data>/backup/restore.json`, the swap
+  journal and the start-time vault check. On disk the marker has only three states: `ready`,
+  `confirmed` and `swapping`. Preparation progress and the last preparation error live in
+  memory in the scheduler. A prepared copy lives in `<data>/restore-ready-<16 hex>/` or
+  `<data>/.restore-<16 hex>/`. One function, `apply_prepared()`, verifies the prepared copy,
+  records which old entries exist, writes the `swapping` journal, moves the entries, unlinks the
+  marker to commit, and then does best-effort cleanup. Every change to the marker or restore
+  folders holds `run.lock`, with lock order engine, run, then the in-process data lock.
+  `recover_swap_journal()` plans and validates every move before moving anything. Failed swaps
+  recover from the in-memory journal and refuse to start only when the old data is not safe.
+- `open_vault_for_server()` opens the vault in the standalone lifespan. It takes the shared
+  `engine.lock`, inspects the marker, takes the exclusive `engine.lock` and `run.lock` to finish
+  or recover a pending restore, and returns with the shared lock held for `engine_lifespan`.
+  The refusal message names both folders and gives the terminal restore command and the manual
+  move steps. Basecamp and shared-runtime apps never read `restore.json`.
+- `backend/restart.py` restarts the standalone process in place with `os.execv` after the
+  lifespan has stopped workers and released every lock. It keeps the PID and closes extra file
+  descriptors so listening sockets are not inherited. It declines when running under tests,
+  `--workers`, `--reload` or `-c`.
+- `backend/backup_cli.py` uses the same journalled swap and recovery. In-place restore takes the
+  exclusive `engine.lock` and `run.lock`, keeps old data in `<data>/before-restore-<timestamp>/`,
+  and clears stored fingerprints.
+- `backend/routers/backups.py` serves `/api/backups/*`, including the restore prepare, apply,
+  cancel, dismiss and delete-previous routes. Responses never include the recovery key (except
+  on generation), place secrets or the heartbeat URL.

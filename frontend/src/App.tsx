@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
-import { Loader2 } from 'lucide-react'
+import { AlertTriangle, Loader2 } from 'lucide-react'
 import type { Member, MemberOverview, ProfileTab, SystemStatus } from './types'
 import {
   getAuthStatus,
@@ -20,6 +20,7 @@ import { LabsView } from './components/LabsView'
 import { ClinicalProfileView } from './components/ClinicalProfileView'
 import { AskKinDeskView } from './components/AskKinDeskView'
 import { PrintBriefView } from './components/PrintBriefView'
+import { BackupsView } from './components/BackupsView'
 import { SettingsModal } from './components/SettingsModal'
 import { MemberModal } from './components/MemberModal'
 import { UploadModal } from './components/UploadModal'
@@ -46,6 +47,7 @@ type Route =
   | { name: 'labs'; key: string | null }
   | { name: 'profile'; tab: ProfileTab | null; itemId: number | null }
   | { name: 'ask' }
+  | { name: 'backups' }
   | { name: 'print'; memberId: string }
 
 const PROFILE_TABS: ProfileTab[] = [
@@ -107,6 +109,7 @@ function parseRoute(path: string): Route {
     }
   }
   if (pathname.startsWith('/ask')) return { name: 'ask' }
+  if (pathname.startsWith('/backups')) return { name: 'backups' }
   return { name: 'overview' }
 }
 
@@ -291,6 +294,22 @@ export default function App() {
       .catch(() => undefined)
   }, [])
 
+  // Coming back to the tab after a long break: pick up any change in status.
+  useEffect(() => {
+    if (phase !== 'app') return
+    let hiddenAt: number | null = null
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        hiddenAt = Date.now()
+      } else if (hiddenAt !== null) {
+        if (Date.now() - hiddenAt > 5 * 60 * 1000) refreshCounts()
+        hiddenAt = null
+      }
+    }
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => document.removeEventListener('visibilitychange', onVisibility)
+  }, [phase, refreshCounts])
+
   const onCountChanged = useCallback(() => {
     refreshCounts()
     setDataVersion((v) => v + 1)
@@ -389,7 +408,10 @@ export default function App() {
     return <PrintBriefView memberId={route.memberId} onBack={() => navigate('/')} />
   }
 
-  const navRoute: RouteName = route.name
+  const backupsAvailable =
+    status?.backups?.available === true && status?.logos?.logos_mode !== true
+  const showOverview = route.name === 'overview' || (route.name === 'backups' && !backupsAvailable)
+  const navRoute: RouteName = showOverview ? 'overview' : route.name
 
   return (
     <div className="min-h-screen bg-canvas">
@@ -409,8 +431,24 @@ export default function App() {
         onOpenSettings={() => setSettingsOpen(true)}
       />
 
+      {backupsAvailable && status?.backups?.attention === true && (
+        <div className="border-b border-[var(--kd-warn-border)] bg-[var(--kd-warn-bg)]">
+          <div className="mx-auto flex max-w-7xl flex-wrap items-center gap-2 px-4 py-1.5 text-xs text-[var(--kd-warn)] sm:px-6">
+            <AlertTriangle size={13} className="shrink-0" />
+            <span className="font-medium">Backups need attention</span>
+            <button
+              type="button"
+              className="underline underline-offset-2 hover:no-underline"
+              onClick={() => navigate('/backups')}
+            >
+              Open backups
+            </button>
+          </div>
+        </div>
+      )}
+
       <main>
-        {route.name === 'overview' && (
+        {showOverview && (
           <OverviewView
             member={activeMember}
             hasMembers={members.length > 0}
@@ -430,6 +468,10 @@ export default function App() {
             onAddMember={() => setMemberModal({ open: true, member: null })}
             onMembersChanged={() => void refreshAll()}
           />
+        )}
+
+        {route.name === 'backups' && backupsAvailable && (
+          <BackupsView onFlagsChanged={refreshCounts} />
         )}
 
         {route.name === 'timeline' &&
@@ -532,6 +574,10 @@ export default function App() {
       {settingsOpen && (
         <SettingsModal
           onClose={() => setSettingsOpen(false)}
+          onOpenBackups={() => {
+            setSettingsOpen(false)
+            navigate('/backups')
+          }}
           onDataChanged={() => {
             void refreshAll()
             setSelectedDocId(null)
