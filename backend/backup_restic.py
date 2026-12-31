@@ -400,6 +400,10 @@ SFTP_UNREACHABLE_MESSAGE = (
     "The backup destination could not be reached. Check that the computer is on, and "
     "that the user running KinDesk can connect to it with ssh from a terminal."
 )
+RCLONE_DOWNLOAD_MESSAGE = (
+    "rclone can list this place but cannot download from it. OneDrive needs rclone "
+    "1.67 or newer. Update rclone from rclone.org/downloads and try again."
+)
 DAMAGED_BACKUP_MESSAGE = (
     "This backup is damaged. Make a new backup in another place, then check the "
     "disk or storage."
@@ -425,6 +429,12 @@ _HTTP_401_RE = re.compile(
 )
 
 
+# restic only loads key files it has just listed, so a listed key that "does not
+# exist" means the download failed. rclone before 1.67 does this with OneDrive,
+# but some distros backported the fix, so do not judge by the version number.
+_KEY_LISTED_NOT_LOADED_RE = re.compile(r"<key/[0-9a-f]+>[^\n]*does not exist")
+
+
 def _has_401(text: str, destination: dict | None) -> bool:
     if destination is not None and destination.get("kind") != "rclone":
         return False
@@ -438,11 +448,20 @@ def _classify_failure(
         return "missing_tool", "restic is not installed or could not be started."
     if result.spawn_error:
         return "spawn", "restic could not be started."
+    text = _lower_stderr(result)
+    if (
+        destination is not None
+        and destination.get("kind") == "rclone"
+        and not result.cancelled
+        and _KEY_LISTED_NOT_LOADED_RE.search(text)
+    ):
+        # Older restic retries until our timeout and newer restic can add "no key
+        # found", so this must come before both of those.
+        return "rclone_download", RCLONE_DOWNLOAD_MESSAGE
     if result.timed_out:
         return "timeout", "The backup command took too long and was stopped."
     if result.cancelled:
         return "cancelled", "The backup was stopped."
-    text = _lower_stderr(result)
     fatal = _fatal_line(text)
 
     # Specific causes can appear in detail lines (for example an SSH banner or a

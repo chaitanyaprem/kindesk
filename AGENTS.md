@@ -108,7 +108,7 @@ These rules override convenience. A change that breaks one of them is not mergea
 # Backend deps (editable install; add [dev] to run tests)
 python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
 
-# Backend tests: 920 tests, fully offline, synthetic data only
+# Backend tests: 921 tests, fully offline, synthetic data only
 .venv/bin/pytest -q
 
 # Frontend build (TypeScript project build + Vite bundle -> frontend/dist)

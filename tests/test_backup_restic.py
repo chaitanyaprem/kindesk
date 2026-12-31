@@ -375,3 +375,26 @@ def test_401_requires_rclone_http_status_and_damage_wins() -> None:
 
     not_http = br.ProcessResult(returncode=1, stderr=b"error: got 401 bytes")
     assert br._classify_failure(not_http, {"kind": "rclone"})[0] != "rclone_auth"
+
+
+def test_listed_key_that_cannot_be_downloaded_names_the_rclone_version() -> None:
+    stderr = (
+        "Load(<key/1fdf24595b>, 0, 0) returned error, retrying after 1.4s: "
+        "<key/1fdf24595b> does not exist\n"
+        "Fatal: wrong password or no key found\n"
+    )
+    result = br.ProcessResult(returncode=1, stderr=stderr.encode())
+    cloud = {"kind": "rclone"}
+    assert br._classify_failure(result, cloud) == (
+        "rclone_download",
+        br.RCLONE_DOWNLOAD_MESSAGE,
+    )
+    timed_out = br.ProcessResult(
+        returncode=-15, stderr=stderr.splitlines()[0].encode(), timed_out=True
+    )
+    assert br._classify_failure(timed_out, cloud)[0] == "rclone_download"
+    assert br._classify_failure(result, {"kind": "local"})[0] == "wrong_key"
+    really_wrong = br.ProcessResult(
+        returncode=1, stderr=b"Fatal: wrong password or no key found\n"
+    )
+    assert br._classify_failure(really_wrong, cloud)[0] == "wrong_key"

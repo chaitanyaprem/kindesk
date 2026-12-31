@@ -176,9 +176,10 @@ export function BackupAddPlace({ status, onStatus }: Props) {
           {kind === 'rclone' && rcloneMissing ? (
             <div>
               <p className="text-sm text-ink2">
-                <span className="font-mono">rclone</span> is needed for other cloud storage.
+                <span className="font-mono">rclone</span> is needed for other cloud storage. Install
+                version 1.67 or newer from rclone.org/downloads. Some Linux packages are too old for
+                OneDrive.
               </p>
-              <CommandBox command="sudo apt install rclone" />
             </div>
           ) : (
             <>

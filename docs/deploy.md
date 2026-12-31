@@ -156,12 +156,13 @@ sudo apt install restic
 restic version
 ```
 
-Optionally install rclone for OneDrive and similar services:
+Optionally install rclone for OneDrive and similar services. Get it from [rclone.org/downloads](https://rclone.org/downloads/), then check that it is version 1.67 or newer:
 
 ```bash
-sudo apt install rclone
 rclone version
 ```
+
+Older versions can list files on OneDrive but cannot download them, so backups and restores fail. Debian 13 has such a version (1.60). An up-to-date Ubuntu 24.04 also shows 1.60, but Ubuntu added the fix, so it works.
 
 The program paths can be changed with `KINDESK_RESTIC_PATH`, `KINDESK_RCLONE_PATH`, and `KINDESK_RCLONE_CONFIG`. They are read from the environment only. The web API cannot set them.
 
@@ -235,7 +236,7 @@ If a terminal restore is interrupted, starting KinDesk recovers the interrupted 
 
 ### Restore on a new machine
 
-Install KinDesk and restic, then start KinDesk. You can now do the whole restore in the page:
+Install KinDesk and restic, then start KinDesk. For a place that uses rclone, also install rclone 1.67 or newer from [rclone.org/downloads](https://rclone.org/downloads/) and set up the same remote. You can now do the whole restore in the page:
 
 1. Open **Backups** and click **I already have a key**. Paste the saved recovery key.
 2. Add the same place. KinDesk joins the existing backups in that place.
