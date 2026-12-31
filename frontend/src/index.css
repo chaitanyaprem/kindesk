@@ -125,6 +125,7 @@
 @layer base {
   html {
     scroll-behavior: smooth;
+    scrollbar-gutter: stable;
   }
 
   body {
@@ -336,6 +337,12 @@
 }
 
 /* Scrolling inside an open dialog must not move the page behind it. */
-html:has([aria-modal='true']) {
-  overflow: hidden;
+@media screen {
+  html:has([aria-modal='true']) {
+    overflow: hidden;
+  }
+
+  [aria-modal='true'] {
+    overscroll-behavior: contain;
+  }
 }

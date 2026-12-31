@@ -322,7 +322,7 @@ export default function App() {
 
   // Another person's page starts at the top, however far down the last one was.
   useEffect(() => {
-    window.scrollTo({ top: 0 })
+    window.scrollTo({ top: 0, behavior: 'instant' })
   }, [activeMemberId])
 
   const selectMember = useCallback(
